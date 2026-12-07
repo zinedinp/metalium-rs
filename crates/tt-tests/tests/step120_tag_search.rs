@@ -602,11 +602,17 @@ fn mutants_are_caught() {
 
 #[test]
 fn register_layout_matches_the_vendored_header() {
-    let header = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../vendor/cfg_defines.h"
-    ))
-    .expect("vendor/cfg_defines.h is missing: run `cargo xtask gen-cfg` (or `gen-cfg --check`), which fetches it");
+    // gen-cfg and its header live in tensix-isa (`../tensix-isa/vendor`), next to this workspace.
+    let header = [
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tensix-isa/vendor/cfg_defines.h"
+        ),
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendor/cfg_defines.h"),
+    ]
+    .iter()
+    .find_map(|p| std::fs::read_to_string(p).ok())
+    .expect("cfg_defines.h is missing: run `cargo xtask gen-cfg` in tensix-isa, which fetches it");
     let define = |name: &str, what: &str| -> u32 {
         let key = format!("#define L1_CACHE_TAG_SEARCH_ACCEL_{name}_{what} ");
         let line = header
@@ -771,8 +777,8 @@ fn trigger_addresses_name_the_page_registers() {
 // Device runs (ttsim and silicon).
 // ---------------------------------------------------------------------------
 
-use tt_device::tlb::WindowKind;
 use tensix_isa::mailbox::{self, status};
+use tt_device::tlb::WindowKind;
 use tt_tests::harness::{self, Dev};
 
 /// How the probe runs: the normal read-modify-write form, or the simulator

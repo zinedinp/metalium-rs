@@ -28,11 +28,11 @@
 //! (`Ring::check_send`, whose negative controls are `tt_kernels::channel`'s unit tests); silicon
 //! runs the same rings with more pages and larger ones, where a race would show.
 
-use tt_device::tlb::WindowKind;
-use tt_device::Window;
 use tensix_isa::dm::{self, op, Mover};
 use tensix_isa::noc::niu::Niu;
 use tensix_isa::noc::Noc0;
+use tt_device::tlb::WindowKind;
+use tt_device::Window;
 use tt_kernels::channel::{self, Ring, Slots, Stall};
 use tt_kernels::dm::{DataMover, DmError, L1Writes};
 use tt_tests::backend::GATE_TILE;

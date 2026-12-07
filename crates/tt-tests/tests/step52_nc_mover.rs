@@ -9,10 +9,10 @@
 //! reading on NoC #0 while NC writes on NoC #1, the reader / writer split
 //! (`docs/learnings/tt-metal-concepts-review.md`, G6).
 
-use tt_device::tlb::WindowKind;
 use tensix_isa::dm::{self, op, Mover};
 use tensix_isa::dram::PORTS;
 use tensix_isa::noc::Noc0;
+use tt_device::tlb::WindowKind;
 use tt_kernels::dm::{DataMover, DmError, WriteNoc};
 use tt_tests::backend::GATE_TILE;
 use tt_tests::harness::{in_device, tile, Dev};

@@ -215,6 +215,166 @@ pub struct Graph {
     pub unattributed: u64,
 }
 
+/// A development probe (`docs/plans/residency-scaling.md`): `TT_PROBE_RESIDENCY_GRAPHS=<dir>` writes
+/// every graph [`Plan::make_rows`] plans, with its budget and row delivery, to `<dir>` as it starts
+/// ([`Graph::write_text`]), and prints how long the plan took; a host-only bench replays them
+/// ([`Graph::read_text`]).
+fn graphs_dir() -> Option<&'static std::path::PathBuf> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| std::env::var_os("TT_PROBE_RESIDENCY_GRAPHS").map(Into::into))
+        .as_ref()
+}
+
+fn rows_text(rows: Rows) -> String {
+    match rows {
+        Rows::Gddr => "gddr".into(),
+        Rows::Multicast => "mcast".into(),
+        Rows::Held(h) => format!("held:{h}"),
+    }
+}
+
+fn rows_parse(s: &str) -> Option<Rows> {
+    match s {
+        "gddr" => Some(Rows::Gddr),
+        "mcast" => Some(Rows::Multicast),
+        _ => s.strip_prefix("held:")?.parse().ok().map(Rows::Held),
+    }
+}
+
+impl Graph {
+    /// `self`, and what it is planned with (`budget`, `rows`), as text: a line a op, a tensor and a
+    /// use, tab-separated. [`Graph::read_text`] reads it back. Development only.
+    #[doc(hidden)]
+    pub fn write_text(
+        &self,
+        budget: u64,
+        rows: Rows,
+        w: &mut impl std::io::Write,
+    ) -> std::io::Result<()> {
+        let tiles = |m: &BTreeMap<usize, BTreeSet<u32>>| -> String {
+            m.iter()
+                .map(|(u, t)| {
+                    let list: Vec<String> = t.iter().map(|x| x.to_string()).collect();
+                    format!("{u}:{}", list.join(","))
+                })
+                .collect::<Vec<_>>()
+                .join(";")
+        };
+        writeln!(
+            w,
+            "graph\t{}\t{budget}\t{}",
+            self.unattributed,
+            rows_text(rows)
+        )?;
+        for o in &self.ops {
+            let ts: Vec<String> = o.tensors.iter().map(|t| t.to_string()).collect();
+            writeln!(
+                w,
+                "op\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                o.label,
+                o.what,
+                o.signature,
+                o.l1_top,
+                o.l1_need,
+                o.external[0],
+                o.external[1],
+                ts.join(",")
+            )?;
+        }
+        for t in &self.tensors {
+            writeln!(
+                w,
+                "tensor\t{}\t{}\t{}",
+                t.tiles,
+                t.slot_bytes,
+                u8::from(t.internal)
+            )?;
+            for u in &t.uses {
+                writeln!(
+                    w,
+                    "use\t{}\t{}\t{}\t{}\t{}\t{}",
+                    u.op,
+                    u.bytes[0],
+                    u.bytes[1],
+                    u8::from(u.plain),
+                    tiles(&u.reads),
+                    tiles(&u.writes)
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A graph [`Graph::write_text`] wrote, with its budget and row delivery. Its labels are
+    /// leaked (`&'static str`): development only.
+    #[doc(hidden)]
+    pub fn read_text(r: impl std::io::BufRead) -> Result<(Graph, u64, Rows), String> {
+        let mut g = Graph::default();
+        let mut head = None;
+        let num = |s: &str| -> Result<u64, String> { s.parse().map_err(|e| format!("{s:?}: {e}")) };
+        let tiles = |s: &str| -> Result<BTreeMap<usize, BTreeSet<u32>>, String> {
+            let mut m = BTreeMap::new();
+            for part in s.split(';').filter(|p| !p.is_empty()) {
+                let (u, list) = part.split_once(':').ok_or_else(|| format!("{part:?}"))?;
+                let set: BTreeSet<u32> = list
+                    .split(',')
+                    .filter(|x| !x.is_empty())
+                    .map(|x| x.parse().map_err(|e| format!("{x:?}: {e}")))
+                    .collect::<Result<_, _>>()?;
+                m.insert(u.parse().map_err(|e| format!("{u:?}: {e}"))?, set);
+            }
+            Ok(m)
+        };
+        let leak = |s: &str| -> &'static str { Box::leak(s.to_string().into_boxed_str()) };
+        for line in r.lines() {
+            let line = line.map_err(|e| e.to_string())?;
+            let f: Vec<&str> = line.split('\t').collect();
+            match f[0] {
+                "graph" => {
+                    g.unattributed = num(f[1])?;
+                    head = Some((num(f[2])?, rows_parse(f[3]).ok_or("rows")?));
+                }
+                "op" => g.ops.push(Op {
+                    label: leak(f[1]),
+                    what: leak(f[2]),
+                    signature: f[3].to_string(),
+                    l1_top: num(f[4])?,
+                    l1_need: num(f[5])?,
+                    external: [num(f[6])?, num(f[7])?],
+                    tensors: f[8]
+                        .split(',')
+                        .filter(|x| !x.is_empty())
+                        .map(|x| x.parse().map_err(|e| format!("{x:?}: {e}")))
+                        .collect::<Result<_, _>>()?,
+                }),
+                "tensor" => g.tensors.push(Tensor {
+                    tiles: num(f[1])? as usize,
+                    slot_bytes: num(f[2])?,
+                    internal: f[3] == "1",
+                    uses: Vec::new(),
+                }),
+                "use" => {
+                    let u = Use {
+                        op: num(f[1])? as usize,
+                        bytes: [num(f[2])?, num(f[3])?],
+                        plain: f[4] == "1",
+                        reads: tiles(f[5])?,
+                        writes: tiles(f.get(6).copied().unwrap_or(""))?,
+                    };
+                    g.tensors
+                        .last_mut()
+                        .ok_or("a use before its tensor")?
+                        .uses
+                        .push(u);
+                }
+                other => return Err(format!("a line of {other:?}")),
+            }
+        }
+        let (budget, rows) = head.ok_or("no graph line")?;
+        Ok((g, budget, rows))
+    }
+}
+
 /// Each op's signature: its label, its first list's name and its entries on each unit, sections
 /// included -- equal for the same op of two layers ([`period`]).
 pub(crate) fn signatures(c: &Capture) -> Vec<String> {
@@ -234,13 +394,12 @@ pub(crate) fn signatures(c: &Capture) -> Vec<String> {
 
 /// Unit stream `uc`'s entries `r`, with the sections of the `PAIR_CALL`s among them.
 pub(crate) fn entries_with_sections(uc: &UnitCapture, r: &std::ops::Range<usize>) -> u64 {
-    // The calls among `r` by their stream entries, not by a search of every call (an op's
-    // entries are few, a capture's calls many).
-    let end = r.end.min(uc.stream.len());
-    let sections: u64 = (r.start.min(end)..end)
-        .filter(|&at| uc.stream[at][0] == tensix_isa::dm::op::PAIR_CALL)
-        .filter_map(|at| uc.pair_at(at))
-        .map(|i| u64::from(uc.sections[2 * i] + uc.sections[2 * i + 1]))
+    let sections: u64 = uc
+        .pair_calls
+        .iter()
+        .enumerate()
+        .filter(|&(_, at)| r.contains(at))
+        .map(|(i, _)| u64::from(uc.sections[2 * i] + uc.sections[2 * i + 1]))
         .sum();
     r.len() as u64 + sections
 }
@@ -406,8 +565,6 @@ fn walk(entries: &[[u32; 8]], f: &mut impl FnMut([u32; 8], bool)) -> u64 {
                 })
                 .is_ok();
             unread += u64::from(!ok);
-        } else if head == op::READ_ENCODED {
-            unread += 1;
         } else {
             f(entries[i], plain(None, entries[i]));
         }
@@ -434,6 +591,34 @@ impl Graph {
     /// The graph of capture `c`, ending: `allocs` are the tensors allocated during it, in order
     /// ([`crate::tensor::DramAlloc::take_log`]).
     pub(crate) fn from_capture(c: &Capture, allocs: &[Placement]) -> Graph {
+        Self::from_capture_as(c, allocs, false)
+    }
+
+    /// [`Graph::from_capture`] with each list read ahead charged to the op it reads for
+    /// ([`crate::trace::OpRecord::ahead`]), not to the op whose entries it was moved among (an idle
+    /// unit's `PREFETCH` list moved before its anchor's barrier, `Session::set_idle_ahead_early`): an
+    /// op's own tensors, as the L2 graph names them ([`crate::graph::check_against`]) and the profile
+    /// mode counts their bytes. The residency plan keeps the stream's order ([`Graph::from_capture`]).
+    pub(crate) fn from_capture_by_owner(c: &Capture, allocs: &[Placement]) -> Graph {
+        Self::from_capture_as(c, allocs, true)
+    }
+
+    fn from_capture_as(c: &Capture, allocs: &[Placement], by_owner: bool) -> Graph {
+        // Lists read ahead that lie outside their op's entries: (op, unit, range).
+        let moved: Vec<(usize, usize, std::ops::Range<usize>)> = c
+            .ops
+            .iter()
+            .enumerate()
+            .flat_map(|(k, op)| {
+                op.ahead
+                    .iter()
+                    .filter(|(u, r)| {
+                        let own = &op.entries[*u];
+                        !(own.start <= r.start && r.end <= own.end)
+                    })
+                    .map(move |(u, r)| (k, *u, r.clone()))
+            })
+            .collect();
         // Grown op by op: with reuse, a later tensor takes an earlier one's slots.
         let mut index = Index::default();
         let mut tensors: Vec<Tensor> = allocs
@@ -457,7 +642,35 @@ impl Graph {
             let mut uses: BTreeMap<usize, Use> = BTreeMap::new();
             let mut order: Vec<usize> = Vec::new();
             let mut external = [0u64; 2];
-            for (u, (uc, range)) in c.units.iter().zip(&rec.entries).enumerate() {
+            for (u, (uc, own)) in c.units.iter().zip(&rec.entries).enumerate() {
+                // What unit `u` ran for op `k`: its entries, less what other ops' lists moved
+                // among them, and its own lists moved elsewhere (by owner); or its entries.
+                let ranges: Vec<std::ops::Range<usize>> = if by_owner {
+                    let mut holes: Vec<&std::ops::Range<usize>> = moved
+                        .iter()
+                        .filter(|(j, v, r)| {
+                            *j != k && *v == u && own.start <= r.start && r.end <= own.end
+                        })
+                        .map(|(.., r)| r)
+                        .collect();
+                    holes.sort_by_key(|r| r.start);
+                    let mut out = Vec::new();
+                    let mut from = own.start;
+                    for r in holes {
+                        out.push(from..r.start);
+                        from = r.end;
+                    }
+                    out.push(from..own.end);
+                    out.extend(
+                        moved
+                            .iter()
+                            .filter(|(j, v, _)| *j == k && *v == u)
+                            .map(|(.., r)| r.clone()),
+                    );
+                    out
+                } else {
+                    vec![own.clone()]
+                };
                 let mut access = |w: [u32; 8], whole: bool| {
                     let write = match w[0] {
                         op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL => false,
@@ -487,21 +700,25 @@ impl Graph {
                         None => external[usize::from(write)] += len,
                     }
                 };
-                let stream = &uc.stream[range.clone()];
-                let mut i = 0;
-                while i < stream.len() {
-                    if stream[i][0] == op::PAIR_CALL {
-                        if let Some(p) = uc.pair_at(range.start + i) {
-                            for section in uc.pending_sections.iter().skip(2 * p).take(2) {
-                                unattributed += walk(section, &mut access);
+                for range in ranges {
+                    let stream = &uc.stream[range.clone()];
+                    let mut i = 0;
+                    while i < stream.len() {
+                        if stream[i][0] == op::PAIR_CALL {
+                            if let Some(p) =
+                                uc.pair_calls.iter().position(|&at| at == range.start + i)
+                            {
+                                for section in uc.pending_sections.iter().skip(2 * p).take(2) {
+                                    unattributed += walk(section, &mut access);
+                                }
                             }
+                            i += 1;
+                            continue;
                         }
-                        i += 1;
-                        continue;
+                        let n = record::len(stream[i][0]).max(1);
+                        unattributed += walk(&stream[i..(i + n).min(stream.len())], &mut access);
+                        i += n;
                     }
-                    let n = record::len(stream[i][0]).max(1);
-                    unattributed += walk(&stream[i..(i + n).min(stream.len())], &mut access);
-                    i += n;
                 }
             }
             for (t, use_) in uses {
@@ -720,7 +937,7 @@ impl Plan {
     /// Plan `g` for a unit arena ending at `data_end`: the tensors whose every use `capable` gives an
     /// L1 path (the op and its use), placed so each layer of `g`'s period runs at the same
     /// addresses, in a region of [`cap`].
-    pub fn make(g: &Graph, data_end: u64, capable: impl Fn(&Op, &Use) -> bool + Sync) -> Plan {
+    pub fn make(g: &Graph, data_end: u64, capable: impl Fn(&Op, &Use) -> bool) -> Plan {
         Self::make_within(g, cap(g, data_end), capable)
     }
 
@@ -734,7 +951,7 @@ impl Plan {
     /// spares more GDDR bytes is kept (the periodic one on a tie). Where a class finds no room,
     /// each is planned again leaving out first what spares least a byte, not what holds the most
     /// region longest, and the same rule keeps one.
-    pub fn make_within(g: &Graph, budget: u64, capable: impl Fn(&Op, &Use) -> bool + Sync) -> Plan {
+    pub fn make_within(g: &Graph, budget: u64, capable: impl Fn(&Op, &Use) -> bool) -> Plan {
         Self::make_rows(g, budget, Rows::Multicast, capable)
     }
 
@@ -743,42 +960,44 @@ impl Plan {
         g: &Graph,
         budget: u64,
         rows: Rows,
-        capable: impl Fn(&Op, &Use) -> bool + Sync,
+        capable: impl Fn(&Op, &Use) -> bool,
     ) -> Plan {
-        let mut clock = Clock::new();
+        let started = std::time::Instant::now();
+        if let Some(dir) = graphs_dir() {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let path = dir.join(format!(
+                "{}-{n}-{}ops.graph",
+                std::process::id(),
+                g.ops.len()
+            ));
+            let written = std::fs::File::create(&path).and_then(|f| {
+                let mut w = std::io::BufWriter::new(f);
+                g.write_text(budget, rows, &mut w)
+            });
+            eprintln!("RESIDENCY graph {} ({written:?})", path.display());
+        }
+        let plan = Self::make_rows_timed(g, budget, rows, capable);
+        if graphs_dir().is_some() {
+            eprintln!(
+                "RESIDENCY planned {} ops, {} tensors in {:.3} s",
+                g.ops.len(),
+                g.tensors.len(),
+                started.elapsed().as_secs_f64()
+            );
+        }
+        plan
+    }
+
+    fn make_rows_timed(
+        g: &Graph,
+        budget: u64,
+        rows: Rows,
+        capable: impl Fn(&Op, &Use) -> bool,
+    ) -> Plan {
         let period = period(&g.ops.iter().map(|o| &o.signature).collect::<Vec<_>>());
-        clock.lap("period");
-        clock.report("period");
         let make = |period, leave| Self::make_inner(g, budget, rows, &capable, period, leave);
-        // Every candidate at once, each on its own thread; which are kept is decided below as
-        // before, from the pinned one.
-        let (pinned, unpinned, pinned_spared, unpinned_spared) = if period.is_some() {
-            std::thread::scope(|scope| {
-                let make = &make;
-                let a = scope.spawn(move || make(None, LeaveOut::Longest));
-                let b = scope.spawn(move || make(period, LeaveOut::LeastSpared));
-                let c = scope.spawn(move || make(None, LeaveOut::LeastSpared));
-                let pinned = make(period, LeaveOut::Longest);
-                let join = |h: std::thread::ScopedJoinHandle<'_, Plan>| {
-                    h.join().expect("a plan candidate's thread panicked")
-                };
-                (pinned, Some(join(a)), Some(join(b)), Some(join(c)))
-            })
-        } else {
-            (make(period, LeaveOut::Longest), None, None, None)
-        };
-        let mut unpinned = unpinned;
-        let mut pinned_spared = pinned_spared;
-        let mut unpinned_spared = unpinned_spared;
-        let mut make = |period: Option<Period>, leave| {
-            match (period.is_some(), leave) {
-                (false, LeaveOut::Longest) => unpinned.take(),
-                (true, LeaveOut::LeastSpared) => pinned_spared.take(),
-                (false, LeaveOut::LeastSpared) => unpinned_spared.take(),
-                _ => None,
-            }
-            .unwrap_or_else(|| Self::make_inner(g, budget, rows, &capable, period, leave))
-        };
+        let pinned = make(period, LeaveOut::Longest);
         let room = |p: &Plan| p.place.contains(&Place::Gddr(Reason::Room));
         // Pinning costs tensors where a repeat's two live at once, one stays in GDDR, or a class
         // takes its room in every repeat while the tensors themselves would share it (a layer's
@@ -834,7 +1053,6 @@ impl Plan {
         period: Option<Period>,
         leave: LeaveOut,
     ) -> Plan {
-        let mut clock = Clock::new();
         let (neediest, _) = neediest(g);
         // Each tensor on its own first.
         let mut reason: Vec<Option<Reason>> = g
@@ -863,7 +1081,6 @@ impl Plan {
                 }
             })
             .collect();
-        clock.lap("reasons");
         let dropped: BTreeSet<usize> = (0..g.tensors.len())
             .filter(|&t| {
                 reason[t] == Some(Reason::NeverRead) && g.tensors[t].uses.iter().all(|u| u.plain)
@@ -915,63 +1132,129 @@ impl Plan {
             }
         }
         classes.retain(|m| reason[m[0]].is_none());
-        clock.lap("classes");
-        // Place, and drop the costliest class until the rest fit. Which goes first depends on
-        // the class alone, so the drops' order is made once; while more bytes live at one op
-        // than the budget holds no placing fits, so those drops are made without placing; and a
-        // drop places again only from where the dropped class stood (`FirstFit`). Each class
-        // placed again for each drop was cubic, then quadratic, in the classes: minutes for a
-        // 64-layer step, hours for its chunk.
-        let (fit, region, drops, certain) = fit_within(g, &classes, budget, leave);
-        clock.lap("place");
-        clock.note(format!(
-            "{} classes, {drops} dropped ({certain} by the bytes live at one op)",
-            classes.len()
-        ));
-        let mut place: Vec<Place> = reason
+        let stats = std::env::var_os("TT_PROBE_RESIDENCY_STATS").is_some();
+        let (started, mut fits) = (std::time::Instant::now(), 0usize);
+        // Each class's lifetimes and bytes, once (`class_bytes` reads every use of its members).
+        let unit: Vec<u64> = g.tensors.iter().map(Tensor::bytes_a_unit).collect();
+        let lives: Vec<Vec<(usize, usize)>> = classes
             .iter()
-            .map(|r| Place::Gddr(r.unwrap_or(Reason::Room)))
+            .map(|m| m.iter().filter_map(|&t| g.tensors[t].lifetime()).collect())
             .collect();
-        let kept = (0..classes.len()).filter(|&c| !fit.gone[c]);
-        for (class, c) in kept.enumerate() {
-            let bytes = fit.bytes[c];
-            for &t in &classes[c] {
-                place[t] = Place::Resident {
-                    class,
-                    offset: fit.at[c],
-                    bytes,
-                };
+        let bytes: Vec<u64> = classes
+            .iter()
+            .map(|m| m.iter().map(|&t| unit[t]).max().unwrap_or(0))
+            .collect();
+        // The order the classes are left out in: each class's cost is its own, so leaving out the
+        // costliest of what is left, one at a time, takes them in one order fixed at the start
+        // (the later class first on a tie, as the index broke it).
+        let mut out: Vec<usize> = (0..classes.len()).collect();
+        match leave {
+            LeaveOut::Longest => {
+                let cost: Vec<u64> = (0..classes.len())
+                    .map(|c| {
+                        let life: usize = lives[c].iter().map(|(a, b)| b - a + 1).sum();
+                        bytes[c] * life as u64
+                    })
+                    .collect();
+                out.sort_by(|&a, &b| (cost[b], b).cmp(&(cost[a], a)));
+            }
+            LeaveOut::LeastSpared => {
+                // `spared / bytes`, compared across: `spared_a * bytes_b` against the other.
+                let of: Vec<(u128, u128)> = classes
+                    .iter()
+                    .enumerate()
+                    .map(|(c, m)| {
+                        let spared: u64 = m
+                            .iter()
+                            .map(|&t| g.tensors[t].gddr_bytes().iter().sum::<u64>())
+                            .sum();
+                        (spared as u128, bytes[c].max(1) as u128)
+                    })
+                    .collect();
+                out.sort_by(|&a, &b| {
+                    (of[a].0 * of[b].1)
+                        .cmp(&(of[b].0 * of[a].1))
+                        .then(b.cmp(&a))
+                });
             }
         }
-        let held = match rows {
-            Rows::Held(h) => place
-                .iter()
-                .enumerate()
-                .filter(|&(t, p)| matches!(p, Place::Resident { .. }) && g.tensors[t].replicated())
-                .map(|(t, _)| {
-                    let readers: Vec<usize> = g.tensors[t].read_by().into_keys().collect();
-                    let (holders, of) = holders(&readers, h);
-                    (t, Held { holders, of })
-                })
-                .collect(),
-            _ => BTreeMap::new(),
-        };
-        clock.lap("held");
-        clock.report(match (period.is_some(), leave) {
-            (true, LeaveOut::Longest) => "pinned, longest",
-            (true, LeaveOut::LeastSpared) => "pinned, least spared",
-            (false, LeaveOut::Longest) => "unpinned, longest",
-            (false, LeaveOut::LeastSpared) => "unpinned, least spared",
-        });
-        Plan {
-            place,
-            region,
-            budget,
-            neediest,
-            period,
-            pinned: true,
-            held,
-            dropped,
+        // A fit's region is at least the bytes of the classes live at any one op (they meet
+        // pairwise, so their ranges are disjoint): while that exceeds the budget no fit can fit,
+        // and the class is left out without one. The first fit that fits is the plan, as when every
+        // count was fitted.
+        let mut live = LiveBytes::new(g.ops.len());
+        for c in 0..classes.len() {
+            for &(a, b) in &lives[c] {
+                live.add(a, b, bytes[c] as i64);
+            }
+        }
+        let mut left_out = vec![false; classes.len()];
+        let mut next = 0;
+        loop {
+            if next == classes.len() || live.max() <= budget as i64 {
+                fits += 1;
+                let kept: Vec<usize> = (0..classes.len()).filter(|&c| !left_out[c]).collect();
+                let (offsets, region) = first_fit(&lives, &bytes, &kept, g.ops.len());
+                if region <= budget || kept.is_empty() {
+                    if stats {
+                        eprintln!(
+                            "RESIDENCY make_inner {leave:?} pinned {}: {} classes, {} kept, {fits} fits, {:.3} s",
+                            period.is_some(),
+                            classes.len(),
+                            kept.len(),
+                            started.elapsed().as_secs_f64()
+                        );
+                    }
+                    let mut place: Vec<Place> = reason
+                        .iter()
+                        .map(|r| Place::Gddr(r.unwrap_or(Reason::Room)))
+                        .collect();
+                    for (k, &c) in kept.iter().enumerate() {
+                        for &t in &classes[c] {
+                            place[t] = Place::Resident {
+                                class: k,
+                                offset: offsets[c],
+                                bytes: bytes[c],
+                            };
+                        }
+                    }
+                    let held = match rows {
+                        Rows::Held(h) => place
+                            .iter()
+                            .enumerate()
+                            .filter(|&(t, p)| {
+                                matches!(p, Place::Resident { .. }) && g.tensors[t].replicated()
+                            })
+                            .map(|(t, _)| {
+                                let readers: Vec<usize> =
+                                    g.tensors[t].read_by().into_keys().collect();
+                                let (holders, of) = holders(&readers, h);
+                                (t, Held { holders, of })
+                            })
+                            .collect(),
+                        _ => BTreeMap::new(),
+                    };
+                    return Plan {
+                        place,
+                        region,
+                        budget,
+                        neediest,
+                        period,
+                        pinned: true,
+                        held,
+                        dropped,
+                    };
+                }
+            }
+            let c = out[next];
+            next += 1;
+            left_out[c] = true;
+            for &(a, b) in &lives[c] {
+                live.add(a, b, -(bytes[c] as i64));
+            }
+            for &t in &classes[c] {
+                reason[t] = Some(Reason::Room);
+            }
         }
     }
 
@@ -999,31 +1282,18 @@ impl Plan {
                 return Err(Hazard::OutOfRegion { tensor: t });
             }
         }
-        // Every two whose lives meet, by when they start (a sweep, not every pair: a 64-layer
-        // chunk has tens of thousands); the first pair in tensor order is the one reported.
-        let mut by_start: Vec<usize> = (0..resident.len()).collect();
-        by_start.sort_by_key(|&i| resident[i].3 .0);
-        let mut first: Option<(usize, usize)> = None;
-        for (x, &i) in by_start.iter().enumerate() {
-            let (_, oa, ba, (_, ea)) = resident[i];
-            for &j in &by_start[x + 1..] {
-                let (_, ob, bb, (sb, _)) = resident[j];
-                if sb > ea {
-                    break;
-                }
-                if oa < ob + bb && ob < oa + ba {
-                    let pair = (i.min(j), i.max(j));
-                    first = Some(first.map_or(pair, |f| f.min(pair)));
+        for (i, &(a, oa, ba, (sa, ea))) in resident.iter().enumerate() {
+            for &(b, ob, bb, (sb, eb)) in &resident[i + 1..] {
+                let bytes_meet = oa < ob + bb && ob < oa + ba;
+                let lives_meet = sa <= eb && sb <= ea;
+                if bytes_meet && lives_meet {
+                    return Err(Hazard::Overlap {
+                        a,
+                        b,
+                        op: sa.max(sb),
+                    });
                 }
             }
-        }
-        if let Some((i, j)) = first {
-            let ((a, _, _, (sa, _)), (b, _, _, (sb, _))) = (resident[i], resident[j]);
-            return Err(Hazard::Overlap {
-                a,
-                b,
-                op: sa.max(sb),
-            });
         }
         for &t in &self.dropped {
             let tensor = &g.tensors[t];
@@ -1316,6 +1586,9 @@ pub struct Applied {
     /// The (op, unit) lists that move a resident or dropped tensor in the plan pass, made when
     /// first asked ([`Applied::touches`]; forgotten when the plan changes).
     touched: std::sync::OnceLock<BTreeSet<(usize, usize)>>,
+    /// What the L2 graph's passes decided for the planned capture's tile ops
+    /// ([`crate::graph::Decisions`]): none yet (G0).
+    pub decisions: std::sync::Arc<crate::graph::Decisions>,
 }
 
 impl Applied {
@@ -1360,6 +1633,7 @@ impl Applied {
             coords,
             holds,
             touched: Default::default(),
+            decisions: Default::default(),
         })
     }
 
@@ -1802,73 +2076,8 @@ fn describe(g: &Graph, t: usize) -> String {
     s
 }
 
-/// Place `classes` within `budget`, dropping them in [`drop_order`] until the rest fit: the
-/// placing, its region, how many were dropped, and how many of those without placing.
-fn fit_within(
-    g: &Graph,
-    classes: &[Vec<usize>],
-    budget: u64,
-    leave: LeaveOut,
-) -> (FirstFit, u64, usize, usize) {
-    let mut fit = FirstFit::new(g, classes, budget);
-    let order = drop_order(g, classes, leave);
-    let certain = fit.certain_drops(&order);
-    for &c in &order[..certain] {
-        fit.drop(c);
-    }
-    let mut drops = certain;
-    let region = loop {
-        if let Some(region) = fit.place() {
-            break region;
-        }
-        fit.drop(order[drops]);
-        drops += 1;
-    };
-    (fit, region, drops, certain)
-}
-
-/// The order a plan's loop drops `classes` in while they do not fit, first first: what holds
-/// the most region longest (bytes times the ops its members live), or what spares the least a
-/// byte (the GDDR bytes its members avoid over its bytes); the later class first on a tie.
-fn drop_order(g: &Graph, classes: &[Vec<usize>], leave: LeaveOut) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..classes.len()).collect();
-    match leave {
-        LeaveOut::Longest => {
-            let cost: Vec<u64> = classes
-                .iter()
-                .map(|m| {
-                    let life: usize = m
-                        .iter()
-                        .filter_map(|&t| g.tensors[t].lifetime())
-                        .map(|(a, b)| b - a + 1)
-                        .sum();
-                    class_bytes(g, m) * life as u64
-                })
-                .collect();
-            order.sort_by_key(|&c| std::cmp::Reverse((cost[c], c)));
-        }
-        LeaveOut::LeastSpared => {
-            // `spared / bytes`, compared across: `spared_a * bytes_b` against the other.
-            let of: Vec<(u128, u128)> = classes
-                .iter()
-                .map(|m| {
-                    let spared: u64 = m
-                        .iter()
-                        .map(|&t| g.tensors[t].gddr_bytes().iter().sum::<u64>())
-                        .sum();
-                    (spared as u128, class_bytes(g, m).max(1) as u128)
-                })
-                .collect();
-            order.sort_by(|&a, &b| {
-                let ((sa, ba), (sb, bb)) = (of[a], of[b]);
-                (sa * bb).cmp(&(sb * ba)).then(b.cmp(&a))
-            });
-        }
-    }
-    order
-}
-
 /// Bytes a class's address holds: its largest member.
+#[cfg(test)]
 fn class_bytes(g: &Graph, members: &[usize]) -> u64 {
     members
         .iter()
@@ -1877,415 +2086,626 @@ fn class_bytes(g: &Graph, members: &[usize]) -> u64 {
         .unwrap_or(0)
 }
 
-/// Where a plan's making (or a capture's barrier analysis) spends its time, printed with
-/// `TT_CAPTURE_TIMES=1`.
-pub(crate) struct Clock {
-    on: bool,
-    at: std::time::Instant,
-    laps: Vec<String>,
+/// The bytes of the classes live at each op, under range additions: a segment tree's maximum.
+struct LiveBytes {
+    n: usize,
+    max: Vec<i64>,
+    add: Vec<i64>,
 }
 
-impl Clock {
-    pub(crate) fn new() -> Self {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on = *ON.get_or_init(|| std::env::var("TT_CAPTURE_TIMES").as_deref() == Ok("1"));
-        Self {
-            on,
-            at: std::time::Instant::now(),
-            laps: Vec::new(),
+impl LiveBytes {
+    fn new(ops: usize) -> Self {
+        let n = ops.max(1).next_power_of_two();
+        LiveBytes {
+            n,
+            max: vec![0; 2 * n],
+            add: vec![0; 2 * n],
         }
     }
 
-    pub(crate) fn lap(&mut self, what: &str) {
-        if self.on {
-            self.laps
-                .push(format!("{what} {:.2} s", self.at.elapsed().as_secs_f64()));
-            self.at = std::time::Instant::now();
-        }
+    /// Add `v` at every op of `a..=b`.
+    fn add(&mut self, a: usize, b: usize, v: i64) {
+        self.add_at(1, 0, self.n - 1, a, b, v);
     }
 
-    fn note(&mut self, what: String) {
-        if self.on {
-            self.laps.push(what);
-        }
-    }
-
-    fn report(&self, what: &str) {
-        self.report_as(&format!("plan candidate ({what})"));
-    }
-
-    pub(crate) fn report_as(&self, what: &str) {
-        if self.on {
-            eprintln!("tt-kernels {what}: {}", self.laps.join(", "));
-        }
-    }
-}
-
-/// [`assign`] made once for the drop loop of a plan: the classes' placing order (first op, bytes
-/// largest first, then index), and a placing that a drop changes only where it must.
-///
-/// A class's offset depends only on the offsets of the classes before it in the order that it
-/// lives beside. A drop therefore places again only the classes after it that live beside it,
-/// and after them only those beside a class whose offset changed, in the order; a placing that
-/// outgrows the budget stops at the class that outgrew it. Which classes live beside which is
-/// found by when they live (a segment tree over the ops for the lifetimes that hold a lifetime's
-/// first op, and the lifetimes that start inside it), not by a table of every pair: a 64-layer
-/// chunk's classes are too many for one. Every placing is [`assign`]'s of the classes not
-/// dropped.
-struct FirstFit {
-    bytes: Vec<u64>,
-    lives: Vec<Vec<(usize, usize)>>,
-    order: Vec<usize>,
-    /// Where each class stands in `order`.
-    pos: Vec<usize>,
-    gone: Vec<bool>,
-    at: Vec<u64>,
-    /// `order[..done]` are placed (or gone).
-    done: usize,
-    /// `order[done - 1]` outgrew the budget.
-    failed: bool,
-    budget: u64,
-    /// Segment tree over the ops: node `k` lists the placed classes one of whose lifetimes covers
-    /// all its ops (and not its parent's).
-    leaves: usize,
-    nodes: Vec<Vec<u32>>,
-    /// The placed classes a lifetime of which starts at op `k`, and which ops have any.
-    starts: Vec<Vec<u32>>,
-    busy: Vec<u64>,
-    seen: Vec<u32>,
-    stamp: u32,
-    found: Vec<usize>,
-    conflicts: Vec<(u64, u64)>,
-}
-
-impl FirstFit {
-    fn new(g: &Graph, classes: &[Vec<usize>], budget: u64) -> Self {
-        let n = classes.len();
-        let lives: Vec<Vec<(usize, usize)>> = classes
-            .iter()
-            .map(|m| {
-                let mut l: Vec<(usize, usize)> =
-                    m.iter().filter_map(|&t| g.tensors[t].lifetime()).collect();
-                l.sort_unstable();
-                l
-            })
-            .collect();
-        let bytes: Vec<u64> = classes.iter().map(|m| class_bytes(g, m)).collect();
-        let start = |c: usize| lives[c].first().map_or(0, |l| l.0);
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by_key(|&c| (start(c), std::cmp::Reverse(bytes[c]), c));
-        let mut pos = vec![0; n];
-        for (i, &c) in order.iter().enumerate() {
-            pos[c] = i;
-        }
-        let span = lives.iter().flatten().map(|l| l.1 + 1).max().unwrap_or(1);
-        let leaves = span.next_power_of_two();
-        Self {
-            bytes,
-            lives,
-            order,
-            pos,
-            gone: vec![false; n],
-            at: vec![0; n],
-            done: 0,
-            failed: false,
-            budget,
-            leaves,
-            nodes: vec![Vec::new(); 2 * leaves],
-            starts: vec![Vec::new(); leaves],
-            busy: vec![0; leaves.div_ceil(64)],
-            seen: vec![0; n],
-            stamp: 0,
-            found: Vec::new(),
-            conflicts: Vec::new(),
-        }
-    }
-
-    /// How many of `drops` (in their order) must go before any placing of the rest can fit the
-    /// budget: while more bytes live at one op than it holds, none can, so those drops are the
-    /// loop's anyway.
-    fn certain_drops(&self, drops: &[usize]) -> usize {
-        // Bytes live at each op, as a segment tree: `add` is what a node adds to all its ops,
-        // `most` the most at one of them, `add` included.
-        let size = self.leaves;
-        let mut add = vec![0i128; 2 * size];
-        let mut most = vec![0i128; 2 * size];
-        fn update(
-            (add, most): (&mut [i128], &mut [i128]),
-            (k, lo, hi): (usize, usize, usize),
-            (a, b): (usize, usize),
-            v: i128,
-        ) {
-            if b < lo || hi < a {
-                return;
-            }
-            if a <= lo && hi <= b {
-                add[k] += v;
-                most[k] += v;
-                return;
-            }
-            let mid = (lo + hi) / 2;
-            update((add, most), (2 * k, lo, mid), (a, b), v);
-            update((add, most), (2 * k + 1, mid + 1, hi), (a, b), v);
-            most[k] = add[k] + most[2 * k].max(most[2 * k + 1]);
-        }
-        // One class's lifetimes as disjoint spans, so its bytes count once an op.
-        let merged = |c: usize| {
-            let mut out: Vec<(usize, usize)> = Vec::new();
-            for &(s, e) in &self.lives[c] {
-                match out.last_mut() {
-                    Some(last) if s <= last.1 => last.1 = last.1.max(e),
-                    _ => out.push((s, e)),
-                }
-            }
-            out
-        };
-        let mut live = vec![0i128; size + 1];
-        for (c, &bytes) in self.bytes.iter().enumerate() {
-            for (s, e) in merged(c) {
-                live[s] += i128::from(bytes);
-                live[e + 1] -= i128::from(bytes);
-            }
-        }
-        let mut sum = 0;
-        for k in 0..size {
-            sum += live[k];
-            most[size + k] = sum;
-            add[size + k] = sum;
-        }
-        for k in (1..size).rev() {
-            most[k] = most[2 * k].max(most[2 * k + 1]);
-        }
-        let mut n = 0;
-        while n < drops.len() && most[1] > i128::from(self.budget) {
-            let c = drops[n];
-            for span in merged(c) {
-                let v = -i128::from(self.bytes[c]);
-                update((&mut add, &mut most), (1, 0, size - 1), span, v);
-            }
-            n += 1;
-        }
-        n
-    }
-
-    /// Place what is left; the region's bytes if it fits the budget (`at` then holds each
-    /// class's offset), `None` at the first class that outgrows it.
-    fn place(&mut self) -> Option<u64> {
-        if self.failed {
-            return None;
-        }
-        while self.done < self.order.len() {
-            let c = self.order[self.done];
-            self.done += 1;
-            if self.gone[c] {
-                continue;
-            }
-            self.at[c] = self.first_fit(c);
-            self.insert(c);
-            if self.at[c] + self.bytes[c] > self.budget {
-                self.failed = true;
-                return None;
-            }
-        }
-        Some(
-            (0..self.bytes.len())
-                .filter(|&c| !self.gone[c])
-                .map(|c| self.at[c] + self.bytes[c])
-                .max()
-                .unwrap_or(0),
-        )
-    }
-
-    /// Take class `c` out, and place again what that moves.
-    fn drop(&mut self, c: usize) {
-        self.gone[c] = true;
-        let p = self.pos[c];
-        if p >= self.done {
+    fn add_at(&mut self, node: usize, lo: usize, hi: usize, a: usize, b: usize, v: i64) {
+        if b < lo || hi < a {
             return;
         }
-        if self.failed && p == self.done - 1 {
-            self.failed = false;
+        if a <= lo && hi <= b {
+            self.max[node] += v;
+            self.add[node] += v;
+            return;
         }
-        let mut queue = std::collections::BinaryHeap::new();
-        self.beside(c);
-        self.queue_later(p, &mut queue);
-        self.remove(c);
-        let mut last = None;
-        while let Some(std::cmp::Reverse(q)) = queue.pop() {
-            // Queued once by each neighbour that moved: placed again once.
-            if q >= self.done || last == Some(q) {
-                continue;
-            }
-            last = Some(q);
-            let d = self.order[q];
-            self.beside(d);
-            let at = self.fit_among_found(d);
-            if at == self.at[d] {
-                continue;
-            }
-            self.at[d] = at;
-            if at + self.bytes[d] > self.budget {
-                // The placing now stops here: what came after it is not placed.
-                for i in q + 1..self.done {
-                    let e = self.order[i];
-                    if !self.gone[e] {
-                        self.remove(e);
+        let mid = (lo + hi) / 2;
+        self.add_at(2 * node, lo, mid, a, b, v);
+        self.add_at(2 * node + 1, mid + 1, hi, a, b, v);
+        self.max[node] = self.add[node] + self.max[2 * node].max(self.max[2 * node + 1]);
+    }
+
+    /// The most at any op.
+    fn max(&self) -> i64 {
+        self.max[1]
+    }
+}
+
+/// Ops a bucket of [`first_fit`]'s holds: a placed class is found by the buckets its lifetimes
+/// touch.
+const BUCKET_OPS: usize = 64;
+
+/// First fit of the classes `kept` over their lifetimes `lives` (ops `0..ops`), earliest first (then
+/// largest, then first): each class's offset (indexed as `lives`), and the region's bytes. A class
+/// goes at the lowest of `0` and the conflicting classes' aligned ends where it meets none of the
+/// classes placed before it whose lifetimes it meets. Those are found by buckets of ops, and the
+/// lowest free place by the conflicts sorted by their starts: the same places as a scan of every
+/// placed class against every candidate.
+fn first_fit(
+    lives: &[Vec<(usize, usize)>],
+    bytes: &[u64],
+    kept: &[usize],
+    ops: usize,
+) -> (Vec<u64>, u64) {
+    let mut order: Vec<usize> = kept.to_vec();
+    order.sort_by_key(|&c| {
+        let start = lives[c].iter().map(|l| l.0).min().unwrap_or(0);
+        (start, std::cmp::Reverse(bytes[c]), c)
+    });
+    let meet = |a: &[(usize, usize)], b: &[(usize, usize)]| {
+        a.iter()
+            .any(|&(sa, ea)| b.iter().any(|&(sb, eb)| sa <= eb && sb <= ea))
+    };
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); ops / BUCKET_OPS + 1];
+    let bucket = |op: usize| (op / BUCKET_OPS).min(ops / BUCKET_OPS);
+    let mut offsets = vec![0u64; lives.len()];
+    let mut seen = vec![usize::MAX; lives.len()];
+    let mut region = 0;
+    let mut conflicts: Vec<(u64, u64)> = Vec::new();
+    for c in order {
+        conflicts.clear();
+        for &(s, e) in &lives[c] {
+            for placed in &buckets[bucket(s)..=bucket(e)] {
+                for &d in placed {
+                    if seen[d] != c {
+                        seen[d] = c;
+                        if meet(&lives[c], &lives[d]) {
+                            conflicts.push((offsets[d], offsets[d] + bytes[d]));
+                        }
                     }
                 }
-                self.done = q + 1;
-                self.failed = true;
-                return;
-            }
-            if q == self.done - 1 {
-                self.failed = false;
-            }
-            self.queue_later(q, &mut queue);
-        }
-    }
-
-    /// Queue (by their place in the order) the classes in `found` after place `p`.
-    fn queue_later(
-        &self,
-        p: usize,
-        queue: &mut std::collections::BinaryHeap<std::cmp::Reverse<usize>>,
-    ) {
-        for &d in &self.found {
-            if self.pos[d] > p {
-                queue.push(std::cmp::Reverse(self.pos[d]));
             }
         }
-    }
-
-    /// The lowest of 0 and its placed earlier neighbours' aligned ends where `c` overlaps none:
-    /// going up the neighbours by their offsets, past each that overlaps.
-    fn first_fit(&mut self, c: usize) -> u64 {
-        self.beside(c);
-        self.fit_among_found(c)
-    }
-
-    /// [`FirstFit::first_fit`] with `found` holding `c`'s neighbours.
-    fn fit_among_found(&mut self, c: usize) -> u64 {
-        let p = self.pos[c];
-        self.conflicts.clear();
-        for &d in &self.found {
-            if self.pos[d] < p {
-                self.conflicts
-                    .push((self.at[d], self.at[d] + self.bytes[d]));
-            }
+        // The lowest candidate whose range meets no conflict: none of those starting below its
+        // end reaches past its start (their ends' running maximum).
+        conflicts.sort_unstable();
+        let mut reach = Vec::with_capacity(conflicts.len());
+        let mut most = 0;
+        for &(_, e) in &conflicts {
+            most = most.max(e);
+            reach.push(most);
         }
-        self.conflicts.sort_unstable();
-        let bytes = self.bytes[c];
-        let mut at = 0;
-        for &(s, e) in &self.conflicts {
-            if s >= at + bytes {
-                break;
-            }
-            if e > at {
-                at = e.div_ceil(ALIGN) * ALIGN;
-            }
-        }
-        at
-    }
-
-    /// The placed classes but `c` one of whose lifetimes meets one of `c`'s, into `found`.
-    fn beside(&mut self, c: usize) {
-        self.stamp = self.stamp.wrapping_add(1);
-        if self.stamp == 0 {
-            self.seen.fill(0);
-            self.stamp = 1;
-        }
-        self.seen[c] = self.stamp;
-        self.found.clear();
-        for &(s, e) in &self.lives[c] {
-            // The lifetimes that hold `s`.
-            let mut k = s + self.leaves;
-            while k >= 1 {
-                for &d in &self.nodes[k] {
-                    let d = d as usize;
-                    if self.seen[d] != self.stamp {
-                        self.seen[d] = self.stamp;
-                        self.found.push(d);
-                    }
+        let mut candidates: Vec<u64> = std::iter::once(0)
+            .chain(
+                conflicts
+                    .iter()
+                    .map(|&(_, end)| end.div_ceil(ALIGN) * ALIGN),
+            )
+            .collect();
+        candidates.sort_unstable();
+        let at = candidates
+            .into_iter()
+            .find(|&at| {
+                let below = conflicts.partition_point(|&(s, _)| s < at + bytes[c]);
+                below == 0 || reach[below - 1] <= at
+            })
+            .expect("past every conflict fits");
+        offsets[c] = at;
+        region = region.max(at + bytes[c]);
+        for &(s, e) in &lives[c] {
+            for placed in &mut buckets[bucket(s)..=bucket(e)] {
+                if placed.last() != Some(&c) {
+                    placed.push(c);
                 }
-                k /= 2;
             }
-            // The lifetimes that start after `s`, by `e`.
-            let mut t = s + 1;
-            while t <= e && t < self.leaves {
-                let w = self.busy[t / 64] >> (t % 64);
-                if w == 0 {
-                    t = (t / 64 + 1) * 64;
+        }
+    }
+    (offsets, region)
+}
+
+/// The planner as it was before `docs/plans/residency-scaling.md` (one class left out a fit, each
+/// fit quadratic in the classes): the reference the new one is held to, plan for plan.
+#[cfg(test)]
+impl Plan {
+    pub(crate) fn make_rows_reference(
+        g: &Graph,
+        budget: u64,
+        rows: Rows,
+        capable: impl Fn(&Op, &Use) -> bool,
+    ) -> Plan {
+        let period = period(&g.ops.iter().map(|o| &o.signature).collect::<Vec<_>>());
+        let make =
+            |period, leave| Self::make_inner_reference(g, budget, rows, &capable, period, leave);
+        let pinned = make(period, LeaveOut::Longest);
+        let room = |p: &Plan| p.place.contains(&Place::Gddr(Reason::Room));
+        // Pinning costs tensors where a repeat's two live at once, one stays in GDDR, or a class
+        // takes its room in every repeat while the tensors themselves would share it (a layer's
+        // products' outputs beside its residual stream, Phase 3).
+        let costs = period.is_some()
+            && pinned.place.iter().any(|p| {
+                matches!(
+                    p,
+                    Place::Gddr(Reason::OutlivesPeriod | Reason::RepeatInGddr | Reason::Room)
+                )
+            });
+        // The candidates, the first kept on a tie: pinned, then not, each leaving out first what
+        // holds the most region longest, then what spares the least a byte (Phase 4: a mask or a
+        // table every layer reads lives the whole step and spares the most).
+        let mut candidates = vec![(pinned, true)];
+        if costs {
+            candidates.push((make(None, LeaveOut::Longest), false));
+        }
+        if room(&candidates[0].0) {
+            candidates.push((make(period, LeaveOut::LeastSpared), true));
+        }
+        if period.is_some() && candidates.iter().any(|(p, pinned)| !pinned && room(p)) {
+            candidates.push((make(None, LeaveOut::LeastSpared), false));
+        }
+        let spared = |p: &Plan| p.gddr_avoided(g).iter().sum::<u64>();
+        let mut best = 0;
+        for (i, (p, _)) in candidates.iter().enumerate() {
+            if spared(p) > spared(&candidates[best].0) {
+                best = i;
+            }
+        }
+        let (plan, is_pinned) = candidates.swap_remove(best);
+        if is_pinned {
+            plan
+        } else {
+            Plan { period, ..plan }.unpinned()
+        }
+    }
+
+    fn make_inner_reference(
+        g: &Graph,
+        budget: u64,
+        rows: Rows,
+        capable: &impl Fn(&Op, &Use) -> bool,
+        period: Option<Period>,
+        leave: LeaveOut,
+    ) -> Plan {
+        let (neediest, _) = neediest(g);
+        // Each tensor on its own first.
+        let mut reason: Vec<Option<Reason>> = g
+            .tensors
+            .iter()
+            .map(|t| {
+                if !t.internal {
+                    Some(Reason::Output)
+                } else if !t.uses.iter().any(Use::reads) {
+                    Some(Reason::NeverRead)
+                } else if !t.uses[0].writes() {
+                    Some(Reason::ReadFirst)
+                } else if t.uses.iter().any(|u| u.reads() && u.writes()) {
+                    Some(Reason::ReadAndWritten)
+                } else if t.uses.iter().any(|u| !capable(&g.ops[u.op], u))
+                    || t.replicated()
+                        && match rows {
+                            Rows::Gddr => true,
+                            Rows::Multicast => false,
+                            Rows::Held(_) => !t.read_alike(),
+                        }
+                {
+                    Some(Reason::NoPath)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let dropped: BTreeSet<usize> = (0..g.tensors.len())
+            .filter(|&t| {
+                reason[t] == Some(Reason::NeverRead) && g.tensors[t].uses.iter().all(|u| u.plain)
+            })
+            .collect();
+        // Tensors at one place of two layers share an address: the `j`th tensor op `k` touches,
+        // and the `j`th the op a period later does.
+        let n = g.tensors.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        if let Some(per) = period {
+            for k in per.span() {
+                let next = k + per.p;
+                if !per.span().contains(&next) {
                     continue;
                 }
-                t += w.trailing_zeros() as usize;
-                if t > e {
-                    break;
-                }
-                for &d in &self.starts[t] {
-                    let d = d as usize;
-                    if self.seen[d] != self.stamp {
-                        self.seen[d] = self.stamp;
-                        self.found.push(d);
+                for (&a, &b) in g.ops[k].tensors.iter().zip(&g.ops[next].tensors) {
+                    let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
+                    if ra != rb {
+                        parent[ra.max(rb)] = ra.min(rb);
                     }
                 }
-                t += 1;
             }
         }
-    }
-
-    /// The canonical nodes of the ops `s..=e`.
-    fn cover(leaves: usize, (s, e): (usize, usize), mut f: impl FnMut(usize)) {
-        let (mut l, mut r) = (s + leaves, e + leaves + 1);
-        while l < r {
-            if l & 1 == 1 {
-                f(l);
-                l += 1;
-            }
-            if r & 1 == 1 {
-                r -= 1;
-                f(r);
-            }
-            l /= 2;
-            r /= 2;
+        let mut classes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for t in 0..n {
+            let r = root(&mut parent, t);
+            classes.entry(r).or_default().push(t);
         }
-    }
-
-    fn insert(&mut self, c: usize) {
-        let id = c as u32;
-        for i in 0..self.lives[c].len() {
-            let (s, e) = self.lives[c][i];
-            let nodes = &mut self.nodes;
-            Self::cover(self.leaves, (s, e), |k| nodes[k].push(id));
-            self.starts[s].push(id);
-            self.busy[s / 64] |= 1 << (s % 64);
+        let mut classes: Vec<Vec<usize>> = classes.into_values().collect();
+        for members in &classes {
+            if members.len() > 1 && members.iter().any(|&t| reason[t].is_some()) {
+                for &t in members {
+                    reason[t].get_or_insert(Reason::RepeatInGddr);
+                }
+            }
         }
-    }
-
-    fn remove(&mut self, c: usize) {
-        let id = c as u32;
-        let take = |v: &mut Vec<u32>| {
-            let i = v
+        // A class's members must live one after another.
+        for members in &classes {
+            let mut spans: Vec<(usize, usize)> = members
                 .iter()
-                .position(|&x| x == id)
-                .expect("a placed class is listed");
-            v.swap_remove(i);
-        };
-        for i in 0..self.lives[c].len() {
-            let (s, e) = self.lives[c][i];
-            let nodes = &mut self.nodes;
-            Self::cover(self.leaves, (s, e), |k| take(&mut nodes[k]));
-            take(&mut self.starts[s]);
-            if self.starts[s].is_empty() {
-                self.busy[s / 64] &= !(1 << (s % 64));
+                .filter(|&&t| reason[t].is_none())
+                .filter_map(|&t| g.tensors[t].lifetime())
+                .collect();
+            spans.sort_unstable();
+            if spans.windows(2).any(|w| w[1].0 <= w[0].1) {
+                for &t in members {
+                    reason[t].get_or_insert(Reason::OutlivesPeriod);
+                }
             }
+        }
+        classes.retain(|m| reason[m[0]].is_none());
+        // Place, and drop the costliest class until the rest fit.
+        loop {
+            let (offsets, region) = assign_reference(g, &classes);
+            if region <= budget || classes.is_empty() {
+                let mut place: Vec<Place> = reason
+                    .iter()
+                    .map(|r| Place::Gddr(r.unwrap_or(Reason::Room)))
+                    .collect();
+                for (c, members) in classes.iter().enumerate() {
+                    let bytes = class_bytes(g, members);
+                    for &t in members {
+                        place[t] = Place::Resident {
+                            class: c,
+                            offset: offsets[c],
+                            bytes,
+                        };
+                    }
+                }
+                let held = match rows {
+                    Rows::Held(h) => place
+                        .iter()
+                        .enumerate()
+                        .filter(|&(t, p)| {
+                            matches!(p, Place::Resident { .. }) && g.tensors[t].replicated()
+                        })
+                        .map(|(t, _)| {
+                            let readers: Vec<usize> = g.tensors[t].read_by().into_keys().collect();
+                            let (holders, of) = holders(&readers, h);
+                            (t, Held { holders, of })
+                        })
+                        .collect(),
+                    _ => BTreeMap::new(),
+                };
+                return Plan {
+                    place,
+                    region,
+                    budget,
+                    neediest,
+                    period,
+                    pinned: true,
+                    held,
+                    dropped,
+                };
+            }
+            let worst = match leave {
+                LeaveOut::Longest => {
+                    let cost = |m: &Vec<usize>| -> u64 {
+                        let life: usize = m
+                            .iter()
+                            .filter_map(|&t| g.tensors[t].lifetime())
+                            .map(|(a, b)| b - a + 1)
+                            .sum();
+                        class_bytes(g, m) * life as u64
+                    };
+                    let (worst, _) = classes
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|&(i, m)| (cost(m), i))
+                        .expect("not empty");
+                    worst
+                }
+                LeaveOut::LeastSpared => {
+                    // `spared / bytes`, compared across: `spared_a * bytes_b` against the other.
+                    let of = |m: &Vec<usize>| -> (u128, u128) {
+                        let spared: u64 = m
+                            .iter()
+                            .map(|&t| g.tensors[t].gddr_bytes().iter().sum::<u64>())
+                            .sum();
+                        (spared as u128, class_bytes(g, m).max(1) as u128)
+                    };
+                    let (worst, _) = classes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, m)| (i, of(m)))
+                        .min_by(|(i, (sa, ba)), (j, (sb, bb))| {
+                            (sa * bb).cmp(&(sb * ba)).then(j.cmp(i))
+                        })
+                        .expect("not empty");
+                    worst
+                }
+            };
+            for &t in &classes[worst] {
+                reason[t] = Some(Reason::Room);
+            }
+            classes.remove(worst);
         }
     }
 }
 
+/// The reference planner, certified fast enough for the largest recorded captures: its selection
+/// and its first fit as they are, a class's bytes read once, and a fit skipped only where the bytes
+/// live at one op already exceed the budget (a fit puts classes live at one op in disjoint ranges, so
+/// its region is at least their sum; every fit it does make is checked against that bound). The new
+/// planner is held to it where the reference itself takes hours (`docs/plans/residency-scaling.md`).
+#[cfg(test)]
+impl Plan {
+    pub(crate) fn make_rows_certified(
+        g: &Graph,
+        budget: u64,
+        rows: Rows,
+        capable: impl Fn(&Op, &Use) -> bool,
+    ) -> Plan {
+        let period = period(&g.ops.iter().map(|o| &o.signature).collect::<Vec<_>>());
+        let make =
+            |period, leave| Self::make_inner_certified(g, budget, rows, &capable, period, leave);
+        let pinned = make(period, LeaveOut::Longest);
+        let room = |p: &Plan| p.place.contains(&Place::Gddr(Reason::Room));
+        // Pinning costs tensors where a repeat's two live at once, one stays in GDDR, or a class
+        // takes its room in every repeat while the tensors themselves would share it (a layer's
+        // products' outputs beside its residual stream, Phase 3).
+        let costs = period.is_some()
+            && pinned.place.iter().any(|p| {
+                matches!(
+                    p,
+                    Place::Gddr(Reason::OutlivesPeriod | Reason::RepeatInGddr | Reason::Room)
+                )
+            });
+        // The candidates, the first kept on a tie: pinned, then not, each leaving out first what
+        // holds the most region longest, then what spares the least a byte (Phase 4: a mask or a
+        // table every layer reads lives the whole step and spares the most).
+        let mut candidates = vec![(pinned, true)];
+        if costs {
+            candidates.push((make(None, LeaveOut::Longest), false));
+        }
+        if room(&candidates[0].0) {
+            candidates.push((make(period, LeaveOut::LeastSpared), true));
+        }
+        if period.is_some() && candidates.iter().any(|(p, pinned)| !pinned && room(p)) {
+            candidates.push((make(None, LeaveOut::LeastSpared), false));
+        }
+        let spared = |p: &Plan| p.gddr_avoided(g).iter().sum::<u64>();
+        let mut best = 0;
+        for (i, (p, _)) in candidates.iter().enumerate() {
+            if spared(p) > spared(&candidates[best].0) {
+                best = i;
+            }
+        }
+        let (plan, is_pinned) = candidates.swap_remove(best);
+        if is_pinned {
+            plan
+        } else {
+            Plan { period, ..plan }.unpinned()
+        }
+    }
+
+    fn make_inner_certified(
+        g: &Graph,
+        budget: u64,
+        rows: Rows,
+        capable: &impl Fn(&Op, &Use) -> bool,
+        period: Option<Period>,
+        leave: LeaveOut,
+    ) -> Plan {
+        let (neediest, _) = neediest(g);
+        // Each tensor on its own first.
+        let mut reason: Vec<Option<Reason>> = g
+            .tensors
+            .iter()
+            .map(|t| {
+                if !t.internal {
+                    Some(Reason::Output)
+                } else if !t.uses.iter().any(Use::reads) {
+                    Some(Reason::NeverRead)
+                } else if !t.uses[0].writes() {
+                    Some(Reason::ReadFirst)
+                } else if t.uses.iter().any(|u| u.reads() && u.writes()) {
+                    Some(Reason::ReadAndWritten)
+                } else if t.uses.iter().any(|u| !capable(&g.ops[u.op], u))
+                    || t.replicated()
+                        && match rows {
+                            Rows::Gddr => true,
+                            Rows::Multicast => false,
+                            Rows::Held(_) => !t.read_alike(),
+                        }
+                {
+                    Some(Reason::NoPath)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let dropped: BTreeSet<usize> = (0..g.tensors.len())
+            .filter(|&t| {
+                reason[t] == Some(Reason::NeverRead) && g.tensors[t].uses.iter().all(|u| u.plain)
+            })
+            .collect();
+        // Tensors at one place of two layers share an address: the `j`th tensor op `k` touches,
+        // and the `j`th the op a period later does.
+        let n = g.tensors.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        if let Some(per) = period {
+            for k in per.span() {
+                let next = k + per.p;
+                if !per.span().contains(&next) {
+                    continue;
+                }
+                for (&a, &b) in g.ops[k].tensors.iter().zip(&g.ops[next].tensors) {
+                    let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
+                    if ra != rb {
+                        parent[ra.max(rb)] = ra.min(rb);
+                    }
+                }
+            }
+        }
+        let mut classes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for t in 0..n {
+            let r = root(&mut parent, t);
+            classes.entry(r).or_default().push(t);
+        }
+        let mut classes: Vec<Vec<usize>> = classes.into_values().collect();
+        for members in &classes {
+            if members.len() > 1 && members.iter().any(|&t| reason[t].is_some()) {
+                for &t in members {
+                    reason[t].get_or_insert(Reason::RepeatInGddr);
+                }
+            }
+        }
+        // A class's members must live one after another.
+        for members in &classes {
+            let mut spans: Vec<(usize, usize)> = members
+                .iter()
+                .filter(|&&t| reason[t].is_none())
+                .filter_map(|&t| g.tensors[t].lifetime())
+                .collect();
+            spans.sort_unstable();
+            if spans.windows(2).any(|w| w[1].0 <= w[0].1) {
+                for &t in members {
+                    reason[t].get_or_insert(Reason::OutlivesPeriod);
+                }
+            }
+        }
+        classes.retain(|m| reason[m[0]].is_none());
+        // Certified: what the reference computes, with a class's bytes and spared bytes read once
+        // (pure functions of the class), and a fit skipped only where the live-bytes bound proves its
+        // region over the budget -- checked against every fit made.
+        let unit: Vec<u64> = g.tensors.iter().map(Tensor::bytes_a_unit).collect();
+        let gd: Vec<u64> = g
+            .tensors
+            .iter()
+            .map(|t| t.gddr_bytes().iter().sum())
+            .collect();
+        let cb = |m: &Vec<usize>| m.iter().map(|&t| unit[t]).max().unwrap_or(0);
+        let mut live = vec![0u64; g.ops.len().max(1)];
+        let lives = |m: &Vec<usize>| -> Vec<(usize, usize)> {
+            m.iter().filter_map(|&t| g.tensors[t].lifetime()).collect()
+        };
+        for m in &classes {
+            for (a, b) in lives(m) {
+                for o in &mut live[a..=b] {
+                    *o += cb(m);
+                }
+            }
+        }
+        // Place, and drop the costliest class until the rest fit.
+        loop {
+            let bound = live.iter().copied().max().unwrap_or(0);
+            let (offsets, region) = if classes.is_empty() || bound <= budget {
+                let fit = assign_reference(g, &classes);
+                assert!(fit.1 >= bound, "a fit of {} under its bound {bound}", fit.1);
+                fit
+            } else {
+                (Vec::new(), u64::MAX)
+            };
+            if region <= budget || classes.is_empty() {
+                let mut place: Vec<Place> = reason
+                    .iter()
+                    .map(|r| Place::Gddr(r.unwrap_or(Reason::Room)))
+                    .collect();
+                for (c, members) in classes.iter().enumerate() {
+                    let bytes = class_bytes(g, members);
+                    for &t in members {
+                        place[t] = Place::Resident {
+                            class: c,
+                            offset: offsets[c],
+                            bytes,
+                        };
+                    }
+                }
+                let held = match rows {
+                    Rows::Held(h) => place
+                        .iter()
+                        .enumerate()
+                        .filter(|&(t, p)| {
+                            matches!(p, Place::Resident { .. }) && g.tensors[t].replicated()
+                        })
+                        .map(|(t, _)| {
+                            let readers: Vec<usize> = g.tensors[t].read_by().into_keys().collect();
+                            let (holders, of) = holders(&readers, h);
+                            (t, Held { holders, of })
+                        })
+                        .collect(),
+                    _ => BTreeMap::new(),
+                };
+                return Plan {
+                    place,
+                    region,
+                    budget,
+                    neediest,
+                    period,
+                    pinned: true,
+                    held,
+                    dropped,
+                };
+            }
+            let worst = match leave {
+                LeaveOut::Longest => {
+                    let cost = |m: &Vec<usize>| -> u64 {
+                        let life: usize = m
+                            .iter()
+                            .filter_map(|&t| g.tensors[t].lifetime())
+                            .map(|(a, b)| b - a + 1)
+                            .sum();
+                        cb(m) * life as u64
+                    };
+                    let (worst, _) = classes
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|&(i, m)| (cost(m), i))
+                        .expect("not empty");
+                    worst
+                }
+                LeaveOut::LeastSpared => {
+                    // `spared / bytes`, compared across: `spared_a * bytes_b` against the other.
+                    let of = |m: &Vec<usize>| -> (u128, u128) {
+                        let spared: u64 = m.iter().map(|&t| gd[t]).sum();
+                        (spared as u128, cb(m).max(1) as u128)
+                    };
+                    let (worst, _) = classes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, m)| (i, of(m)))
+                        .min_by(|(i, (sa, ba)), (j, (sb, bb))| {
+                            (sa * bb).cmp(&(sb * ba)).then(j.cmp(i))
+                        })
+                        .expect("not empty");
+                    worst
+                }
+            };
+            for (a, b) in lives(&classes[worst]) {
+                for o in &mut live[a..=b] {
+                    *o -= cb(&classes[worst]);
+                }
+            }
+            for &t in &classes[worst] {
+                reason[t] = Some(Reason::Room);
+            }
+            classes.remove(worst);
+        }
+    }
+}
+
+#[cfg(test)]
 /// First fit of `classes` over their members' lifetimes, earliest first: each class's offset, and
 /// the region's bytes.
-#[cfg(test)]
-fn assign(g: &Graph, classes: &[Vec<usize>]) -> (Vec<u64>, u64) {
+fn assign_reference(g: &Graph, classes: &[Vec<usize>]) -> (Vec<u64>, u64) {
     let lives: Vec<Vec<(usize, usize)>> = classes
         .iter()
         .map(|m| m.iter().filter_map(|&t| g.tensors[t].lifetime()).collect())
@@ -2336,6 +2756,216 @@ fn assign(g: &Graph, classes: &[Vec<usize>]) -> (Vec<u64>, u64) {
 mod tests {
     use super::*;
 
+    /// The recorded graphs in `TT_RESIDENCY_GRAPHS` (a directory of [`Graph::write_text`] files:
+    /// `TT_PROBE_RESIDENCY_GRAPHS` writes them), each planned as the session plans it, timed; and
+    /// what the plan is. Host only; `cargo test -p tt-kernels --release --lib bench_recorded --
+    /// --ignored --nocapture` (`docs/plans/residency-scaling.md`).
+    #[test]
+    #[ignore = "a bench over recorded graphs: TT_RESIDENCY_GRAPHS=<dir>"]
+    fn bench_recorded_graphs() {
+        let Some(dir) = std::env::var_os("TT_RESIDENCY_GRAPHS") else {
+            return;
+        };
+        let mut paths: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "graph"))
+            .collect();
+        paths.sort();
+        for path in paths {
+            let f = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
+            let (g, budget, rows) = Graph::read_text(f).unwrap();
+            // What a region of another size would plan (`TT_RESIDENCY_BUDGET=<bytes>`): the graph's
+            // ops as recorded, so its layouts as they were at the recorded budget.
+            let budget = std::env::var("TT_RESIDENCY_BUDGET")
+                .ok()
+                .map_or(budget, |b| b.parse().unwrap());
+            let t0 = std::time::Instant::now();
+            let plan = if std::env::var_os("TT_RESIDENCY_REFERENCE").is_some() {
+                Plan::make_rows_reference(&g, budget, rows, |_, u| u.plain)
+            } else {
+                Plan::make_rows(&g, budget, rows, |_, u| u.plain)
+            };
+            let secs = t0.elapsed().as_secs_f64();
+            let t1 = std::time::Instant::now();
+            let checked = plan.check(&g);
+            let check_secs = t1.elapsed().as_secs_f64();
+            if std::env::var_os("TT_RESIDENCY_CERTIFY").is_some() {
+                let t2 = std::time::Instant::now();
+                let old = Plan::make_rows_certified(&g, budget, rows, |_, u| u.plain);
+                assert_same_plan(&plan, &old, &path.display().to_string());
+                eprintln!(
+                    "BENCH {}: the certified reference's plan ({:.1} s)",
+                    path.display(),
+                    t2.elapsed().as_secs_f64()
+                );
+            }
+            if std::env::var_os("TT_RESIDENCY_COMPARE").is_some() {
+                let old = Plan::make_rows_reference(&g, budget, rows, |_, u| u.plain);
+                assert_same_plan(&plan, &old, &path.display().to_string());
+                eprintln!("BENCH {}: the reference's plan", path.display());
+            }
+            let resident = plan.resident().count();
+            eprintln!(
+                "BENCH {}: {} ops, {} tensors, budget {budget}: planned in {secs:.3} s; region {}, \
+                 {resident} resident, {} dropped, gddr avoided {:?}, pinned {}, signature {:#x}, check \
+                 {:?} in {check_secs:.3} s",
+                path.file_name().unwrap().to_string_lossy(),
+                g.ops.len(),
+                g.tensors.len(),
+                plan.region,
+                plan.dropped.len(),
+                plan.gddr_avoided(&g),
+                plan.pinned,
+                plan.signature(&g),
+                checked
+            );
+        }
+    }
+
+    /// Two plans are one: every field.
+    fn assert_same_plan(new: &Plan, old: &Plan, what: &str) {
+        assert_eq!(new.place, old.place, "{what}: places");
+        assert_eq!(new.region, old.region, "{what}: region");
+        assert_eq!(new.budget, old.budget, "{what}: budget");
+        assert_eq!(new.neediest, old.neediest, "{what}: neediest");
+        assert_eq!(new.period, old.period, "{what}: period");
+        assert_eq!(new.pinned, old.pinned, "{what}: pinned");
+        assert_eq!(new.held, old.held, "{what}: held");
+        assert_eq!(new.dropped, old.dropped, "{what}: dropped");
+    }
+
+    /// A random captured graph: `layers` repeats of a body of `body` ops (some repeats varied, so
+    /// a period is found or not), each op reading a few tensors made before it -- some long-lived
+    /// (a block state), some read on many units alike (a row), some read and written by one op,
+    /// some the capture's output -- and writing one new tensor of 1 to 8 tiles over 1 to 4 units.
+    fn random_graph(seed: u64, layers: usize, body: usize) -> Graph {
+        let mut s = seed | 1;
+        let mut next = move |n: u64| {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 33) % n.max(1)
+        };
+        // The body's shape, repeated: for op `j`, how far back each read reaches, and the shape
+        // of what it writes.
+        let template: Vec<(Vec<usize>, usize, usize, bool)> = (0..body)
+            .map(|_| {
+                let mut reads = Vec::new();
+                for _ in 0..1 + next(3) {
+                    let reach = if next(6) == 0 { 40 } else { 4 };
+                    reads.push(1 + next(reach) as usize);
+                }
+                (
+                    reads,
+                    1 + next(8) as usize,
+                    1 + next(4) as usize,
+                    next(5) == 0,
+                )
+            })
+            .collect();
+        let mut tiles: Vec<usize> = vec![2];
+        type Owned = (usize, usize, bool, Vec<u32>);
+        let mut ops: Vec<(String, Vec<Owned>)> =
+            vec![("head".into(), vec![(0, 0, true, vec![0, 1])])];
+        for _ in 0..layers {
+            let varied = next(4) == 0;
+            for (j, (reads, n, units, alike)) in template.iter().enumerate() {
+                let made = tiles.len();
+                let mut acc = Vec::new();
+                for &back in reads {
+                    let back = if varied && next(3) == 0 {
+                        1 + next(6) as usize
+                    } else {
+                        back
+                    };
+                    let t = made.saturating_sub(back);
+                    let have = tiles[t] as u32;
+                    for u in 0..*units {
+                        let ts: Vec<u32> = if *alike {
+                            (0..have).collect()
+                        } else {
+                            (0..have).filter(|x| *x as usize % units == u).collect()
+                        };
+                        if !ts.is_empty() {
+                            acc.push((t, u, false, ts));
+                        }
+                    }
+                }
+                // Now and then an op writes what it reads.
+                if next(25) == 0 {
+                    let t = made - 1;
+                    acc.push((t, 0, true, vec![0]));
+                }
+                tiles.push(*n);
+                for u in 0..*units {
+                    let ts: Vec<u32> = (0..*n as u32)
+                        .filter(|x| *x as usize % units == u)
+                        .collect();
+                    if !ts.is_empty() {
+                        acc.push((made, u, true, ts));
+                    }
+                }
+                ops.push((format!("{}{}", j, if varied { "v" } else { "" }), acc));
+            }
+        }
+        let last = tiles.len() - 1;
+        ops.push(("tail".into(), vec![(last, 0, false, vec![0])]));
+        let ops: Vec<(&str, Vec<Access>)> = ops
+            .iter()
+            .map(|(s, a)| {
+                (
+                    s.as_str(),
+                    a.iter()
+                        .map(|(t, u, w, ts)| (*t, *u, *w, ts.as_slice()))
+                        .collect(),
+                )
+            })
+            .collect();
+        let ops: Vec<(&str, &[Access])> = ops.iter().map(|(s, a)| (*s, a.as_slice())).collect();
+        let mut g = graph(&tiles, &ops);
+        // Some tensors outlive the capture (its outputs), some go through a path the plan has not.
+        for t in 0..g.tensors.len() {
+            if next(30) == 0 {
+                g.tensors[t].internal = false;
+            }
+            if next(40) == 0 {
+                if let Some(u) = g.tensors[t].uses.last_mut() {
+                    u.plain = false;
+                }
+            }
+        }
+        g
+    }
+
+    /// The scaled planner gives the reference's plan, field for field, over random graphs, every
+    /// row delivery, and budgets from a slot to more than everything (the left-out classes' count
+    /// from all to none).
+    #[test]
+    fn the_planner_is_its_reference_plan_for_plan() {
+        let mut planned = 0;
+        for seed in 0..120u64 {
+            let (layers, body) = (2 + seed as usize % 5, 3 + seed as usize % 9);
+            let g = random_graph(seed * 7919 + 3, layers, body);
+            let all: u64 = g.tensors.iter().map(|t| t.bytes_a_unit()).sum();
+            for budget in [0, SLOT, 3 * SLOT, all / 7, all / 3, all / 2, all + SLOT] {
+                for rows in [Rows::Gddr, Rows::Multicast, Rows::Held(2)] {
+                    let capable = |_: &Op, u: &Use| u.plain;
+                    let new = Plan::make_rows(&g, budget, rows, capable);
+                    let old = Plan::make_rows_reference(&g, budget, rows, capable);
+                    let what = format!("seed {seed}, {layers}x{body}, budget {budget}, {rows:?}");
+                    assert_same_plan(&new, &old, &what);
+                    let certified = Plan::make_rows_certified(&g, budget, rows, capable);
+                    assert_same_plan(&certified, &old, &format!("{what}: certified"));
+                    if new.check(&g).is_ok() {
+                        planned += 1;
+                    }
+                }
+            }
+        }
+        assert!(planned > 1000, "{planned} plans checked");
+    }
+
     const SLOT: u64 = tensix_isa::dm::TILE_SLOT;
 
     /// `(tensor, unit, writes, tiles)`.
@@ -2343,187 +2973,6 @@ mod tests {
 
     /// A graph from ops given as `(signature, [(tensor, unit, writes, tiles)])`, each tensor
     /// internal, of `tiles` tiles.
-    /// A xorshift stream: numbers below `m`.
-    fn stream(mut seed: u64) -> impl FnMut(u64) -> u64 {
-        move |m| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed % m
-        }
-    }
-
-    /// A graph of `n_tensors` tensors of 1 to 6 tiles over `n_ops` ops, each written at one op
-    /// and read up to `life` ops later, on unit 0; and classes of one to four of them, members
-    /// in any order (lifetimes that may meet when `apart` is false, one after another when it is
-    /// true, as a plan's classes are).
-    fn random(
-        seed: u64,
-        n_tensors: usize,
-        n_ops: usize,
-        life: u64,
-        apart: bool,
-    ) -> (Graph, Vec<Vec<usize>>) {
-        let mut next = stream(seed);
-        let tiles: Vec<usize> = (0..n_tensors).map(|_| 1 + next(6) as usize).collect();
-        type Owned = (usize, usize, bool, Vec<u32>);
-        let mut per_op: Vec<Vec<Owned>> = vec![Vec::new(); n_ops];
-        let mut spans = Vec::new();
-        for t in 0..n_tensors {
-            let a = next(n_ops as u64) as usize;
-            let b = (a + next(life) as usize).min(n_ops - 1);
-            per_op[a].push((t, 0, true, vec![0]));
-            per_op[b].push((t, 0, false, vec![0]));
-            spans.push((a, b));
-        }
-        let owned: Vec<Vec<Access>> = per_op
-            .iter()
-            .map(|v| {
-                v.iter()
-                    .map(|(t, u, w, ts)| (*t, *u, *w, ts.as_slice()))
-                    .collect()
-            })
-            .collect();
-        let ops: Vec<(&str, &[Access])> = owned.iter().map(|v| ("op", v.as_slice())).collect();
-        let g = graph(&tiles, &ops);
-        let mut classes: Vec<Vec<usize>> = Vec::new();
-        let mut t = 0;
-        while t < n_tensors {
-            let k = (1 + next(4) as usize).min(n_tensors - t);
-            let mut members: Vec<usize> = (t..t + k).rev().collect();
-            if apart {
-                members.sort_by_key(|&m| spans[m]);
-                let mut end = None;
-                members.retain(|&m| {
-                    let keep = end.is_none_or(|e| spans[m].0 > e);
-                    if keep {
-                        end = Some(spans[m].1);
-                    }
-                    keep
-                });
-                members.reverse();
-            }
-            classes.push(members);
-            t += k;
-        }
-        (g, classes)
-    }
-
-    /// The placing made once places every subset as `assign` of that subset does: the drops
-    /// of a plan's loop, and subsets that skip classes in the middle.
-    #[test]
-    fn the_first_fit_places_any_subset_as_assign_does() {
-        for (seed, life) in [(0x9e37_79b9_7f4a_7c15u64, 12), (7, 40), (11, 2)] {
-            let (g, classes) = random(seed, 240, 120, life, false);
-            let mut next = stream(seed ^ 0x5555);
-            let mut fit = FirstFit::new(&g, &classes, u64::MAX);
-            let mut ids: Vec<usize> = (0..classes.len()).collect();
-            while !ids.is_empty() {
-                let region = fit.place().expect("no budget");
-                let subset: Vec<Vec<usize>> = ids.iter().map(|&c| classes[c].clone()).collect();
-                let offsets: Vec<u64> = ids.iter().map(|&c| fit.at[c]).collect();
-                assert_eq!((offsets, region), assign(&g, &subset));
-                let drop = next(ids.len() as u64) as usize;
-                fit.drop(ids.remove(drop));
-            }
-        }
-    }
-
-    /// The loop as it was: drop the worst of what is left, place all the rest again.
-    fn fit_by_placing_again(
-        g: &Graph,
-        classes: &[Vec<usize>],
-        budget: u64,
-        leave: LeaveOut,
-    ) -> (Vec<usize>, Vec<u64>, u64) {
-        let mut ids: Vec<usize> = (0..classes.len()).collect();
-        loop {
-            let subset: Vec<Vec<usize>> = ids.iter().map(|&c| classes[c].clone()).collect();
-            let (offsets, region) = assign(g, &subset);
-            if region <= budget || ids.is_empty() {
-                return (ids, offsets, region);
-            }
-            let worst = match leave {
-                LeaveOut::Longest => {
-                    let cost = |m: &Vec<usize>| -> u64 {
-                        let life: usize = m
-                            .iter()
-                            .filter_map(|&t| g.tensors[t].lifetime())
-                            .map(|(a, b)| b - a + 1)
-                            .sum();
-                        class_bytes(g, m) * life as u64
-                    };
-                    subset
-                        .iter()
-                        .enumerate()
-                        .max_by_key(|&(i, m)| (cost(m), i))
-                        .expect("not empty")
-                        .0
-                }
-                LeaveOut::LeastSpared => {
-                    let of = |m: &Vec<usize>| -> (u128, u128) {
-                        let spared: u64 = m
-                            .iter()
-                            .map(|&t| g.tensors[t].gddr_bytes().iter().sum::<u64>())
-                            .sum();
-                        (spared as u128, class_bytes(g, m).max(1) as u128)
-                    };
-                    subset
-                        .iter()
-                        .enumerate()
-                        .map(|(i, m)| (i, of(m)))
-                        .min_by(|(i, (sa, ba)), (j, (sb, bb))| {
-                            (sa * bb).cmp(&(sb * ba)).then(j.cmp(i))
-                        })
-                        .expect("not empty")
-                        .0
-                }
-            };
-            ids.remove(worst);
-        }
-    }
-
-    /// Dropping in a fixed order, without placing while too many bytes live at one op, and
-    /// placing again only after a drop's class, keeps and places what the loop that placed
-    /// everything again for each drop did, at every budget.
-    #[test]
-    fn the_drops_are_those_of_placing_again_after_each() {
-        for (seed, life) in [(3u64, 12u64), (5, 30), (9, 3)] {
-            let (g, classes) = random(seed, 200, 100, life, true);
-            let full = assign(&g, &classes).1;
-            for leave in [LeaveOut::Longest, LeaveOut::LeastSpared] {
-                for budget in [0, SLOT, 3 * SLOT, full / 4, full / 2, full - 1, full] {
-                    let (fit, region, drops, certain) = fit_within(&g, &classes, budget, leave);
-                    let kept: Vec<usize> = (0..classes.len()).filter(|&c| !fit.gone[c]).collect();
-                    let offsets: Vec<u64> = kept.iter().map(|&c| fit.at[c]).collect();
-                    assert_eq!(
-                        (kept, offsets, region),
-                        fit_by_placing_again(&g, &classes, budget, leave),
-                        "seed {seed}, {leave:?}, budget {budget}"
-                    );
-                    assert!(certain <= drops);
-                }
-            }
-        }
-    }
-
-    /// A plan's loop at a 64-layer chunk's scale: 100,000 classes over 50,000 ops.
-    #[test]
-    #[ignore = "timing probe: cargo test --release -p tt-kernels --lib -- --ignored --nocapture fit_at_scale"]
-    fn fit_at_scale() {
-        let (g, classes) = random(13, 100_000, 50_000, 40, true);
-        for leave in [LeaveOut::Longest, LeaveOut::LeastSpared] {
-            for budget in [8 * SLOT, 32 * SLOT, 128 * SLOT] {
-                let at = std::time::Instant::now();
-                let (_, region, drops, certain) = fit_within(&g, &classes, budget, leave);
-                eprintln!(
-                    "{leave:?} budget {budget}: {drops} dropped ({certain} certain), region {region}, {:.2} s",
-                    at.elapsed().as_secs_f64()
-                );
-            }
-        }
-    }
-
     fn graph(tiles: &[usize], ops: &[(&str, &[Access])]) -> Graph {
         let mut tensors: Vec<Tensor> = tiles
             .iter()

@@ -24,7 +24,6 @@
 //! the probe can record what they do.
 use std::sync::Arc;
 
-use tt_device::Transport;
 use tensix_isa::{
     backend::{self, Before, ConfigWords},
     cfg::generated::{global, thcon},
@@ -33,6 +32,7 @@ use tensix_isa::{
     isa::Instruction,
     sync::{self, Unit},
 };
+use tt_device::Transport;
 
 use crate::{
     bf16::Bf16Tensor,
@@ -337,7 +337,10 @@ fn roles(layout: &kernel::Layout, mode: Mode) -> [Vec<Instruction>; 3] {
                 FP16_CODE,
             );
             words
-                .set(tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled, 1)
+                .set(
+                    tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled,
+                    1,
+                )
                 .unwrap();
             words
                 .set(
@@ -348,7 +351,9 @@ fn roles(layout: &kernel::Layout, mode: Mode) -> [Vec<Instruction>; 3] {
             unpack.extend(datapath::config_program(&words));
             unpack.push(datapath::set_adc_x(datapath::Unpacker::SrcA, 0, 127));
             let (i, banks) = empty
-                .unpack_a(tensix_isa::isa::generated::encode::UnpacrRegular::ZERO.multi_context_mode(1))
+                .unpack_a(
+                    tensix_isa::isa::generated::encode::UnpacrRegular::ZERO.multi_context_mode(1),
+                )
                 .unwrap();
             unpack.push(i);
             unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
@@ -581,7 +586,8 @@ pub(crate) fn expand(
         }
     };
     out.set_pad(Pad::Undefined);
-    Ok(Work { out, jobs })
+    let desc = crate::graph::OpDesc::placed("fp16 widen", [&input.placement], [&out.placement]);
+    Ok(Work { out, jobs, desc })
 }
 
 const RESET_BUDGET: u64 = crate::session::RESET_BUDGET;
@@ -605,7 +611,13 @@ impl<T: Transport> crate::session::Session<T> {
 
     fn fp16_narrow(&mut self, input: &DramTensor, narrowing: Narrowing) -> Result<Fp16Tensor> {
         let (out, jobs, staged) = compress(self.dram_alloc()?, input, narrowing)?;
-        let submitted = self.submit_jobs(jobs, RESET_BUDGET);
+        let mut desc =
+            crate::graph::OpDesc::placed("fp16 narrow", [&input.placement], [&out.placement]);
+        if let Some(staged) = &staged {
+            // Integer narrowing's first stage writes the staging tensor, its second reads it.
+            desc = desc.writing(staged).reading(staged);
+        }
+        let submitted = self.submit_jobs(jobs, desc, RESET_BUDGET);
         if let Some(staged) = staged {
             // Freed after the jobs that read it; the scheduler defers the free.
             let _ = self.free(staged);
@@ -629,8 +641,8 @@ impl<T: Transport> crate::session::Session<T> {
         input: &Fp16Tensor,
         widening: Widening,
     ) -> Result<DramTensor> {
-        let Work { out, jobs } = expand(self.dram_alloc()?, input, widening)?;
-        if let Err(error) = self.submit_jobs(jobs, RESET_BUDGET) {
+        let Work { out, jobs, desc } = expand(self.dram_alloc()?, input, widening)?;
+        if let Err(error) = self.submit_jobs(jobs, desc, RESET_BUDGET) {
             self.dram_alloc()?.free(&out.placement);
             return Err(error);
         }

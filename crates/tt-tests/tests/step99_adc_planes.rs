@@ -268,7 +268,10 @@ fn check_zw_masks(masks: std::ops::Range<u32>) {
                         .set(unpack1::UNP0_ADDR_CTRL_ZW_REG_1_Zstride, 64)
                         .unwrap();
                     words
-                        .set(tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled, 1)
+                        .set(
+                            tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled,
+                            1,
+                        )
                         .unwrap();
                     words
                         .set(unpack1::UNP0_ADDR_CTRL_ZW_REG_1_Wstride, 512)
@@ -449,7 +452,10 @@ fn zw_unpacker1_and_packer_targets_select_their_own_counters() {
                 4,
             );
             words
-                .set(tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled, 1)
+                .set(
+                    tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled,
+                    1,
+                )
                 .unwrap();
             unpack.extend(dp::config_program(&words));
             unpack.push(
@@ -781,7 +787,10 @@ fn input_masks_eight_bits_but_output_uses_thirteen_bits() {
                 let mut words = ConfigWords::new();
                 dp::unpack_config(&mut words, dp::flat_descriptor(16), dp::STAGE);
                 words
-                    .set(tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled, 1)
+                    .set(
+                        tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled,
+                        1,
+                    )
                     .unwrap();
                 words
                     .set(
@@ -882,7 +891,10 @@ fn traversal_negative_controls_disagree_with_oracle() {
             let mut words = ConfigWords::new();
             dp::unpack_config(&mut words, dp::flat_descriptor(16).with_z_dim(8), dp::STAGE);
             words
-                .set(tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled, 1)
+                .set(
+                    tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled,
+                    1,
+                )
                 .unwrap();
             words
                 .set(

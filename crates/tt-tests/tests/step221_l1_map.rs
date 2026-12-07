@@ -20,9 +20,9 @@
 //!   a process from zeroed L1, so this is how it sees the mailboxes, the program slots and the
 //!   movers' state as an earlier process left them.
 
-use tt_device::tlb::WindowKind;
 use tensix_isa::l1::{CAPTURE_ONLY, FIXED, MAILBOXES};
 use tensix_isa::noc::{Noc0, NocCoord};
+use tt_device::tlb::WindowKind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Eltwise};

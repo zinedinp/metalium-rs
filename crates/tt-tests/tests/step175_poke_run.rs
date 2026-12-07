@@ -8,10 +8,10 @@
 //! value past the count, an address outside a role mailbox, a run that starts inside one
 //! and ends past it, and NC, which runs no poke at all.
 
-use tt_device::tlb::WindowKind;
 use tensix_isa::dm::{self, op, record, Mover};
 use tensix_isa::mailbox::role::Mailbox;
 use tensix_isa::noc::Noc0;
+use tt_device::tlb::WindowKind;
 use tt_kernels::dm::{DataMover, DmError};
 use tt_tests::backend::GATE_TILE;
 use tt_tests::harness::{in_device, tile, Dev};

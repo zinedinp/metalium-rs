@@ -26,10 +26,10 @@
 
 #![cfg(feature = "silicon")]
 
-use tt_device::tlb::WindowKind;
-use tt_device::Window;
 use tensix_isa::noc::{Noc0, NocCoord};
 use tensix_isa::tensix::{self, Core};
+use tt_device::tlb::WindowKind;
+use tt_device::Window;
 use tt_tests::harness::{self, assert_on_silicon, in_device, Dev};
 
 /// Where the parked cores' `j .` lives: clear of the firmware load address and

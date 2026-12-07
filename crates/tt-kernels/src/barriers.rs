@@ -9,8 +9,7 @@
 //!
 //! - **GDDR**, byte ranges a channel: a plain or expanded `READ`, `READ_TRANSPOSED`,
 //!   `READ_BROADCAST_COL` or `WRITE`. A record whose rows the card picks from indices in L1
-//!   (`SELECT_ROWS`, `SCATTER_ROWS`) touches every row its index could name. A read the host
-//!   cannot place (`READ_ENCODED`) reads all of GDDR.
+//!   (`SELECT_ROWS`, `SCATTER_ROWS`) touches every row its index could name.
 //! - **Another tile's L1**: `WRITE_L1`, `WRITE_L1_MCAST` (each of the session's units in its
 //!   rectangle) and `READ_L1`, the planned residency's moves.
 //! - **Anything else** that is not one of the mover's tile-local entries (a host transfer, an op
@@ -20,13 +19,24 @@
 //! own: one unit's entries run in stream order, so it needs no barrier. The lists a product reads
 //! ahead (`OpRecord::ahead`) are its op's.
 //!
+//! Two rules keep agents the streams do not show from being pruned past:
+//!
+//! - **Credit words** ([`CreditWord`]): every one of the tile's fixed op-level credit words
+//!   (`tensix_isa::dm::CREDITS`) is classed as the session's (its units credit and wait on it) or an
+//!   outside agent's (the mesh's E1s ring or count it). A `CREDIT` or `WAIT_CREDIT` of an agent's
+//!   word is a dependency on every unit, both ways. A word left unclassed does not compile.
+//! - **Declared tensors** (`graph::OpDesc`, each tensor with its GDDR extents): a tensor an op
+//!   declares but none of its moves reaches is moved by something else (an E1, the host), so that
+//!   op is a dependency on every unit, both ways. Tensors a planned capture's residency plan moved
+//!   into L1 are not checked (their moves are rewritten into L1: the L1 half, in the roadmap).
+//!
 //! From the dependencies, each barrier is classed ([`Class`]): **unneeded** where no unit of the
 //! next op depends on another unit's op since the last barrier kept (the barriers are kept
 //! greedily, which keeps the fewest: if ops `g..k` need none between them, any run inside does
 //! not either); **sparse** where each unit of the next op depends on some, not all, of the units
 //! since; **full** otherwise.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use tensix_isa::dm::{op, record};
@@ -51,8 +61,6 @@ enum Access {
         hi: u64,
         write: bool,
     },
-    /// Reads all of GDDR (a read the host cannot place).
-    AllGddr,
     /// Anything: a dependency on every unit both ways.
     Unknown,
 }
@@ -83,6 +91,71 @@ fn local(head: u32) -> bool {
     ) || head == record::POKE_RUN
 }
 
+/// Who signals and waits on one of the tile's fixed op-level credit words
+/// (`tensix_isa::dm::credit_word`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreditWord {
+    /// The session's units credit it and wait on it, within an op (operand reuse's and
+    /// multicast's counts, `crate::tile_op::reuse`): one unit's L1 word like any other.
+    Session,
+    /// An agent outside the session's movers rings it or counts in it (the mesh's E1s,
+    /// [`crate::mesh::BELL`] and [`crate::mesh::ARRIVED`]): what it orders, the streams do not
+    /// show.
+    Agent,
+}
+
+/// Credit word `i`'s owner. Every word below `tensix_isa::dm::CREDIT_WORDS` must be named here: one
+/// that is not fails to compile (the assertion below), so a new word is classed before it is used.
+pub const fn credit_word_owner(i: u32) -> CreditWord {
+    use crate::tile_op::reuse::{FREED, FREED_B, READY, READY_B};
+    if i == READY
+        || i == FREED[0]
+        || i == FREED[1]
+        || i == READY_B
+        || i == FREED_B[0]
+        || i == FREED_B[1]
+    {
+        CreditWord::Session
+    } else if i == crate::mesh::BELL || i == crate::mesh::ARRIVED {
+        CreditWord::Agent
+    } else {
+        panic!("a credit word no owner is named for")
+    }
+}
+
+const _: () = {
+    let mut i = 0;
+    while i < tensix_isa::dm::CREDIT_WORDS {
+        credit_word_owner(i);
+        i += 1;
+    }
+};
+
+/// The owner of the fixed credit word at L1 address `at`, `None` for any other address (a
+/// channel's word in an op's own L1, `l1::Kind::Credit`, which is the session's).
+fn credit_owner_at(at: u32) -> Option<CreditWord> {
+    let at = u64::from(at);
+    if !(tensix_isa::dm::CREDITS..tensix_isa::dm::CREDITS_END).contains(&at) {
+        return None;
+    }
+    let i = ((at - tensix_isa::dm::CREDITS) / 16) as u32;
+    let owner = credit_word_owner(i);
+    if owner == CreditWord::Agent && MESH_WORDS_LOCAL.load(std::sync::atomic::Ordering::Relaxed) {
+        return Some(CreditWord::Session);
+    }
+    Some(owner)
+}
+
+/// Does `w` signal or wait for an outside agent ([`CreditWord::Agent`])?
+fn signals_agent(w: [u32; 8]) -> bool {
+    let at = match w[0] {
+        op::CREDIT => w[3],
+        op::WAIT_CREDIT => w[1],
+        _ => return false,
+    };
+    credit_owner_at(at) == Some(CreditWord::Agent)
+}
+
 /// The footprint of one plain (or expanded) move `w` by a unit, `units` the session's coordinates.
 fn access(w: [u32; 8], units: &[(u8, u8)], out: &mut Vec<Access>) {
     let unit_at = |x: u32, y: u32| {
@@ -91,6 +164,17 @@ fn access(w: [u32; 8], units: &[(u8, u8)], out: &mut Vec<Access>) {
             .position(|&(ux, uy)| (ux as u32, uy as u32) == (x, y))
             .map(|u| u as u16)
     };
+    // The mesh's exchange (`crate::mesh`): a `CREDIT` of its bell lets the card's E1 read the
+    // sent tensors, and a `WAIT_CREDIT` (or `CREDIT`) of its arrival word stands for the other
+    // card's E1 having written the received ones -- GDDR moves no entry here names. Both order
+    // against every unit, both ways: pruned, the bell rang before the other units had written
+    // what it sends, and the op after read before the data had come (`silicon_tp_gather`, run
+    // `1795981347`; `step291`'s `a_traced_chain_of_gathers_replays_with_a_card_behind`). Any
+    // word an outside agent owns is classed so ([`credit_word_owner`]), not the mesh's alone.
+    if signals_agent(w) {
+        out.push(Access::Unknown);
+        return;
+    }
     match w[0] {
         op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL | op::WRITE => {
             let (lo, len) = (u64::from(w[3]), u64::from(w[5]));
@@ -143,7 +227,6 @@ fn access(w: [u32; 8], units: &[(u8, u8)], out: &mut Vec<Access>) {
                 }
             }
         }
-        op::READ_ENCODED => out.push(Access::AllGddr),
         h if local(h) => {}
         _ => out.push(Access::Unknown),
     }
@@ -160,7 +243,10 @@ fn accesses(entries: &[[u32; 8]], units: &[(u8, u8)], out: &mut Vec<Access>) {
                 out.push(Access::Unknown);
                 return;
             };
-            if matches!(head[0], record::SELECT_ROWS | record::SCATTER_ROWS) {
+            if matches!(
+                head[0],
+                record::SELECT_ROWS | record::SCATTER_ROWS | record::GATHER_INDEXED
+            ) {
                 indexed(rec, out);
             } else if head[0] != record::POKE_RUN
                 && record::expand(rec, |w| {
@@ -180,9 +266,14 @@ fn accesses(entries: &[[u32; 8]], units: &[(u8, u8)], out: &mut Vec<Access>) {
 
 /// A record whose rows come from indices in L1: every row its index could name, as one range a
 /// channel (from its lowest byte to its highest). A row's bytes lie between its tile row's first
-/// and last rows', so those two a tile row are enough to find each channel's extent.
+/// and last rows', so those two a tile row are enough to find each channel's extent. A
+/// `GATHER_INDEXED`'s blocks of `B` lie in order along each channel, so its first and last index's
+/// reads bound every one's.
 fn indexed(rec: &[[u32; 8]], out: &mut Vec<Access>) {
-    let bound = rec[0][3].max(1);
+    let bound = match rec[0][0] {
+        record::GATHER_INDEXED => rec.get(5).map_or(1, |w| w[3]).max(1),
+        _ => rec[0][3].max(1),
+    };
     let mut extent: BTreeMap<u8, (u64, u64, bool)> = BTreeMap::new();
     let mut ok = true;
     let rows = (0..bound.div_ceil(32)).flat_map(|r| [32 * r, (32 * r + 31).min(bound - 1)]);
@@ -198,7 +289,7 @@ fn indexed(rec: &[[u32; 8]], out: &mut Vec<Access>) {
             }
             Ok(())
         };
-        let r = if rec[0][0] == record::SELECT_ROWS {
+        let r = if matches!(rec[0][0], record::SELECT_ROWS | record::GATHER_INDEXED) {
             record::expand_reads(rec, |_| v, &mut emit)
         } else {
             record::expand_writes(rec, |_| v, &mut emit)
@@ -245,6 +336,14 @@ pub struct Analysis {
     pub classes: Vec<Class>,
     /// Moves that could not be placed (each a dependency on everything).
     pub unknown: u64,
+    /// Per op that declares a tensor none of its moves reaches (`graph::OpDesc`, an agent's
+    /// work): its index and the tensor. Each such op is a dependency on everything.
+    pub unseen: Vec<(usize, crate::graph::TensorId)>,
+    /// Per op `k`, per unit `u` it ran on: whether op `k + 1`, on any unit (`u` too), touches
+    /// nothing that op `k` wrote on `u` ([`unread`]). Where it does not, `u`'s writer need not
+    /// drain before the next op starts: what F3 (the writer's drain off the critical path,
+    /// `docs/plans/kernel-ceiling-and-l2-graph.md` D3) could save. The last op's is `false`.
+    pub unread: Vec<BTreeMap<u16, bool>>,
 }
 
 impl Analysis {
@@ -262,9 +361,10 @@ impl Analysis {
     }
 
     /// One line an op: index, label, what, units, the class of the barrier before it, and each
-    /// unit's dependencies (`u<-p:j,p:j`).
+    /// unit's dependencies (`u<-p:j,p:j`), then whether the next op touches none of what each unit
+    /// wrote (`u:1`, [`Analysis::unread`]).
     pub fn tsv(&self) -> String {
-        let mut out = String::from("index\tlabel\twhat\tunits\tbefore\tdeps\n");
+        let mut out = String::from("index\tlabel\twhat\tunits\tbefore\tdeps\tunread\n");
         for (k, ((label, what, units), deps)) in self.ops.iter().zip(&self.deps).enumerate() {
             let class = match k.checked_sub(1).map(|i| self.classes[i]) {
                 None => "-",
@@ -280,11 +380,19 @@ impl Analysis {
                     format!("{u}<-{}", d.join(","))
                 })
                 .collect();
+            let unread: Vec<String> = self
+                .unread
+                .get(k)
+                .into_iter()
+                .flatten()
+                .map(|(u, &free)| format!("{u}:{}", free as u8))
+                .collect();
             let _ = writeln!(
                 out,
-                "{k}\t{label}\t{what}\t{}\t{class}\t{}",
+                "{k}\t{label}\t{what}\t{}\t{class}\t{}\t{}",
                 units.join(","),
-                deps.join(" ")
+                deps.join(" "),
+                unread.join(",")
             );
         }
         out
@@ -303,34 +411,10 @@ struct Seg {
 /// writes orders nothing).
 #[derive(Default)]
 struct Memory {
-    /// By [`Space::index`]: a vector, not a hash map -- hashing the space of every access was
-    /// a sixth of a 64-layer capture's host time.
-    spaces: Vec<Option<BTreeMap<u64, Seg>>>,
-}
-
-impl Space {
-    /// Dense: the GDDR channels first, then the units' L1s.
-    fn index(self) -> usize {
-        match self {
-            Space::Gddr(c) => usize::from(c),
-            Space::L1(u) => 256 + usize::from(u),
-        }
-    }
+    spaces: HashMap<Space, BTreeMap<u64, Seg>>,
 }
 
 impl Memory {
-    fn get_mut(&mut self, space: Space) -> Option<&mut BTreeMap<u64, Seg>> {
-        self.spaces.get_mut(space.index())?.as_mut()
-    }
-
-    fn entry(&mut self, space: Space) -> &mut BTreeMap<u64, Seg> {
-        let i = space.index();
-        if self.spaces.len() <= i {
-            self.spaces.resize_with(i + 1, || None);
-        }
-        self.spaces[i].get_or_insert_with(BTreeMap::new)
-    }
-
     /// Split so that a segment starts at `at`, if one covers it.
     fn split(map: &mut BTreeMap<u64, Seg>, at: u64) {
         let Some((&start, seg)) = map.range(..at).next_back() else {
@@ -356,7 +440,7 @@ impl Memory {
         apply: bool,
     ) {
         let (lo, hi) = (range.start, range.end);
-        let Some(map) = self.get_mut(space) else {
+        let Some(map) = self.spaces.get_mut(&space) else {
             return;
         };
         Self::split(map, lo);
@@ -404,7 +488,7 @@ fn range_accesses(
     let mut i = 0;
     while i < stream.len() {
         if stream[i][0] == op::PAIR_CALL {
-            match uc.pair_at(range.start + i) {
+            match uc.pair_calls.iter().position(|&at| at == range.start + i) {
                 Some(p) => {
                     for section in uc.pending_sections.iter().skip(2 * p).take(2) {
                         accesses(section, coords, out);
@@ -485,23 +569,61 @@ pub(crate) fn others_touch_l1(
             hi,
             ..
         } => usize::from(v) == u && lo < ring.end && ring.start < hi,
-        Access::Range { .. } | Access::AllGddr => false,
+        Access::Range { .. } => false,
         Access::Unknown => true,
     })
 }
 
-/// Threads for `ops` ops' footprints: one per 256 ops, up to the host's cores.
-fn analysis_threads(ops: usize) -> usize {
-    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let cores = *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
-    (ops / 256).clamp(1, cores)
+/// Whether any of `accs` moves GDDR within one of `gddr`'s `(channel, base, bytes)` extents.
+fn reaches(accs: &[Access], gddr: &[(u8, u64, u64)]) -> bool {
+    accs.iter().any(|a| match *a {
+        Access::Range {
+            space: Space::Gddr(ch),
+            lo,
+            hi,
+            ..
+        } => gddr
+            .iter()
+            .any(|&(c, base, bytes)| c == ch && lo < base + bytes && base < hi),
+        _ => false,
+    })
 }
 
-/// The dependencies and barrier classes of capture `c`, whose units are at `coords`.
-pub(crate) fn analyse(c: &Capture, coords: &[(u8, u8)]) -> Analysis {
-    let mut clock = crate::residency::Clock::new();
-    // Each (op, unit)'s footprint: independent per op, so on every core in runs of ops.
-    let foot = |rec: &crate::trace::OpRecord| {
+/// The tensors op `rec` declares that none of its moves `per` reaches, less those in `skip`
+/// (moved into L1 by a residency plan) and those declared with no extents.
+fn unseen_tensors(
+    rec: &crate::trace::OpRecord,
+    per: &BTreeMap<u16, Vec<Access>>,
+    skip: &BTreeSet<crate::graph::TensorId>,
+) -> Vec<crate::graph::TensorId> {
+    let moves: Vec<Access> = per.values().flatten().copied().collect();
+    let mut out: Vec<crate::graph::TensorId> = Vec::new();
+    for d in rec.desc.reads.iter().chain(&rec.desc.writes) {
+        if d.gddr.is_empty() || skip.contains(&d.id) || out.contains(&d.id) {
+            continue;
+        }
+        if !reaches(&moves, &d.gddr) {
+            out.push(d.id);
+        }
+    }
+    out
+}
+
+/// The dependencies and barrier classes of capture `c`, whose units are at `coords`. `in_l1`
+/// names the tensors a planned capture's residency plan moved into L1, whose declarations are not
+/// checked against the moves (the moves now name L1).
+pub(crate) fn analyse(
+    c: &Capture,
+    coords: &[(u8, u8)],
+    in_l1: &BTreeSet<crate::graph::TensorId>,
+) -> Analysis {
+    let check_declared = !IGNORE_DECLARED.load(std::sync::atomic::Ordering::Relaxed);
+    let mut unseen = Vec::new();
+    // Each (op, unit)'s footprint.
+    let mut feet: Vec<BTreeMap<u16, Vec<Access>>> = Vec::with_capacity(c.ops.len());
+    let mut ops = Vec::with_capacity(c.ops.len());
+    let mut unknown = 0u64;
+    for rec in &c.ops {
         let mut per: BTreeMap<u16, Vec<Access>> = BTreeMap::new();
         let mut units = Vec::new();
         for (u, (uc, range)) in c.units.iter().zip(&rec.entries).enumerate() {
@@ -517,40 +639,26 @@ pub(crate) fn analyse(c: &Capture, coords: &[(u8, u8)]) -> Analysis {
                 accesses(&c.units[*u].stream[r.clone()], coords, out);
             }
         }
-        (per, (rec.label, rec.what, units))
-    };
-    let threads = analysis_threads(c.ops.len());
-    let mut both: Vec<(BTreeMap<u16, Vec<Access>>, _)> = Vec::with_capacity(c.ops.len());
-    if threads <= 1 {
-        both.extend(c.ops.iter().map(foot));
-    } else {
-        let per = c.ops.len().div_ceil(threads);
-        let foot = &foot;
-        let runs: Vec<Vec<_>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = c
-                .ops
-                .chunks(per)
-                .map(|run| scope.spawn(move || run.iter().map(foot).collect::<Vec<_>>()))
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("a footprint thread panicked"))
-                .collect()
-        });
-        both.extend(runs.into_iter().flatten());
-    }
-    let mut feet: Vec<BTreeMap<u16, Vec<Access>>> = Vec::with_capacity(both.len());
-    let mut ops = Vec::with_capacity(both.len());
-    for (per, op) in both {
+        unknown += per
+            .values()
+            .flatten()
+            .filter(|a| !matches!(a, Access::Range { .. }))
+            .count() as u64;
+        // A tensor it declares that none of its moves reaches: something the streams do not show
+        // moves it, so the op orders against every unit, both ways.
+        if check_declared && !per.is_empty() {
+            let missed = unseen_tensors(rec, &per, in_l1);
+            if !missed.is_empty() {
+                for accs in per.values_mut() {
+                    accs.push(Access::Unknown);
+                }
+                let k = ops.len();
+                unseen.extend(missed.into_iter().map(|t| (k, t)));
+            }
+        }
         feet.push(per);
-        ops.push(op);
+        ops.push((rec.label, rec.what, units));
     }
-    let unknown = feet
-        .iter()
-        .flat_map(|per| per.values().flatten())
-        .filter(|a| !matches!(a, Access::Range { .. }))
-        .count() as u64;
-    clock.lap("footprints");
     // What is written anywhere: only those ranges are tracked.
     let mut memory = Memory::default();
     for per in &feet {
@@ -562,7 +670,7 @@ pub(crate) fn analyse(c: &Capture, coords: &[(u8, u8)]) -> Analysis {
                 write: true,
             } = *a
             {
-                let map = memory.entry(space);
+                let map = memory.spaces.entry(space).or_default();
                 Memory::split(map, lo);
                 Memory::split(map, hi);
                 // Fill the gaps in `lo..hi` with fresh segments.
@@ -592,13 +700,11 @@ pub(crate) fn analyse(c: &Capture, coords: &[(u8, u8)]) -> Analysis {
             }
         }
     }
-    clock.lap("written");
     // The latest op each unit ran so far: what "everything" means for an unplaced move.
     let mut latest: BTreeMap<u16, u32> = BTreeMap::new();
-    // The ops since an unplaced move or an all-GDDR read, which every later write must follow.
+    // The ops since an unplaced move, which every later access must follow.
     let mut deps_all: Vec<BTreeMap<u16, BTreeMap<u16, u32>>> = Vec::with_capacity(feet.len());
     let mut last_unknown: Option<BTreeMap<u16, u32>> = None;
-    let mut gddr_readers_all: BTreeMap<u16, u32> = BTreeMap::new();
     for (k, per) in feet.iter().enumerate() {
         let k32 = k as u32;
         let mut op_deps: BTreeMap<u16, BTreeMap<u16, u32>> = BTreeMap::new();
@@ -623,14 +729,10 @@ pub(crate) fn analyse(c: &Capture, coords: &[(u8, u8)]) -> Analysis {
                         hi,
                         write,
                     } => {
-                        if write && matches!(space, Space::Gddr(_)) && !gddr_readers_all.is_empty()
-                        {
-                            add(&mut d, &gddr_readers_all);
-                        }
                         memory.touch(space, lo..hi, write, (u, k32), &mut d, false);
                     }
-                    Access::AllGddr | Access::Unknown => {
-                        add(&mut d, &latest);
+                    Access::Unknown => {
+                        add(&mut d, &latest.clone());
                     }
                 }
             }
@@ -654,30 +756,24 @@ pub(crate) fn analyse(c: &Capture, coords: &[(u8, u8)]) -> Analysis {
                 all.insert(u, k32);
                 last_unknown = Some(all);
             }
-            if accs.iter().any(|a| matches!(a, Access::AllGddr)) {
-                gddr_readers_all.insert(u, k32);
-            }
         }
         for &u in per.keys() {
             latest.insert(u, k32);
         }
         deps_all.push(op_deps);
     }
-    clock.lap("dependencies");
     // Keep barriers greedily: op `k` joins the run since the last kept barrier unless one of its
     // units depends on another unit's op in that run.
     let mut classes = Vec::with_capacity(feet.len().saturating_sub(1));
     let mut start = 0u32;
-    // The units of the ops `start..k`, grown as `k` goes on.
-    let mut since: BTreeSet<u16> = feet
-        .first()
-        .map(|p| p.keys().copied().collect())
-        .unwrap_or_default();
     for (k, deps) in deps_all.iter().enumerate().skip(1) {
+        let since: BTreeSet<u16> = feet[start as usize..k]
+            .iter()
+            .flat_map(|p| p.keys().copied())
+            .collect();
         let needs = deps.values().any(|d| d.values().any(|&j| j >= start));
         if !needs {
             classes.push(Class::Unneeded);
-            since.extend(feet[k].keys().copied());
             continue;
         }
         let full = deps.iter().any(|(u, d)| {
@@ -690,20 +786,80 @@ pub(crate) fn analyse(c: &Capture, coords: &[(u8, u8)]) -> Analysis {
         });
         classes.push(if full { Class::Full } else { Class::Sparse });
         start = k as u32;
-        since = feet[k].keys().copied().collect();
     }
-    clock.lap("classes");
-    let accesses: usize = feet.iter().flat_map(|p| p.values()).map(Vec::len).sum();
-    clock.report_as(&format!(
-        "barriers ({} ops, {accesses} accesses)",
-        feet.len()
-    ));
+    let unread = unread(&feet);
     Analysis {
         ops,
         deps: deps_all,
         classes,
         unknown,
+        unseen,
+        unread,
     }
+}
+
+/// Per op `k`, per unit `u` it ran on: whether op `k + 1` touches (reads or writes, on any unit)
+/// none of what op `k` wrote on `u`. A move that cannot be placed touches everything; the last op
+/// has no next op here, so is `false`.
+fn unread(feet: &[BTreeMap<u16, Vec<Access>>]) -> Vec<BTreeMap<u16, bool>> {
+    // Op `k + 1`'s footprint, merged: per space, disjoint ranges by start.
+    let touched = |per: &BTreeMap<u16, Vec<Access>>| {
+        let mut spaces: HashMap<Space, Vec<(u64, u64)>> = HashMap::new();
+        let mut anything = false;
+        for a in per.values().flatten() {
+            match *a {
+                Access::Range { space, lo, hi, .. } => {
+                    spaces.entry(space).or_default().push((lo, hi))
+                }
+                Access::Unknown => anything = true,
+            }
+        }
+        for ranges in spaces.values_mut() {
+            ranges.sort_unstable();
+            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+            for &(lo, hi) in ranges.iter() {
+                match merged.last_mut() {
+                    Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+                    _ => merged.push((lo, hi)),
+                }
+            }
+            *ranges = merged;
+        }
+        (spaces, anything)
+    };
+    let mut out = Vec::with_capacity(feet.len());
+    for (k, per) in feet.iter().enumerate() {
+        let next = feet.get(k + 1).map(touched);
+        let free = |accs: &[Access]| -> bool {
+            let Some((spaces, anything)) = &next else {
+                return false;
+            };
+            if *anything {
+                return false;
+            }
+            accs.iter().all(|a| match *a {
+                Access::Range {
+                    space,
+                    lo,
+                    hi,
+                    write,
+                } => {
+                    if !write {
+                        return true;
+                    }
+                    let Some(ranges) = spaces.get(&space) else {
+                        return true;
+                    };
+                    // The first range ending past `lo`: overlaps if it starts before `hi`.
+                    let i = ranges.partition_point(|&(_, end)| end <= lo);
+                    ranges.get(i).is_none_or(|&(start, _)| start >= hi)
+                }
+                Access::Unknown => false,
+            })
+        };
+        out.push(per.iter().map(|(&u, accs)| (u, free(accs))).collect());
+    }
+    out
 }
 
 static PROBE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
@@ -724,9 +880,10 @@ pub(crate) fn write_probe(id: u64, a: &Analysis) {
     let [unneeded, sparse, full] = a.counts();
     eprintln!(
         "BARRIERS trace {id}: {} ops, barriers unneeded {unneeded}, sparse {sparse}, full {full}, \
-         unplaced moves {}",
+         unplaced moves {}, declared tensors no move reaches {}",
         a.ops.len(),
-        a.unknown
+        a.unknown,
+        a.unseen.len()
     );
     let _ = std::fs::create_dir_all(dir);
     let _ = std::fs::write(dir.join(format!("barriers-{id}.tsv")), a.tsv());
@@ -747,6 +904,16 @@ pub(crate) fn keep_from(a: &Analysis) -> Vec<bool> {
         .collect()
 }
 
+static MESH_WORDS_LOCAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control: the mesh's bell and arrival words analysed as the unit's own L1, as
+/// before run `1795981347`, so the barriers on either side of an exchange op are pruned like any
+/// other's. **The results are wrong.** Process-wide; never for real work.
+#[doc(hidden)]
+pub fn probe_mesh_words_local(on: bool) {
+    MESH_WORDS_LOCAL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 static UNORDERED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 
 /// A timing bound (`docs/completed-plans/dataflow-compiler.md` F6.4, H5): the barriers on either side of
@@ -757,6 +924,17 @@ static UNORDERED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Ve
 #[doc(hidden)]
 pub fn probe_unorder(labels: &[&'static str]) {
     *UNORDERED.lock().unwrap_or_else(|e| e.into_inner()) = labels.to_vec();
+}
+
+static IGNORE_DECLARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control: ops' declared tensors are not checked against their moves, so an op whose
+/// tensors an outside agent moves (the mesh's exchange) is pruned past unless its credit words
+/// say otherwise ([`probe_mesh_words_local`] turns that off too). **The results are wrong.**
+/// Process-wide; never for real work.
+#[doc(hidden)]
+pub fn probe_ignore_declared(on: bool) {
+    IGNORE_DECLARED.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
 static PRUNE_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -800,6 +978,35 @@ pub struct Pruned {
 /// the lists read ahead follow. Nothing changes unless every check holds: each arrival's target is
 /// its op's, each wait's names an op's, no wait waits for a run its unit has still to arrive at,
 /// and every unit's count ends at the number of runs.
+/// A kept barrier in a rewritten unit stream: an arrival, or a wait standing
+/// for the runs up to its target. `at` is the record's index in `out`.
+enum Mark {
+    Arrival { at: usize, run: usize },
+    Wait { at: usize, run: usize },
+}
+
+impl Mark {
+    fn arrival(at: usize, run: usize) -> Self {
+        Self::Arrival { at, run }
+    }
+
+    fn wait(at: usize, run: usize) -> Self {
+        Self::Wait { at, run }
+    }
+
+    fn at(&self) -> usize {
+        match self {
+            Self::Arrival { at, .. } | Self::Wait { at, .. } => *at,
+        }
+    }
+
+    fn run(&self) -> usize {
+        match self {
+            Self::Arrival { run, .. } | Self::Wait { run, .. } => *run,
+        }
+    }
+}
+
 pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
     let n = c.ops.len();
     if n == 0 || keep.len() != n || !keep[n - 1] {
@@ -884,8 +1091,8 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
         }
         let mut out = Vec::with_capacity(uc.stream.len());
         let mut map = Vec::with_capacity(uc.stream.len() + 1);
-        // (index in `out`, run waited for) of each wait kept so far, and of each arrival.
-        let mut marks: Vec<(usize, bool, usize)> = Vec::new();
+        // Each wait kept so far, and each arrival, with its index in `out`.
+        let mut marks: Vec<Mark> = Vec::new();
         let mut i = 0;
         while i < uc.stream.len() {
             let e = uc.stream[i];
@@ -904,7 +1111,7 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
                     if last_in_run.get(&(u, run[k])) == Some(&k) {
                         let mut a = e;
                         a[1] = new_target[run[k]];
-                        marks.push((out.len(), true, run[k]));
+                        marks.push(Mark::arrival(out.len(), run[k]));
                         out.push(a);
                     } else {
                         removed += 1;
@@ -916,7 +1123,7 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
                         Some(h) => {
                             let mut w = e;
                             w[1] = new_target[h];
-                            marks.push((out.len(), false, h));
+                            marks.push(Mark::wait(out.len(), h));
                             out.push(w);
                         }
                         None => removed += 1,
@@ -936,8 +1143,10 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
         // No wait for a run the unit arrives at later; counts: arrivals one, waits what they stand for.
         let mut accounted = 0u32;
         let mut drop = BTreeSet::new();
-        for (m, &(at, is_arrival, h)) in marks.iter().enumerate() {
-            if is_arrival {
+        for (m, mark) in marks.iter().enumerate() {
+            let at = mark.at();
+            let h = mark.run();
+            if matches!(mark, Mark::Arrival { .. }) {
                 if (h as u32) < accounted {
                     return Err(format!(
                         "unit {u}: arrives at run {h} after counting {accounted}"
@@ -950,7 +1159,11 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
                 }
                 accounted = h as u32 + 1;
             } else {
-                if let Some(&(_, _, later)) = marks[m + 1..].iter().find(|x| x.1) {
+                if let Some(later) = marks[m + 1..]
+                    .iter()
+                    .find(|x| matches!(x, Mark::Arrival { .. }))
+                    .map(Mark::run)
+                {
                     if h >= later {
                         return Err(format!(
                             "unit {u}: waits for run {h} before arriving at run {later}"
@@ -1021,6 +1234,15 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
             m.l1_top = m.l1_top.max(o.l1_top);
             m.l1_need = m.l1_need.max(o.l1_need);
             m.allocs = m.allocs.max(o.allocs);
+            for (u, [free, of]) in o.writes_unread {
+                match m.writes_unread.iter_mut().find(|(v, _)| *v == u) {
+                    Some((_, c)) => {
+                        c[0] += free;
+                        c[1] += of;
+                    }
+                    None => m.writes_unread.push((u, [free, of])),
+                }
+            }
         } else {
             merged.push(o);
         }
@@ -1029,7 +1251,6 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
         for p in uc.pair_calls.iter_mut() {
             *p = map[*p];
         }
-        uc.pair_calls_moved();
         uc.stream = stream;
         uc.barriers_accounted = runs as u32;
     }
@@ -1044,316 +1265,19 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
     Ok(out)
 }
 
-/// The op-level credit words the edge credits count in ([`tensix_isa::dm::CREDITS`]), one an epoch
-/// between two barriers kept: past the six the operand-reuse channels use (`tile_op::reuse`).
-pub(crate) const EDGE_WORDS: [u32; 2] = [6, 7];
-
-/// What [`credit`] did.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Credited {
-    /// The barriers kept before (the last one left out, which a trace always keeps), and of them
-    /// those lowered to credits.
-    pub barriers: [usize; 2],
-    /// Credits sent a replay (a producer's to a consumer), and waits (a consumer's, each for
-    /// all of an epoch's credits to it).
-    pub edges: usize,
-    pub waits: usize,
-}
-
-/// One barrier lowered to credits: its op, its word, the credits (a producer's op and unit, and
-/// the units it credits after that op) and the waits (a unit, the op it waits before, how many
-/// credits).
-#[derive(Clone, Debug)]
-struct Epoch {
-    barrier: usize,
-    word: u32,
-    sends: BTreeMap<(u16, u32), Vec<u16>>,
-    waits: BTreeMap<u16, (usize, u32)>,
-}
-
-thread_local! {
-    /// The edge credits' mutations, the calling thread's own (a capture ends on its thread).
-    static PROBE_DROP_EDGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static PROBE_UNBALANCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// A mutation for the edge credits' gate: drop one planned credit (its wait still counts it out),
-/// which the coverage check must refuse. The calling thread's; never for real work.
-#[doc(hidden)]
-pub fn probe_drop_credit_edge(on: bool) {
-    PROBE_DROP_EDGE.set(on);
-}
-
-/// A mutation for the edge credits' gate: one consumer takes two credits a firing from a producer
-/// that sends one, which `channel::Graph::check` must refuse as unbalanced. The calling thread's;
-/// never for real work.
-#[doc(hidden)]
-pub fn probe_unbalance_credit(on: bool) {
-    PROBE_UNBALANCE.set(on);
-}
-
-/// Lower kept barriers of capture `c` (`keep`, from [`keep_from`]) to per-edge credits where a
-/// channel expresses them cheaply (`docs/completed-plans/dataflow-compiler.md` F4a.1, H4): a barrier whose
-/// next run's units each depend on at most `fan` producers, each producer crediting at most `fan`
-/// of them. A producer unit credits each consumer's word ([`EDGE_WORDS`], `op::CREDIT`, after its
-/// own requests have completed, where its arrival was) after the last op of its that consumer
-/// needs; a consumer waits for all of them before its first op of the run (`op::WAIT_CREDIT`), then
-/// credits its own word back to zero. Every dependency since the last barrier kept as a barrier is
-/// lowered, not only the run's own, since a credit, unlike a barrier, orders nothing else; so at
-/// most [`EDGE_WORDS`] barriers in a row are lowered (one word each), and the next is kept. A word
-/// is back at zero before a kept barrier, and no credit is sent to it before that barrier releases.
-/// The credits are checked as a synchronous dataflow graph (`channel::Graph::check`: each unit's
-/// runs in order, every credit an edge) and against the dependencies (each covered by a credit or a
-/// barrier) before anything changes; `keep` then drops the lowered barriers for [`prune`].
-pub(crate) fn credit(
-    c: &mut Capture,
-    a: &Analysis,
-    keep: &mut [bool],
-    coords: &[(u8, u8)],
-    fan: usize,
-) -> Result<Credited, String> {
-    let n = c.ops.len();
-    if keep.len() != n || a.deps.len() != n || coords.len() != c.units.len() {
-        return Err("the analysis is not the capture's".into());
-    }
-    let kept: Vec<usize> = (0..n.saturating_sub(1)).filter(|&k| keep[k]).collect();
-    let arrival = |e: &[u32; 8]| e[0] == op::BARRIER && e[4] == 0;
-    // The run each op is in, between the barriers kept.
-    let mut run_of = Vec::with_capacity(n);
-    let mut r = 0usize;
-    for &kept in keep.iter() {
-        run_of.push(r);
-        r += kept as usize;
-    }
-    let mut epochs: Vec<Epoch> = Vec::new();
-    // The op after the last barrier kept as a barrier; the words used since; the latest op of each
-    // (producer, consumer) credited since.
-    let mut real_start = 0usize;
-    let mut slot = 0usize;
-    let mut credited: BTreeMap<(u16, u16), u32> = BTreeMap::new();
-    for (i, &b) in kept.iter().enumerate() {
-        let end = kept.get(i + 1).copied().unwrap_or(n - 1);
-        let run = b + 1..end + 1;
-        let mut need: BTreeMap<(u16, u16), u32> = BTreeMap::new();
-        for k in run.clone() {
-            for (&u, d) in &a.deps[k] {
-                for (&p, &j) in d {
-                    if (j as usize) >= real_start && (j as usize) <= b {
-                        let e = need.entry((p, u)).or_insert(j);
-                        *e = (*e).max(j);
-                    }
-                }
-            }
-        }
-        need.retain(|pu, j| credited.get(pu).is_none_or(|&had| had < *j));
-        let mut fan_in: BTreeMap<u16, usize> = BTreeMap::new();
-        let mut fan_out: BTreeMap<u16, usize> = BTreeMap::new();
-        for &(p, u) in need.keys() {
-            *fan_in.entry(u).or_default() += 1;
-            *fan_out.entry(p).or_default() += 1;
-        }
-        let ends_in_arrival = need.iter().all(|(&(p, _), &j)| {
-            let r = &c.ops[j as usize].entries[p as usize];
-            r.end > r.start && arrival(&c.units[p as usize].stream[r.end - 1])
-        });
-        let lower = (need.is_empty() || slot < EDGE_WORDS.len())
-            && fan_in.values().chain(fan_out.values()).all(|&f| f <= fan)
-            && ends_in_arrival;
-        if !lower {
-            real_start = b + 1;
-            slot = 0;
-            credited.clear();
-            continue;
-        }
-        keep[b] = false;
-        if need.is_empty() {
-            continue;
-        }
-        let word = tensix_isa::dm::credit_word(EDGE_WORDS[slot]);
-        slot += 1;
-        let mut sends: BTreeMap<(u16, u32), Vec<u16>> = BTreeMap::new();
-        let mut waits: BTreeMap<u16, (usize, u32)> = BTreeMap::new();
-        for (&(p, u), &j) in &need {
-            sends.entry((p, j)).or_default().push(u);
-            let first = run
-                .clone()
-                .find(|&k| !c.ops[k].entries[u as usize].is_empty())
-                .ok_or_else(|| format!("unit {u} depends on op {j} and runs nothing after it"))?;
-            let w = waits.entry(u).or_insert((first, 0));
-            w.1 += 1;
-            credited.insert((p, u), j);
-        }
-        epochs.push(Epoch {
-            barrier: b,
-            word,
-            sends,
-            waits,
-        });
-    }
-    if PROBE_DROP_EDGE.get() {
-        if let Some(e) = epochs.iter_mut().find(|e| !e.sends.is_empty()) {
-            let key = *e.sends.keys().next().expect("a send");
-            let us = e.sends.get_mut(&key).expect("its consumers");
-            us.pop();
-            if us.is_empty() {
-                e.sends.remove(&key);
-            }
-        }
-    }
-    // Every dependency across a lowered barrier is a credit to its unit at or before the op that
-    // needs it, from the same producer's op or a later one, since the last barrier kept.
-    let mut real_start = 0usize;
-    for k in 0..n {
-        if k > 0 && keep[k - 1] {
-            real_start = k;
-        }
-        for (&u, d) in &a.deps[k] {
-            for (&p, &j) in d {
-                let j = j as usize;
-                // Ordered by a barrier kept, or inside a run: the analysis' own.
-                if j < real_start || run_of[j] == run_of[k] {
-                    continue;
-                }
-                // The epochs are in barrier order: only those from `j` to `k` are looked at.
-                let from = epochs.partition_point(|e| e.barrier < j);
-                let covered = epochs[from..]
-                    .iter()
-                    .take_while(|e| e.barrier < k)
-                    .any(|e| {
-                        e.waits.get(&u).is_some_and(|&(at, _)| at <= k)
-                            && e.sends
-                                .range((p, j as u32)..=(p, u32::MAX))
-                                .any(|(_, us)| us.contains(&u))
-                    });
-                if !covered {
-                    return Err(format!(
-                        "op {k} on unit {u} follows unit {p}'s op {j} with neither a credit nor a barrier"
-                    ));
-                }
-            }
-        }
-    }
-    // The credits as a dataflow graph: a process a unit's run, each unit's runs in order between a
-    // source and a sink, each credit an edge.
-    {
-        use crate::channel::{Channel, End, Graph, Kind, Page};
-        use tensix_isa::dataflow::Endpoint;
-        let runs = run_of.last().map_or(0, |&r| r + 1);
-        let id = |u: u16, r: usize| 2 + u as usize * runs + r;
-        let edge = |from: usize, to: usize, taken: u32| Channel {
-            producer: End {
-                unit: from,
-                endpoint: Endpoint::Writer,
-                tokens: 1,
-            },
-            consumers: vec![End {
-                unit: to,
-                endpoint: Endpoint::Reader,
-                tokens: taken,
-            }],
-            depth: 1,
-            initial: 0,
-            page: Page::Batch,
-            kind: Kind::Remote,
-        };
-        let mut channels = Vec::new();
-        for (u, _) in c.units.iter().enumerate() {
-            let ran: Vec<usize> = {
-                let mut v: Vec<usize> = (0..n)
-                    .filter(|&k| !c.ops[k].entries[u].is_empty())
-                    .map(|k| run_of[k])
-                    .collect();
-                v.dedup();
-                v
-            };
-            let (Some(&first), Some(&last)) = (ran.first(), ran.last()) else {
-                continue;
-            };
-            channels.push(edge(0, id(u as u16, first), 1));
-            for w in ran.windows(2) {
-                channels.push(edge(id(u as u16, w[0]), id(u as u16, w[1]), 1));
-            }
-            channels.push(edge(id(u as u16, last), 1, 1));
-        }
-        let mut unbalance = PROBE_UNBALANCE.get();
-        for e in &epochs {
-            for (&(p, j), us) in &e.sends {
-                for &u in us {
-                    let (at, _) = e.waits[&u];
-                    channels.push(edge(
-                        id(p, run_of[j as usize]),
-                        id(u, run_of[at]),
-                        if std::mem::take(&mut unbalance) { 2 } else { 1 },
-                    ));
-                }
-            }
-        }
-        Graph::new(channels)
-            .check()
-            .map_err(|e| format!("the credits as a graph: {e}"))?;
-    }
-    // Every check held: emit, producers' credits before their arrivals and consumers' waits at
-    // their ops' starts.
-    let mut out = Credited {
-        barriers: [kept.len(), 0],
-        ..Credited::default()
-    };
-    for e in &epochs {
-        for (&(p, j), us) in &e.sends {
-            let entries: Vec<[u32; 8]> = us
-                .iter()
-                .map(|&u| {
-                    let (x, y) = coords[u as usize];
-                    [op::CREDIT, x as u32, y as u32, e.word, 1, 0, 0, 0]
-                })
-                .collect();
-            out.edges += entries.len();
-            let at = c.ops[j as usize].entries[p as usize].end - 1;
-            c.insert_entries(p as usize, at, j as usize, &entries);
-        }
-        for (&u, &(k, count)) in &e.waits {
-            let (x, y) = coords[u as usize];
-            let at = c.ops[k].entries[u as usize].start;
-            c.insert_entries(
-                u as usize,
-                at,
-                k,
-                &[
-                    [op::WAIT_CREDIT, e.word, count, 0, 0, 0, 0, 0],
-                    [
-                        op::CREDIT,
-                        x as u32,
-                        y as u32,
-                        e.word,
-                        count.wrapping_neg(),
-                        0,
-                        0,
-                        0,
-                    ],
-                ],
-            );
-            out.waits += 1;
-        }
-    }
-    // Lowered barriers with no credits at all (every dependency already credited) count too.
-    out.barriers[1] = kept.iter().filter(|&&b| !keep[b]).count();
-    LOWERED.fetch_add(out.barriers[1], std::sync::atomic::Ordering::Relaxed);
-    Ok(out)
-}
-
-static LOWERED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Barriers [`credit`] has lowered in this process, in every capture: a gate's evidence that a
-/// model's traces ran with credits where it cannot reach their session.
-#[doc(hidden)]
-pub fn lowered_barriers() -> usize {
-    LOWERED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::trace::{OpRecord, UnitCapture};
+
+    /// The probes are process-wide and every analysis reads them: the test that sets them holds
+    /// this alone, every other test here holds it shared (in parallel, one test's probe made
+    /// another's credit word the session's: `every_credit_word_is_owned`, CI 2026-12-05).
+    static PROBES: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    fn probes_read() -> std::sync::RwLockReadGuard<'static, ()> {
+        PROBES.read().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// The units' coordinates: unit `u` at `(u + 1, 2)`.
     fn coords(n: usize) -> Vec<(u8, u8)> {
@@ -1407,6 +1331,8 @@ mod tests {
                 l1_need: 0,
                 shape: 0,
                 allocs: 0,
+                writes_unread: Vec::new(),
+                desc: std::sync::Arc::new(crate::graph::OpDesc::test()),
             });
         }
         let total = ops.len() as u32;
@@ -1423,7 +1349,8 @@ mod tests {
             units,
             freed: Vec::new(),
             ops: records,
-            failed: false,
+            failed: None,
+            scattered: false,
             weight_anchor: None,
             weight_units: 0,
             unit_anchors: Vec::new(),
@@ -1455,8 +1382,61 @@ mod tests {
         [op, u32::from(unit) + 1, 2, at, 0x1000, 64, 0, 0]
     }
 
+    /// F3's footprint: a unit's writes are unread when the next op, on any unit (its own too),
+    /// neither reads nor overwrites them; a move that cannot be placed touches everything, and the
+    /// last op has no next op.
+    #[test]
+    fn an_ops_writes_are_unread_only_where_the_next_op_touches_none_of_them() {
+        let _probes = probes_read();
+        let unknown = [0xEE, 0, 0, 0, 0, 0, 0, 0];
+        let c = capture(
+            4,
+            &[
+                vec![
+                    Some(vec![write(0)]),      // read back on its own unit
+                    Some(vec![write(0x1000)]), // ends where the next read starts
+                    Some(vec![write(0x2000)]), // overwritten in part
+                    Some(vec![read(0x2000)]),  // writes nothing
+                ],
+                vec![
+                    Some(vec![read(0)]),
+                    Some(vec![read(0x1040)]),
+                    Some(vec![write(0x2020)]),
+                    None,
+                ],
+                vec![Some(vec![unknown]), None, None, None],
+                vec![Some(vec![local()]), None, None, None],
+            ],
+        );
+        let a = analyse(&c, &coords(4), &BTreeSet::new());
+        let got: Vec<Vec<(u16, bool)>> = a
+            .unread
+            .iter()
+            .map(|m| m.iter().map(|(&u, &f)| (u, f)).collect())
+            .collect();
+        assert_eq!(
+            got,
+            [
+                vec![(0, false), (1, true), (2, false), (3, true)],
+                // The next op cannot be placed: it may touch anything.
+                vec![(0, false), (1, false), (2, false)],
+                // Its own move cannot be placed.
+                vec![(0, false)],
+                // The last op.
+                vec![(0, false)],
+            ]
+        );
+        assert!(a
+            .tsv()
+            .lines()
+            .nth(1)
+            .unwrap()
+            .ends_with("\t0:0,1:1,2:0,3:1"));
+    }
+
     #[test]
     fn a_list_may_read_ahead_before_an_arrival_only_where_no_peer_touches_its_l1() {
+        let _probes = probes_read();
         let ring: u32 = 0x10_0000;
         let c = capture(
             3,
@@ -1513,11 +1493,194 @@ mod tests {
 
     /// The classes of a capture of two or three ops.
     fn classes(n: usize, ops: &[Vec<Option<Vec<[u32; 8]>>>]) -> Vec<Class> {
-        analyse(&capture(n, ops), &coords(n)).classes
+        analyse(&capture(n, ops), &coords(n), &BTreeSet::new()).classes
+    }
+
+    /// The mesh's exchange op on unit 0 (`crate::mesh`): its bell lets the E1 read what the
+    /// other units wrote, and its arrival wait stands for what the other card's E1 wrote, so the
+    /// barriers on both sides are kept; analysed as unit 0's own L1 they were pruned (run
+    /// `1795981347`).
+    #[test]
+    fn a_mesh_exchange_keeps_the_barriers_on_both_sides() {
+        let _probes = PROBES.write().unwrap_or_else(|e| e.into_inner());
+        use Class::*;
+        let x = 0x40_0000;
+        let (bell, arrived) = (
+            tensix_isa::dm::credit_word(crate::mesh::BELL),
+            tensix_isa::dm::credit_word(crate::mesh::ARRIVED),
+        );
+        let (cx, cy) = (coords(2)[0].0 as u32, coords(2)[0].1 as u32);
+        let exchange = vec![
+            [op::CREDIT, cx, cy, bell, 1, 0, 0, 0],
+            [op::WAIT_CREDIT, arrived, 1, 0, 0, 0, 0, 0],
+            [op::CREDIT, cx, cy, arrived, 1u32.wrapping_neg(), 0, 0, 0],
+        ];
+        // A product on unit 1, the exchange on unit 0, a reader on unit 1.
+        assert_eq!(
+            classes(
+                2,
+                &[
+                    vec![None, Some(vec![write(x)])],
+                    vec![Some(exchange.clone()), None],
+                    vec![None, Some(vec![read(x + 0x1000)])],
+                ]
+            ),
+            [Full, Full]
+        );
+        probe_mesh_words_local(true);
+        let pruned = classes(
+            2,
+            &[
+                vec![None, Some(vec![write(x)])],
+                vec![Some(exchange.clone()), None],
+                vec![None, Some(vec![read(x + 0x1000)])],
+            ],
+        );
+        // As the mesh submits it: the exchange declares what it sends (`x`, which the product
+        // wrote) and receives (`x + 0x1000`, which the reader reads). With its words analysed as
+        // unit 0's own L1, the declaration alone keeps both barriers; with neither, both go.
+        let declared = || {
+            let mut c = capture(
+                2,
+                &[
+                    vec![None, Some(vec![write(x)])],
+                    vec![Some(exchange.clone()), None],
+                    vec![None, Some(vec![read(x + 0x1000)])],
+                ],
+            );
+            c.ops[1].desc = std::sync::Arc::new(
+                crate::graph::OpDesc {
+                    reads: vec![crate::graph::Declared::test(1, vec![(0, u64::from(x), 64)])],
+                    writes: vec![crate::graph::Declared::test(
+                        2,
+                        vec![(0, u64::from(x) + 0x1000, 64)],
+                    )],
+                    ..crate::graph::OpDesc::test()
+                }
+                .moved_by("E1"),
+            );
+            analyse(&c, &coords(2), &BTreeSet::new()).classes
+        };
+        let by_declaration = declared();
+        probe_ignore_declared(true);
+        let by_neither = declared();
+        probe_ignore_declared(false);
+        probe_mesh_words_local(false);
+        assert_eq!(pruned, [Unneeded, Unneeded], "the control");
+        assert_eq!(by_declaration, [Full, Full], "the declaration alone");
+        assert_eq!(by_neither, [Unneeded, Unneeded], "neither rule");
+    }
+
+    /// Every fixed credit word has an owner: operand reuse's are the session's, the mesh's an
+    /// outside agent's; an address outside the table (a channel's word in an op's L1) is none.
+    #[test]
+    fn every_credit_word_is_owned() {
+        let _probes = probes_read();
+        use crate::tile_op::reuse::{FREED, FREED_B, READY, READY_B};
+        use tensix_isa::dm::credit_word;
+        for i in [READY, FREED[0], FREED[1], READY_B, FREED_B[0], FREED_B[1]] {
+            assert_eq!(
+                credit_owner_at(credit_word(i)),
+                Some(CreditWord::Session),
+                "{i}"
+            );
+            assert!(!signals_agent([
+                op::WAIT_CREDIT,
+                credit_word(i),
+                1,
+                0,
+                0,
+                0,
+                0,
+                0
+            ]));
+        }
+        for i in [crate::mesh::BELL, crate::mesh::ARRIVED] {
+            assert_eq!(
+                credit_owner_at(credit_word(i)),
+                Some(CreditWord::Agent),
+                "{i}"
+            );
+            assert!(signals_agent([
+                op::WAIT_CREDIT,
+                credit_word(i),
+                1,
+                0,
+                0,
+                0,
+                0,
+                0
+            ]));
+            assert!(signals_agent([
+                op::CREDIT,
+                1,
+                2,
+                credit_word(i),
+                1,
+                0,
+                0,
+                0
+            ]));
+        }
+        assert_eq!(credit_owner_at(tensix_isa::dm::CREDITS_END as u32), None);
+        assert_eq!(credit_owner_at(tensix_isa::dm::CREDITS as u32 - 16), None);
+    }
+
+    /// An op that declares a tensor none of its moves reaches orders against every unit, both
+    /// ways; one whose moves reach what it declares is analysed by its moves alone, and a tensor a
+    /// residency plan moved into L1 is not checked.
+    #[test]
+    fn a_declared_tensor_no_move_reaches_orders_against_everything() {
+        let _probes = probes_read();
+        use Class::*;
+        let x = 0x40_0000u32;
+        let t = |serial: u64, at: u32| {
+            crate::graph::Declared::test(serial, vec![(0, u64::from(at), 64)])
+        };
+        let with = |reads: Vec<crate::graph::Declared>, op1: Vec<[u32; 8]>| {
+            let mut c = capture(
+                2,
+                &[
+                    vec![None, Some(vec![write(x)])],
+                    vec![Some(op1), None],
+                    vec![None, Some(vec![read(x + 0x2000)])],
+                ],
+            );
+            c.ops[1].desc = std::sync::Arc::new(crate::graph::OpDesc {
+                reads,
+                ..crate::graph::OpDesc::test()
+            });
+            c
+        };
+        // Op 1 declares `x` and moves nothing: both barriers kept.
+        let c = with(vec![t(1, x)], vec![local()]);
+        let a = analyse(&c, &coords(2), &BTreeSet::new());
+        assert_eq!(a.classes, [Full, Full]);
+        assert_eq!(a.unseen.len(), 1);
+        // ... unless the plan moved `x` into L1.
+        let skip = BTreeSet::from([crate::graph::TensorId::of(
+            &crate::tensor::Placement::with_serial(1),
+        )]);
+        let a = analyse(&c, &coords(2), &skip);
+        assert_eq!(a.classes, [Unneeded, Unneeded]);
+        assert!(a.unseen.is_empty());
+        // Op 1 reads `x`, as it declares: the read orders it after op 0, nothing orders op 2.
+        let a = analyse(
+            &with(vec![t(1, x)], vec![read(x)]),
+            &coords(2),
+            &BTreeSet::new(),
+        );
+        assert_eq!(a.classes, [Full, Unneeded]);
+        assert!(a.unseen.is_empty());
+        // A declaration with no extents (an identity alone) is not checked.
+        let id = crate::graph::Declared::test(1, Vec::new());
+        let a = analyse(&with(vec![id], vec![local()]), &coords(2), &BTreeSet::new());
+        assert_eq!(a.classes, [Unneeded, Unneeded]);
     }
 
     #[test]
     fn a_dependency_of_each_kind_keeps_its_barrier() {
+        let _probes = probes_read();
         use Class::*;
         let x = 0x40_0000;
         // Read after write, on another unit, and on the same.
@@ -1660,6 +1823,7 @@ mod tests {
 
     #[test]
     fn an_op_s_units_find_their_dependencies_before_any_records_its_own() {
+        let _probes = probes_read();
         use Class::*;
         let x = 0x40_0000;
         // Unit 2 writes in op 0; in op 1 unit 1 writes the same bytes and unit 0 reads them: unit
@@ -1673,6 +1837,7 @@ mod tests {
                 ],
             ),
             &coords(3),
+            &BTreeSet::new(),
         );
         assert_eq!(a.deps[1][&0], BTreeMap::from([(2, 0)]));
         assert_eq!(a.classes, [Full]);
@@ -1704,6 +1869,7 @@ mod tests {
 
     #[test]
     fn an_indexed_record_s_extent_is_every_row_s() {
+        let _probes = probes_read();
         // A table of 1,000 rows over 3 channels, 5 tile columns; a select and a scatter of
         // columns 1..4: the extents from each tile row's first and last rows equal every row's.
         let table = record::TensorRef {
@@ -1769,6 +1935,7 @@ mod tests {
 
     #[test]
     fn pruning_merges_a_run_and_renumbers_its_barriers() {
+        let _probes = probes_read();
         let x = 0x40_0000;
         // Op 0 on units 0 and 1, op 1 on unit 1 alone (its own tiles), op 2 on unit 0 reading
         // what unit 1 wrote in op 1, op 3 on unit 2 alone.
@@ -1779,10 +1946,14 @@ mod tests {
             vec![None, None, Some(vec![local()])],
         ];
         let mut c = capture(3, &ops);
-        let a = analyse(&c, &coords(3));
+        let a = analyse(&c, &coords(3), &BTreeSet::new());
         assert_eq!(a.classes, [Class::Unneeded, Class::Full, Class::Unneeded]);
         let keep = keep_from(&a);
         assert_eq!(keep, [false, true, false, true]);
+        // As the session sets them in the profile mode (F3): one op each.
+        for (o, unread) in c.ops.iter_mut().zip(&a.unread) {
+            o.writes_unread = unread.iter().map(|(&u, &f)| (u, [f as u16, 1])).collect();
+        }
         let p = prune(&mut c, &keep).unwrap();
         assert_eq!(p.ops, [4, 2]);
         // Run 0 (ops 0-1): units 0 and 1 arrive, target 2; run 1 (ops 2-3): units 0 and 2, 4.
@@ -1796,6 +1967,10 @@ mod tests {
         // The ops: two, each unit's range its entries.
         assert_eq!(c.ops.len(), 2);
         assert_eq!(c.ops[0].label, "l + l");
+        // A run's unread writes are its ops' summed: unit 0's write in op 0 ends where op 1's
+        // read starts; unit 1's are read by ops 1 and 2; op 2 writes nothing and op 3 is last.
+        assert_eq!(c.ops[0].writes_unread, [(0, [1, 1]), (1, [0, 2])]);
+        assert_eq!(c.ops[1].writes_unread, [(0, [1, 1]), (2, [0, 1])]);
         for (u, uc) in c.units.iter().enumerate() {
             let covered: usize = c.ops.iter().map(|o| o.entries[u].len()).sum();
             let trailing = uc.stream.len() - c.ops.iter().map(|o| o.entries[u].end).max().unwrap();
@@ -1809,6 +1984,7 @@ mod tests {
 
     #[test]
     fn a_wait_for_a_run_its_unit_arrives_at_later_is_refused() {
+        let _probes = probes_read();
         // A stream whose arrival at op 0 is missing, and whose wait for op 1 sits before op 1's
         // own arrival: the checks refuse it, and nothing changes.
         let mut c = capture(
@@ -1832,226 +2008,5 @@ mod tests {
         let before = c.units[1].stream.clone();
         assert!(prune(&mut c, &[false, true]).is_err());
         assert_eq!(c.units[1].stream, before);
-    }
-
-    /// Steps at which each data entry ran (by unit and address word), and the credit words after.
-    type Interleaving = (BTreeMap<(usize, u32), usize>, Vec<[u32; 8]>);
-
-    /// Run capture `c`'s streams as the movers would, one entry at a time on a unit picked by
-    /// `seed` among those that can go on: a barrier arrival counts and then waits for its target, a
-    /// wait-only barrier waits, a credit adds to its unit's word, a credit wait waits for its word.
-    fn interleave(c: &Capture, coords: &[(u8, u8)], seed: u64) -> Interleaving {
-        let n = c.units.len();
-        let mut pc = vec![0usize; n];
-        let mut words = vec![[0u32; 8]; n];
-        let mut counter = 0u32;
-        let mut arrived = vec![false; n];
-        let mut ran = BTreeMap::new();
-        let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-        let mut step = 0usize;
-        let word = |addr: u32| ((u64::from(addr) - tensix_isa::dm::CREDITS) / 16) as usize;
-        let unit_at = |x: u32, y: u32| {
-            coords
-                .iter()
-                .position(|&(a, b)| (u32::from(a), u32::from(b)) == (x, y))
-                .expect("a unit's coordinates")
-        };
-        let reached = |v: u32, t: u32| (v.wrapping_sub(t) as i32) >= 0;
-        loop {
-            let ready: Vec<usize> = (0..n)
-                .filter(|&u| {
-                    let Some(e) = c.units[u].stream.get(pc[u]) else {
-                        return false;
-                    };
-                    match e[0] {
-                        op::BARRIER if e[4] == 0 && !arrived[u] => true,
-                        op::BARRIER => reached(counter, e[1]),
-                        op::WAIT_CREDIT => reached(words[u][word(e[1])], e[2]),
-                        _ => true,
-                    }
-                })
-                .collect();
-            if ready.is_empty() {
-                assert!(
-                    (0..n).all(|u| pc[u] == c.units[u].stream.len()),
-                    "a deadlock at {pc:?}"
-                );
-                return (ran, words);
-            }
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let u = ready[(s >> 33) as usize % ready.len()];
-            let e = c.units[u].stream[pc[u]];
-            step += 1;
-            match e[0] {
-                op::BARRIER if e[4] == 0 && !arrived[u] => {
-                    counter += 1;
-                    arrived[u] = true;
-                    continue;
-                }
-                op::BARRIER => arrived[u] = false,
-                op::CREDIT => {
-                    let w = &mut words[unit_at(e[1], e[2])][word(e[3])];
-                    *w = w.wrapping_add(e[4]);
-                }
-                op::READ | op::WRITE => {
-                    ran.insert((u, e[3]), step);
-                }
-                _ => {}
-            }
-            pc[u] += 1;
-        }
-    }
-
-    /// Four units, four ops: each unit writes its own buffer; then each reads one peer's and
-    /// writes its own (one producer each); then each reads another peer's; then unit 0 reads all
-    /// four (a full barrier). Op `k`'s buffer on unit `u` is at `k << 20 | u << 12`.
-    fn sparse_chain() -> Capture {
-        let at = |k: u32, u: u32| k << 20 | u << 12;
-        let w = |k, u| write(at(k, u));
-        let r = |k, u| read(at(k, u));
-        capture(
-            4,
-            &[
-                (0..4).map(|u| Some(vec![w(0, u)])).collect(),
-                (0..4).map(|u| Some(vec![r(0, u ^ 1), w(1, u)])).collect(),
-                (0..4).map(|u| Some(vec![r(1, u ^ 2), w(2, u)])).collect(),
-                vec![Some((0..4).map(|u| r(2, u)).collect()), None, None, None],
-            ],
-        )
-    }
-
-    /// Whether every dependency of the analysis `a` of `before` holds in each of 300 interleavings
-    /// of `after`: the producer's data entries ran before the consumer's. Every credit word ends
-    /// at zero.
-    fn ordered(
-        a: &Analysis,
-        before: &Capture,
-        after: &Capture,
-        at: &[(u8, u8)],
-    ) -> Result<(), String> {
-        let data = |k: usize, u: usize| -> Vec<u32> {
-            before.units[u].stream[before.ops[k].entries[u].clone()]
-                .iter()
-                .filter(|e| matches!(e[0], op::READ | op::WRITE))
-                .map(|e| e[3])
-                .collect()
-        };
-        for seed in 0..300u64 {
-            let (ran, words) = interleave(after, at, seed);
-            assert!(
-                words.iter().flatten().all(|&v| v == 0),
-                "every word back at zero"
-            );
-            for (k, deps) in a.deps.iter().enumerate() {
-                for (&u, d) in deps {
-                    for (&p, &j) in d {
-                        let (p, u) = (p as usize, u as usize);
-                        let last = data(j as usize, p).iter().map(|&x| ran[&(p, x)]).max();
-                        let first = data(k, u).iter().map(|&x| ran[&(u, x)]).min();
-                        if let (Some(l), Some(f)) = (last, first) {
-                            if l >= f {
-                                return Err(format!(
-                                    "seed {seed}: op {k} on unit {u} ran before op {j} on unit {p}"
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn sparse_barriers_lower_to_credits_that_order_every_dependency() {
-        let before = sparse_chain();
-        let at = coords(4);
-        let a = analyse(&before, &at);
-        let mut keep = keep_from(&a);
-        assert_eq!(keep, [true, true, true, true], "every barrier needed");
-        let mut c = sparse_chain();
-        let done = credit(&mut c, &a, &mut keep, &at, 1).unwrap();
-        // Two barriers lowered, a word each; the full one (unit 0 reads all four) kept.
-        assert_eq!(keep, [false, false, true, true]);
-        assert_eq!(
-            done,
-            Credited {
-                barriers: [3, 2],
-                edges: 8,
-                waits: 8
-            }
-        );
-        let word = tensix_isa::dm::credit_word(EDGE_WORDS[0]);
-        // Unit 1 credits unit 0 (whose op 1 reads unit 1's op 0 buffer) just before its arrival.
-        let r = c.ops[0].entries[1].clone();
-        let s = &c.units[1].stream;
-        assert_eq!(s[r.end - 1][0], op::BARRIER);
-        assert_eq!(s[r.end - 2], [op::CREDIT, 1, 2, word, 1, 0, 0, 0]);
-        // Unit 0 waits for that one credit at op 1's start, then returns its word to zero.
-        let r = c.ops[1].entries[0].clone();
-        let s = &c.units[0].stream;
-        assert_eq!(s[r.start], [op::WAIT_CREDIT, word, 1, 0, 0, 0, 0, 0]);
-        assert_eq!(s[r.start + 1][..5], [op::CREDIT, 1, 2, word, u32::MAX]);
-        prune(&mut c, &keep).unwrap();
-        ordered(&a, &before, &c, &at).unwrap();
-        // The control: the same barriers pruned with no credits leave a dependency unordered.
-        let mut bare = sparse_chain();
-        prune(&mut bare, &keep).unwrap();
-        assert!(
-            ordered(&a, &before, &bare, &at).is_err(),
-            "pruned alone, some interleaving races"
-        );
-    }
-
-    #[test]
-    fn a_barrier_past_the_fan_or_the_words_is_kept() {
-        let at = coords(4);
-        let a = analyse(&sparse_chain(), &at);
-        // Unit 0's last op reads all four: three producers, past a fan of two.
-        let mut keep = keep_from(&a);
-        credit(&mut sparse_chain(), &a, &mut keep, &at, 2).unwrap();
-        assert!(keep[2], "the full barrier kept");
-        // A fan of four admits it, but both words are taken by then.
-        let mut keep = keep_from(&a);
-        credit(&mut sparse_chain(), &a, &mut keep, &at, 4).unwrap();
-        assert_eq!(
-            keep,
-            [false, false, true, true],
-            "two words, then a barrier"
-        );
-    }
-
-    #[test]
-    fn a_dropped_edge_and_an_unbalanced_credit_are_refused() {
-        let c0 = sparse_chain();
-        let at = coords(4);
-        let a = analyse(&c0, &at);
-        type Probe = (&'static str, fn(bool), &'static str);
-        let probes: [Probe; 2] = [
-            (
-                "dropped",
-                probe_drop_credit_edge,
-                "neither a credit nor a barrier",
-            ),
-            ("unbalanced", probe_unbalance_credit, "as a graph"),
-        ];
-        for (what, probe, why) in probes {
-            let mut keep = keep_from(&a);
-            let mut c = sparse_chain();
-            probe(true);
-            let r = credit(&mut c, &a, &mut keep, &at, 1);
-            probe(false);
-            let e = r.expect_err(what);
-            println!("{what}: {e}");
-            assert!(e.contains(why), "{what}: {e}");
-            for u in 0..4 {
-                assert_eq!(
-                    c.units[u].stream, c0.units[u].stream,
-                    "{what}: nothing changed"
-                );
-            }
-        }
     }
 }

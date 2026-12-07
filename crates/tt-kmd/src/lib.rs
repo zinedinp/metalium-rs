@@ -33,8 +33,8 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use mapping::Mapping;
-use tt_device::{Bar, ConfigOffset, Transport, TransportError};
 use tensix_isa::noc::ChipId;
+use tt_device::{Bar, ConfigOffset, Transport, TransportError};
 
 /// `TENSTORRENT_DRIVER_VERSION` at the pinned tag, mirrored from `PINS.toml`.
 ///

@@ -1021,6 +1021,275 @@ fn traced_generation() {
     });
 }
 
+/// Batched decode (roadmap W3, `docs/plans/batched-decode.md` P1): `TT_GEN_MODEL` decoding a
+/// batch of sequences together (`tt_models::batched::TracedBatch`), every one at one shared
+/// position, at each batch of `TT_GEN_BATCH` (`1,8,16,32`), after each of [`GEN_PROMPTS`].
+///
+/// What is timed: a step of the batch, host-timed, each sequence's next token chosen on the card
+/// and only the `n` ids read back (`TracedBatch::decode_tokens`). It is reported as ms a step, as
+/// tokens/s (the batch's), and as tokens/s a user (one sequence's); and end to end, the prefill with the
+/// steps, as tokens/s. The prefill is timed both ways, a median of the passes each: the prompts
+/// together (a chunk of every prompt a replay, W3), which the end-to-end row takes, and one at a
+/// time (the batch-1 chunks, each cache then written into its block). Beside it, in the same
+/// process, batch 1 alone through `TracedGenerator::generate_tokens`, as [`traced_generation`]
+/// times it.
+///
+/// Validated outside the timing:
+/// - every sequence's first tokens and logits equal its own batch-1 run, bit for bit;
+/// - every timed pass chooses the same tokens.
+///
+/// The contract is [`bench_contract`]'s, the cache `TT_GEN_MAX_LEN` (512), `TT_GEN_NEW` tokens a
+/// pass (64), prompts of `TT_GEN_PROMPTS` tokens ([`GEN_PROMPTS`]), `TT_GEN_SAMPLES` timed passes
+/// ([`SAMPLES`]). Each sequence's prompt is different.
+///
+/// `TT_PROBE_A=skip` makes it a probe, **timing only**: every product's `A` gathers are skipped
+/// ([`tt_kernels::tensor::probe_skip_a_reads`], set before the captures), so the products are
+/// wrong and nothing is validated. The step with `A`'s reads made free: what sharing `A` could
+/// save at best (W3 P1).
+#[test]
+#[ignore = "a benchmark: cargo xtask bench --filter silicon_bench_models"]
+fn traced_batched_generation() {
+    use tt_models::batched::TracedBatch;
+    use tt_models::generate::Shapes;
+    let env = |key: &str, default: usize| -> usize {
+        std::env::var(key)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let max_len = env("TT_GEN_MAX_LEN", 512);
+    let new = env("TT_GEN_NEW", 64);
+    let name = std::env::var("TT_GEN_MODEL").unwrap_or_else(|_| "smollm2-135m".into());
+    let config = match name.as_str() {
+        "smollm2-135m" => SMOLLM2_135M,
+        "smollm2-1.7b-instruct" => SMOLLM2_1_7B_INSTRUCT,
+        other => panic!("TT_GEN_MODEL={other}: smollm2-135m or smollm2-1.7b-instruct"),
+    };
+    let batches: Vec<usize> = std::env::var("TT_GEN_BATCH")
+        .unwrap_or_else(|_| "1,8,16,32".into())
+        .split(',')
+        .map(|b| {
+            b.trim()
+                .parse()
+                .expect("TT_GEN_BATCH: a list of batch sizes")
+        })
+        .collect();
+    let skip_a = match std::env::var("TT_PROBE_A").as_deref() {
+        Err(_) => false,
+        Ok("skip") => true,
+        Ok(v) => panic!("TT_PROBE_A={v}: skip, or unset"),
+    };
+    // Long prompts (W3: decode at 4K and 8K positions, where each step reads every sequence's
+    // cache): `TT_GEN_PROMPTS`, and fewer passes with `TT_GEN_SAMPLES`.
+    let lengths: Vec<usize> = std::env::var("TT_GEN_PROMPTS").map_or(GEN_PROMPTS.to_vec(), |v| {
+        v.split(',')
+            .map(|n| n.trim().parse().expect("TT_GEN_PROMPTS: a list of lengths"))
+            .collect()
+    });
+    let samples = env("TT_GEN_SAMPLES", SAMPLES);
+    assert!(
+        lengths.iter().all(|&l| l + new <= max_len),
+        "TT_GEN_PROMPTS: a prompt and its {new} tokens past TT_GEN_MAX_LEN ({max_len})"
+    );
+    let free = probe_free_ops();
+    let probe = if skip_a {
+        format!(", A's gathers skipped (timing only){free}")
+    } else {
+        free.clone()
+    };
+    // Sequence `s`'s prompt: [`gen_prompt`]'s ids shifted by the sequence.
+    let prompt = |s: usize, len: usize| -> Vec<i32> {
+        gen_prompt(len, config.vocab)
+            .into_iter()
+            .map(|t| ((t as usize + 101 * s) % config.vocab) as i32)
+            .collect()
+    };
+    with_device(bench_config(), |d| {
+        conditions(card());
+        let (m, _) = Llama::<burn_tt::Tt>::pretrained(&config, &name, Precision::F32, &d).unwrap();
+        let m = bench_model(m, true);
+        let shapes = Shapes::for_cache(max_len);
+        tt_kernels::tensor::probe_skip_a_reads(skip_a);
+        for &batch in &batches {
+            let t0 = Instant::now();
+            let b = TracedBatch::<_, burn_tt::Tt>::new(&m, &shapes, batch, &d).unwrap();
+            let key = format!("{name} batched generation, batch {batch}{probe}");
+            report(
+                &format!("{key}, build ({max_len}-position cache)"),
+                "ms",
+                "host",
+                Stats::of([ms(t0.elapsed())]),
+            );
+            // What each one-tile-row product's measurement chose (`A` pulled from how many
+            // holders, `K` streamed in which block, or unshared), with every candidate's time.
+            for (q, choice, timed) in tt_kernels::tensor::thin_measured() {
+                println!(
+                    "MEASURE one-tile-row product m={} {:?} on {} units: {choice:?} of {}",
+                    q.m,
+                    q.tiles,
+                    q.units,
+                    timed
+                        .iter()
+                        .map(|(h, us)| format!("{h:?} {us:.1} us"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            // Validation: each sequence's first tokens and logits are its batch-1 run's.
+            let len = lengths[0];
+            let prompts: Vec<Vec<i32>> = (0..batch).map(|s| prompt(s, len)).collect();
+            let refs: Vec<&[i32]> = prompts.iter().map(Vec::as_slice).collect();
+            let got = b.generate(&refs, 4).unwrap();
+            for (s, p) in prompts.iter().enumerate().filter(|_| !skip_a) {
+                let alone = b.single().generate(p, 4).unwrap();
+                assert_eq!(
+                    got[s].tokens, alone.tokens,
+                    "batch {batch}, sequence {s}: tokens"
+                );
+                for (i, (x, y)) in got[s].logits.iter().zip(&alone.logits).enumerate() {
+                    assert!(
+                        x.iter().zip(y).all(|(a, c)| a.to_bits() == c.to_bits()),
+                        "batch {batch}, sequence {s}: logits {i}"
+                    );
+                }
+            }
+            for &len in &lengths {
+                let prompts: Vec<Vec<i32>> = (0..batch).map(|s| prompt(s, len)).collect();
+                let refs: Vec<&[i32]> = prompts.iter().map(Vec::as_slice).collect();
+                // The prefill, both ways, each the same first tokens: one prompt at a time
+                // through the batch-1 chunks, each cache then written into its block (before W3's
+                // several prompts in one chunk), then together, a chunk of every prompt a replay
+                // (`TracedBatch::prefill_tokens`, only the `n` ids read back), which the decode
+                // then follows.
+                let argmax = |l: &Vec<f32>| {
+                    (0..l.len())
+                        .max_by(|&x, &y| l[x].total_cmp(&l[y]).then(y.cmp(&x)))
+                        .unwrap() as i32
+                };
+                let mut each = Vec::new();
+                let mut first: Option<Vec<i32>> = None;
+                for pass in 0..WARMUPS + samples {
+                    let t0 = Instant::now();
+                    let ids: Vec<i32> = b.prefill_each(&refs).unwrap().iter().map(argmax).collect();
+                    if pass >= WARMUPS {
+                        each.push(t0.elapsed());
+                    }
+                    match &first {
+                        None => first = Some(ids),
+                        Some(f) if !skip_a => {
+                            assert_eq!(f, &ids, "batch {batch}: a prefill's tokens")
+                        }
+                        Some(_) => {}
+                    }
+                }
+                let mut together = Vec::new();
+                for pass in 0..WARMUPS + samples {
+                    let t0 = Instant::now();
+                    let ids = b.prefill_tokens(&refs).unwrap();
+                    if pass >= WARMUPS {
+                        together.push(t0.elapsed());
+                    }
+                    if !skip_a {
+                        assert_eq!(
+                            first.as_ref(),
+                            Some(&ids),
+                            "batch {batch}: the prompts together, against one at a time"
+                        );
+                    }
+                }
+                let first = first.expect("a prefill");
+                let prefill = median_ms(&together);
+                // Each pass decodes the same positions from the same first tokens: the cache rows
+                // it reads are its own.
+                let mut chosen: Option<Vec<Vec<i32>>> = None;
+                let mut steps = Vec::new();
+                for pass in 0..WARMUPS + samples {
+                    let mut next = first.clone();
+                    let mut tokens = vec![next.clone()];
+                    for step in 0..new - 1 {
+                        let t0 = Instant::now();
+                        next = b.decode_tokens(&next, len + step).unwrap();
+                        if pass >= WARMUPS {
+                            steps.push(t0.elapsed());
+                        }
+                        tokens.push(next.clone());
+                    }
+                    match &chosen {
+                        None => chosen = Some(tokens),
+                        Some(c) if !skip_a => {
+                            assert_eq!(c, &tokens, "batch {batch}: a pass's tokens")
+                        }
+                        Some(_) => {}
+                    }
+                }
+                let step = median_ms(&steps);
+                let at = format!("{key}, {len}-token prompts, {new} tokens");
+                report(
+                    &format!("{at}, decode step, traced"),
+                    "ms",
+                    "host",
+                    Stats::of(steps.iter().map(|&t| ms(t))),
+                );
+                report(
+                    &format!("{at}, decode, traced"),
+                    "tokens/s",
+                    "host",
+                    Stats::of([batch as f64 * 1e3 / step]),
+                );
+                report(
+                    &format!("{at}, decode a user, traced"),
+                    "tokens/s",
+                    "host",
+                    Stats::of([1e3 / step]),
+                );
+                report(
+                    &format!("{at}, prefill, one at a time"),
+                    "ms",
+                    "host",
+                    Stats::of(each.iter().map(|&t| ms(t))),
+                );
+                let how = if b.prefills_together(len) {
+                    "together"
+                } else {
+                    "together refused: one at a time"
+                };
+                report(
+                    &format!("{at}, prefill, {how}"),
+                    "ms",
+                    "host",
+                    Stats::of(together.iter().map(|&t| ms(t))),
+                );
+                // End to end: the batch's `new` tokens each, the first from the prefill and the
+                // rest from `new - 1` median steps.
+                report(
+                    &format!("{at}, end to end (prefill and decode)"),
+                    "tokens/s",
+                    "host",
+                    Stats::of([(batch * new) as f64 * 1e3 / (prefill + (new - 1) as f64 * step)]),
+                );
+                if batch == 1 {
+                    // Batch 1 alone, as `traced_generation` times it, in this process.
+                    let mut alone = Vec::new();
+                    for pass in 0..WARMUPS + samples {
+                        let g = b.single().generate_tokens(&prompts[0], new).unwrap();
+                        if pass >= WARMUPS {
+                            alone.extend_from_slice(&g.times[1..]);
+                        }
+                    }
+                    report(
+                        &format!("{name} batched generation, batch 1 alone (TracedGenerator){probe}, {len}-token prompts, {new} tokens, decode step, traced"),
+                        "ms",
+                        "host",
+                        Stats::of(alone.iter().map(|&t| ms(t))),
+                    );
+                }
+            }
+        }
+        probe_free_ops_report(&free);
+    });
+    probe_free_ops_done();
+}
+
 /// The prompt lengths [`traced_generation`] times.
 const GEN_PROMPTS: [usize; 3] = [32, 128, 256];
 
@@ -1079,6 +1348,46 @@ fn weight_storage_probe() -> Option<Option<tt_models::quant::Format>> {
         "f32" => None,
         other => panic!("TT_WEIGHT_STORAGE={other}: bf16, bfp8, bfp4, bfp2 or f32"),
     })
+}
+
+/// `TT_PROBE_FREE_OPS` (comma-separated Burn op labels, the profile mode's: `float_add`,
+/// `tt_silu_mul`, `float_cast`, ...): every element-wise op charged to one of them is left out, its
+/// result one of its operands or a stand-in ([`burn_tt::probe_free`]): a fusion family's bound, the
+/// step as if those ops were fused away for nothing (review G2.0,
+/// `docs/plans/kernel-ceiling-and-l2-graph.md`). **Timing only.** Returns the tag to add to a run's
+/// name ("" when unset).
+fn probe_free_ops() -> String {
+    let labels: Vec<&'static str> = std::env::var("TT_PROBE_FREE_OPS").map_or(Vec::new(), |v| {
+        v.split(',')
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|l| &*Box::leak(l.to_string().into_boxed_str()))
+            .collect()
+    });
+    burn_tt::probe_free(&labels);
+    if labels.is_empty() {
+        String::new()
+    } else {
+        format!(", {} free (timing only)", labels.join("+"))
+    }
+}
+
+/// How many ops [`probe_free_ops`] left out; called where the run's work ran (inside
+/// `with_device`'s fork, whose count the parent never sees).
+fn probe_free_ops_report(tag: &str) {
+    // Which fusions ran in the process (G2.1's A/B reads `tt_chain` from it).
+    eprintln!("fused: {:?}", burn_tt::fused_counts());
+    if tag.contains(" free (timing only)") {
+        println!(
+            "PROBE FREE{tag}: {} ops left out",
+            burn_tt::probe_free_count()
+        );
+    }
+}
+
+/// The probe off.
+fn probe_free_ops_done() {
+    burn_tt::probe_free(&[]);
 }
 
 /// The numeric contract a model bench runs under (ADR 0006): `TT_NUMERICS` (`reference` or
@@ -1337,7 +1646,11 @@ fn traced_generation_on<B: tt_models::generate::TracedBackend>(
                     .iter()
                     .flatten()
                     .map(|u| {
-                        2 * *u.stream.heads.get(&tensix_isa::dm::op::PAIR_CALL).unwrap_or(&0) as u64
+                        2 * *u
+                            .stream
+                            .heads
+                            .get(&tensix_isa::dm::op::PAIR_CALL)
+                            .unwrap_or(&0) as u64
                     })
                     .sum();
                 let unit_traces = units.iter().flatten().count();
@@ -1532,14 +1845,25 @@ fn traced_generation_on<B: tt_models::generate::TracedBackend>(
 /// With `TT_PROBE_ATTENTION_SPLIT=1`, each head's attention runs as two halves of its positions on
 /// two units with no exchange ([`tt_kernels::attention::probe_split`]; flash-decode's P0, timing only).
 ///
-/// With `TT_PROBE_FREE` (`adds`, `silu_mul` or `adds,silu_mul`), the model leaves those ops out
-/// ([`tt_models::llama::probe_free_consumers`]): the step with them made free, H10's bound
-/// (`docs/completed-plans/dataflow-compiler.md` F6.0). Timing only.
+/// With `TT_PROBE_FREE_OPS` (comma-separated Burn op labels, e.g. `float_add,tt_silu_mul`), those
+/// element-wise ops are left out, for any model ([`probe_free_ops`]): the step with them made free,
+/// a fusion family's bound (H10, `docs/completed-plans/dataflow-compiler.md` F6.0; review G2.0).
+/// Timing only.
 ///
 /// With `TT_PROBE_UNORDER` (comma-separated op labels, e.g. `tt_silu_mul`), captures drop the
 /// barriers on either side of those ops ([`tt_kernels::barriers::probe_unorder`]): each unit runs
 /// on into them as soon as its own work before is done, the overlap H5's pipeline could take with
 /// today's placement (F6.4). Timing only.
+///
+/// **Over two cards** (`TT_TOPOLOGY=tp:0,1`, `docs/plans/tensor-parallelism.md` T4 item 12), the
+/// step is decomposed: after each prompt's timed generations, one more (untimed) runs with the
+/// exchange meter armed ([`report_tp_meter`]: each exchange of one replay of the decode step, by
+/// what made the gathered result, its bytes and its stages on the E1 counters); with
+/// `TT_TP_EXCHANGES=none` every gather but the greedy pick's is the exchange op alone
+/// (`burn_tt::tp::probe_no_exchanges`: the step's compute, the exchanges taken out in place;
+/// **timing only**, the tokens wrong and not checked); and under `--profile` (`TT_PROFILE`), each
+/// card's per-op device time of the step, the exchange ops (`tp gather: ...`, each card's wait for
+/// the other's half) among them ([`report_tp_profile`]).
 ///
 /// Every capture also prints its space report (`SPACE` lines, [`tt_kernels::session::probe_space_report`]):
 /// what its ops take of a unit's `DATA`, the program cache and the stream. With `TT_PROBE_RESIDENCY=1`,
@@ -1581,6 +1905,181 @@ fn report_nc_waits(waits: &[[u32; 8]], len: usize, new: usize) {
         );
     }
     println!("{line}");
+}
+
+/// E1's counter rate on these cards (`silicon_bench_eth_hop`, run `1795960778`).
+const E1_MHZ: f64 = 1350.0;
+
+/// One replay of the decode step, exchange by exchange (`burn_tt::tp::probe_exchange_meter`,
+/// `tt_kernels::mesh::meter`), summed by what made each gathered result (its label,
+/// `tp gather: <made>[, read by <reader>]`) and by sender: exchanges, transfers, pieces and
+/// bytes; on the sender's E1 the pieces' reads (NoC-in), the data and record latched (wire), the
+/// rest of each transfer until its acknowledgement (flight, landing, NoC-out, signal, ack:
+/// `remote`), the gaps between an exchange's transfers, and its whole span; on the receiver's
+/// E1 landing, NoC-out and signal. All in us a step on each E1's own counter. A card's wait at
+/// the exchange op is the profile mode's ([`report_tp_profile`]).
+fn report_tp_meter(key: &str, meters: &[burn_tt::tp::TraceMeter]) {
+    // Each decode step's trace (`Step(<len>)`, one a length the generation reached).
+    let steps: Vec<_> = meters
+        .iter()
+        .filter(|m| m.trace.starts_with("Step("))
+        .collect();
+    if steps.is_empty() {
+        println!("MEASURE {key}, tp exchanges: no step trace metered");
+    }
+    for step in steps {
+        report_tp_step(&format!("{key}, {}", step.trace), step);
+    }
+}
+
+/// [`report_tp_meter`]'s lines for one step trace's last metered replay.
+fn report_tp_step(key: &str, step: &burn_tt::tp::TraceMeter) {
+    let m = &step.last;
+    let spans = m.spans();
+    let us = |cycles: u64| cycles as f64 / E1_MHZ;
+    println!(
+        "MEASURE {key}, tp exchanges: {} exchanges, {} replays metered, numbered {}, \
+         rings filled {:?} ({} events a ring at most: a filled ring's exchanges past it unrecorded)",
+        spans.len(),
+        step.replays,
+        m.numbered(),
+        m.filled,
+        tensix_isa::eth::mover::TRACE_EVENTS,
+    );
+    // Kinds in the order the step first makes them.
+    let mut kinds: Vec<&str> = Vec::new();
+    for x in &spans {
+        if !kinds.contains(&x.record.label.as_str()) {
+            kinds.push(&x.record.label);
+        }
+    }
+    for s in 0..2 {
+        let mut all = tt_kernels::mesh::Stages::default();
+        let (mut bytes, mut recorded, mut idle) = (0u64, 0usize, 0u64);
+        for kind in &kinds {
+            let of: Vec<_> = spans.iter().filter(|x| x.record.label == *kind).collect();
+            let n = of.len();
+            let transfers: u32 = of.iter().map(|x| x.record.transfers[s]).sum();
+            let pieces: u32 = of.iter().map(|x| x.record.pieces[s]).sum();
+            let b: u64 = of.iter().map(|x| x.record.bytes[s]).sum();
+            let got: Vec<tt_kernels::mesh::Stages> =
+                of.iter().filter_map(|x| x.stages[s]).collect();
+            let mut t = tt_kernels::mesh::Stages::default();
+            for g in &got {
+                t.noc_in += g.noc_in;
+                t.wire += g.wire;
+                t.remote += g.remote;
+                t.landing += g.landing;
+                t.noc_out += g.noc_out;
+                t.signal += g.signal;
+                t.gaps += g.gaps;
+                t.span += g.span;
+                idle += g.idle_before.unwrap_or(0);
+            }
+            for (a, x) in [
+                (&mut all.noc_in, t.noc_in),
+                (&mut all.wire, t.wire),
+                (&mut all.remote, t.remote),
+                (&mut all.landing, t.landing),
+                (&mut all.noc_out, t.noc_out),
+                (&mut all.signal, t.signal),
+                (&mut all.gaps, t.gaps),
+                (&mut all.span, t.span),
+            ] {
+                *a += x;
+            }
+            bytes += b;
+            recorded += got.len();
+            let gbps = |cycles: u64| match cycles {
+                0 => 0.0,
+                c => b as f64 / us(c) / 1e3,
+            };
+            println!(
+                "MEASURE {key}, tp exchanges, card {s} sends, {kind}: {n} exchanges ({} recorded), \
+                 {transfers} transfers, {pieces} pieces, {:.1} KiB; us a step: span {:.1} \
+                 ({:.1} each, {:.2} GB/s) = NoC-in {:.1} + wire {:.1} + remote {:.1} + gaps {:.1}; \
+                 receiver: landing {:.1}, NoC-out {:.1}, signal and ack {:.1}",
+                got.len(),
+                b as f64 / 1024.0,
+                us(t.span),
+                us(t.span) / got.len().max(1) as f64,
+                gbps(t.span),
+                us(t.noc_in),
+                us(t.wire),
+                us(t.remote),
+                us(t.gaps),
+                us(t.landing),
+                us(t.noc_out),
+                us(t.signal),
+            );
+        }
+        println!(
+            "MEASURE {key}, tp exchanges, card {s} sends, all: {} exchanges ({recorded} \
+             recorded), {:.1} KiB; us a step: span {:.1} = NoC-in {:.1} + wire {:.1} + remote \
+             {:.1} + gaps {:.1}; receiver: landing {:.1}, NoC-out {:.1}, signal and ack {:.1}; \
+             sender idle between exchanges {:.1}",
+            spans.len(),
+            bytes as f64 / 1024.0,
+            us(all.span),
+            us(all.noc_in),
+            us(all.wire),
+            us(all.remote),
+            us(all.gaps),
+            us(all.landing),
+            us(all.noc_out),
+            us(all.signal),
+            us(idle),
+        );
+    }
+}
+
+/// Each card's per-op device time of the decode step in the profile mode (medians over the
+/// replays that stamped each op), summed by label: the `top` labels, every `tp gather: ...`
+/// label (the exchange op: its card's bell to the other card's half arriving, plus the op), and
+/// the step's sum.
+fn report_tp_profile(key: &str, profiles: &[burn_tt::profile::Profile]) {
+    const TOP: usize = 12;
+    for (c, p) in profiles.iter().enumerate() {
+        let step = p
+            .names
+            .iter()
+            .filter(|(_, n)| n.starts_with("Step("))
+            .filter_map(|(id, n)| p.device.traces.get(id).map(|t| (n, t)))
+            .max_by_key(|(_, t)| t.replays);
+        let Some((name, t)) = step else {
+            println!("MEASURE {key}, profile card {c}: no step trace profiled");
+            continue;
+        };
+        let mut by: std::collections::BTreeMap<&str, (usize, u64)> = Default::default();
+        for (info, m) in t.ops.iter().zip(t.medians()) {
+            let e = by.entry(info.label).or_default();
+            e.0 += 1;
+            e.1 += m.map_or(0, |m| m.span);
+        }
+        let us = |ticks: u64| ticks as f64 / p.device.ticks_per_us;
+        let total: u64 = by.values().map(|v| v.1).sum();
+        let mut rows: Vec<(&str, (usize, u64))> = by.into_iter().collect();
+        rows.sort_by_key(|(_, v)| std::cmp::Reverse(v.1));
+        println!(
+            "MEASURE {key}, profile card {c}, {name}: {} ops, {:.1} us a step summed ({} replays)",
+            t.ops.len(),
+            us(total),
+            t.replays
+        );
+        for (i, (label, (n, ticks))) in rows.iter().enumerate() {
+            if i < TOP || label.starts_with("tp gather") {
+                let label = if label.is_empty() {
+                    "(unlabelled)"
+                } else {
+                    label
+                };
+                println!(
+                    "MEASURE {key}, profile card {c}, {name}, {label}: {n} ops, {:.1} us a step",
+                    us(*ticks)
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1666,19 +2165,6 @@ fn traced_generation_stream_ceiling() {
     probe_space_report(true);
     let split = std::env::var("TT_PROBE_ATTENTION_SPLIT").is_ok_and(|v| v == "1");
     tt_kernels::attention::probe_split(split);
-    let dropped: Vec<String> = std::env::var("TT_PROBE_FREE").map_or(Vec::new(), |v| {
-        v.split(',').map(|l| l.trim().to_string()).collect()
-    });
-    if let Some(other) = dropped
-        .iter()
-        .find(|l| !["adds", "silu_mul"].contains(&l.as_str()))
-    {
-        panic!("TT_PROBE_FREE={other}: adds, silu_mul or both");
-    }
-    tt_models::llama::probe_free_consumers(
-        dropped.iter().any(|l| l == "adds"),
-        dropped.iter().any(|l| l == "silu_mul"),
-    );
     // The labels outlive the run: the probe holds them process-wide.
     let unordered: Vec<&'static str> = std::env::var("TT_PROBE_UNORDER").map_or(Vec::new(), |v| {
         v.split(',')
@@ -1686,8 +2172,15 @@ fn traced_generation_stream_ceiling() {
             .collect()
     });
     tt_kernels::barriers::probe_unorder(&unordered);
-    let mut dropped = dropped;
-    dropped.extend(unordered.iter().map(|l| format!("{l} unordered")));
+    let free_ops = probe_free_ops();
+    let mut dropped: Vec<String> = unordered.iter().map(|l| format!("{l} unordered")).collect();
+    if let Ok(ops) = std::env::var("TT_PROBE_FREE_OPS") {
+        dropped.extend(
+            ops.split(',')
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty()),
+        );
+    }
     let tag = if dropped.is_empty() {
         mode.clone()
     } else {
@@ -1709,6 +2202,19 @@ fn traced_generation_stream_ceiling() {
     let residency = std::env::var("TT_PROBE_RESIDENCY").is_ok_and(|v| v == "1");
     let nc_waits = std::env::var("TT_PROBE_NC_WAITS").is_ok_and(|v| v == "1");
     tt_kernels::residency::probe_residency_plan(residency);
+    // Over two cards: the step's meter (`TT_TOPOLOGY=tp:<a>,<b>`), and its compute alone
+    // (`TT_TP_EXCHANGES=none`, read by the engine; timing only).
+    let tp = std::env::var("TT_TOPOLOGY").is_ok_and(|v| v.starts_with("tp"));
+    let no_exchanges = std::env::var("TT_TP_EXCHANGES").is_ok_and(|v| v == "none");
+    let tag = match no_exchanges {
+        true => format!("{tag}, no exchanges (timing only)"),
+        false => tag,
+    };
+    // The Megatron layout's one-card oracle (T4 item 14), named in the keys.
+    let tag = match std::env::var("TT_ROW_PARALLEL").as_deref() {
+        Ok("halves") => format!("{tag}, row-parallel halves"),
+        _ => tag,
+    };
     with_device(bench_config(), |d| {
         conditions(card());
         println!(
@@ -1825,9 +2331,15 @@ fn traced_generation_stream_ceiling() {
                 if nc_waits {
                     report_nc_waits(&burn_tt::probe_nc_waits(d).unwrap(), len, new);
                 }
+                // Not under the free-op probe: a freed norm's tail is storage no op writes, so its
+                // tokens can change from one generation to the next (timing only); nor with the
+                // exchanges taken out (each card keeps stale columns).
                 match &first {
                     None => first = Some(out.tokens.clone()),
-                    Some(t) => assert_eq!(&out.tokens, t, "{len}-token prompt, generation {i}"),
+                    Some(t) if free_ops.is_empty() && !no_exchanges => {
+                        assert_eq!(&out.tokens, t, "{len}-token prompt, generation {i}")
+                    }
+                    Some(_) => {}
                 }
                 if i >= WARMUPS {
                     prefill.push(ms(out.times[0]));
@@ -1878,6 +2390,21 @@ fn traced_generation_stream_ceiling() {
                 "host",
                 Stats::of(restored),
             );
+            // One more generation, untimed, with the exchange meter armed: one replay of the
+            // decode step decomposed exchange by exchange.
+            if tp {
+                burn_tt::tp::probe_exchange_meter(d, true).unwrap();
+                let out = g.generate_tokens(&p, new);
+                let meters = burn_tt::tp::probe_exchange_meter(d, false).unwrap();
+                out.unwrap();
+                report_tp_meter(&format!("{name} ({tag}), {len}-token prompt"), &meters);
+            }
+        }
+        if tp && std::env::var_os("TT_PROFILE").is_some() {
+            report_tp_profile(
+                &format!("{name} ({tag})"),
+                &burn_tt::profile::profile_reports(d).unwrap(),
+            );
         }
         write_log();
         // In the device's process (a fork), where the probe counted.
@@ -1890,6 +2417,7 @@ fn traced_generation_stream_ceiling() {
                 100.0 * ahead as f64 / (moved + ahead).max(1) as f64
             );
         }
+        probe_free_ops_report(&free_ops);
     });
     tt_kernels::tensor::probe_contiguous_b(None);
     tt_kernels::tensor::probe_deal(None);
@@ -1899,7 +2427,7 @@ fn traced_generation_stream_ceiling() {
     tt_kernels::tensor::probe_skip_batched_b_reads(false);
     probe_background_stream(None);
     probe_space_report(false);
-    tt_models::llama::probe_free_consumers(false, false);
+    probe_free_ops_done();
     tt_kernels::barriers::probe_unorder(&[]);
     tt_kernels::residency::probe_residency_plan(false);
 }
@@ -1928,6 +2456,13 @@ fn qwen35_traced_generation() {
 }
 
 fn qwen35_traced_generation_on<B: tt_models::generate::TracedBackend>(suffix: &str) {
+    let free = probe_free_ops();
+    let suffix = &format!("{suffix}{free}");
+    qwen35_traced_generation_in::<B>(suffix);
+    probe_free_ops_done();
+}
+
+fn qwen35_traced_generation_in<B: tt_models::generate::TracedBackend>(suffix: &str) {
     use tt_models::generate::{generate_fixed, Shapes, TracedGenerator};
     use tt_models::qwen35::{Qwen35, QWEN3_5_4B};
     let env = |key: &str, default: &str| std::env::var(key).unwrap_or_else(|_| default.into());
@@ -2064,5 +2599,85 @@ fn qwen35_traced_generation_on<B: tt_models::generate::TracedBackend>(suffix: &s
                 Stats::of([step_bytes / step_ms / 1e6]),
             );
         }
+        probe_free_ops_report(suffix);
     });
+}
+
+/// Inkling 2 Mini's decode step on `Tt` (performance contract, BFP4 experts, every tile), as
+/// `step278_inkling`'s gate times it but with no agreement asserted, so that
+/// [`probe_free_ops`] (`TT_PROBE_FREE_OPS`) can leave ops out (review G2.0). Traces built as the
+/// gate builds them (`Shapes::new(64, &[8])`, capture reuse on); then `TT_GEN_SAMPLES` greedy
+/// runs (default 3) of 32 tokens from its first prompt, every step past each run's first timed.
+#[test]
+#[ignore = "a benchmark: cargo xtask bench --filter silicon_bench_models"]
+fn inkling_traced_generation() {
+    use tt_models::generate::{Shapes, TracedGenerator};
+    use tt_models::inkling::{Inkling, INKLING_2_MINI};
+    use tt_models::prompt_sets::inkling_2_mini::CASES;
+    use tt_models::quant::Format;
+    let samples: usize = std::env::var("TT_GEN_SAMPLES").map_or(3, |v| v.parse().unwrap());
+    let free = probe_free_ops();
+    // `TT_INKLING_EXPERTS=bfp8`: BFP8 experts (default BFP4). On a tensor-parallel device
+    // (`TT_TOPOLOGY=tp:0,1`) the experts are dealt by expert in two halves
+    // (`docs/plans/tensor-parallelism.md` T5); BFP8 fits only so.
+    let experts = match std::env::var("TT_INKLING_EXPERTS").as_deref() {
+        Ok("bfp8") => Format::Bfp8,
+        _ => Format::Bfp4,
+    };
+    with_device(bench_config(), |d| {
+        conditions(card());
+        let tp = burn_tt::tp::cards_of(&burn_tensor::Tensor::<burn_tt::Tt, 1>::zeros([1], &d)) > 1;
+        let config = tt_models::inkling::InklingConfig {
+            expert_halves: tp,
+            ..INKLING_2_MINI
+        };
+        let (model, _) = Inkling::<burn_tt::Tt>::pretrained_for_inference(
+            &config,
+            burn_tt::Numerics::Performance,
+            experts,
+            &d,
+        )
+        .unwrap();
+        let model = model.place_experts_if_halves().unwrap();
+        burn_tt::set_capture_reuse(d, true).unwrap();
+        // `TT_CHAIN_FUSION=0`: element-wise graphs not fused (G2.1's A/B in one build).
+        let chains = match std::env::var("TT_CHAIN_FUSION").as_deref() {
+            Ok("0") => ", chain fusion off",
+            _ => "",
+        };
+        let cards = if tp { ", two cards" } else { "" };
+        let name = format!("inkling-2-mini, {experts:?} experts{cards}{free}{chains}");
+        burn_tt::reset_fusion_counters();
+        let t0 = Instant::now();
+        let g =
+            TracedGenerator::new(&model, &Shapes::new(64, &[8]).with_prefixes(&[]), &d).unwrap();
+        report(
+            &format!("{name}, build"),
+            "ms",
+            "host",
+            Stats::of(vec![t0.elapsed().as_secs_f64() * 1e3]),
+        );
+        // What fused while the traces were built, and the tokens, which an A/B of bit-for-bit
+        // fusions must leave the same.
+        eprintln!("fused at build: {:?}", burn_tt::fused_counts());
+        let mut steps = Vec::new();
+        for i in 0..samples {
+            let run = g.generate_tokens(CASES[0].prompt, 32).unwrap();
+            if i == 0 {
+                eprintln!("tokens: {:?}", run.tokens);
+            }
+            steps.extend(run.times[1..].iter().map(|t| t.as_secs_f64() * 1e3));
+        }
+        report(
+            &format!("{name}, decode step, traced"),
+            "ms",
+            "host",
+            Stats::of(steps),
+        );
+        if std::env::var_os("TT_PROFILE").is_some() {
+            report_tp_profile(&name, &burn_tt::profile::profile_reports(d).unwrap());
+        }
+        probe_free_ops_report(&free);
+    });
+    probe_free_ops_done();
 }

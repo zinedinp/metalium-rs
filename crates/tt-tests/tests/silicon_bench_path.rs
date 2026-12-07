@@ -25,10 +25,10 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use tt_device::tlb::WindowKind;
-use tt_device::trace::TraceEvent;
 use tensix_isa::dm::{self, op};
 use tensix_isa::mailbox::{trace as ev, TRACE_BUFFER, TRACE_BUFFER_BYTES};
+use tt_device::tlb::WindowKind;
+use tt_device::trace::TraceEvent;
 use tt_kernels::dm::DataMover;
 use tt_kernels::profile::DeviceProfile;
 use tt_kernels::runtime::{Kernel, Resident, Schedule};

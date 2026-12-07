@@ -103,7 +103,10 @@ fn restored() -> PackStages {
 /// restored (off) stages for a second, `Dst` read from row 0 both times.
 fn pack_roles(
     stages: &PackStages,
-) -> (Vec<tensix_isa::isa::Instruction>, Vec<tensix_isa::isa::Instruction>) {
+) -> (
+    Vec<tensix_isa::isa::Instruction>,
+    Vec<tensix_isa::isa::Instruction>,
+) {
     let mut unpack = thread_config();
     let mut words = ConfigWords::new();
     tile_unpack_config(&mut words, STAGE);

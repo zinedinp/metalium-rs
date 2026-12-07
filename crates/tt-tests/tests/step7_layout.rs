@@ -11,10 +11,10 @@
 //! shape sweep belongs in `tt-layout`, where it costs nothing; here each case forks
 //! a process and boots a simulator.
 
-use tt_device::tlb::WindowKind;
 use tensix_isa::noc::grid;
 use tensix_isa::tile::L1Format;
 use tensix_layout::{detilize, tilize, HostDtype, Layout, TensorView, TensorViewMut};
+use tt_device::tlb::WindowKind;
 use tt_tests::harness::{in_device, tile, Dev};
 
 /// Where the tiled buffer is staged.

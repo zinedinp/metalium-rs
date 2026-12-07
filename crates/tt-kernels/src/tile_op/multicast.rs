@@ -181,7 +181,9 @@ pub fn push(
     // token, and every chunk of theirs has a writer prefix, empty or not (module doc).
     let mut senders = vec![false; units];
     let mut totals = vec![[0u32; WORDS]; units];
-    let max = tensix_isa::noc::niu::MAX_REQUEST_BYTES;
+    // A strip a rectangle in one entry (NC issues its 16 KiB requests back to back): an entry
+    // a request cost NC ~0.47 us each (`silicon-operating-notes.md`, 2026-11-26).
+    let max = dm::MCAST_LEN_MAX;
     for (operand, holder_of) in [
         (Operand::A, &shared.holder_of),
         (Operand::B, &shared.b_holder_of),
@@ -886,18 +888,7 @@ mod tests {
             let (plain, _) = product(shape, units, width, block, Reuse::Off);
             let (shared, tiles, expect) =
                 shared_product(shape, units, width, block, Reuse::Multicast { a, b });
-            let kernels = |jobs: &[tensor::Job]| {
-                let mut k: Vec<_> = jobs
-                    .iter()
-                    .flatten()
-                    .filter_map(|s| match s {
-                        Step::Kernel { roles, half, .. } => Some((roles.clone(), *half)),
-                        _ => None,
-                    })
-                    .collect();
-                k.sort_by_cached_key(|x| format!("{x:?}"));
-                k
-            };
+            let kernels = super::super::kernels_of;
             assert_eq!(kernels(&plain), kernels(&shared), "{shape:?} {width}");
             let count = |flag: u32| {
                 shared

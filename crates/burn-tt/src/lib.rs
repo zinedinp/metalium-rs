@@ -32,22 +32,27 @@
 //! an op on a device nobody attached panic at once. The device path is never
 //! silently replaced by the host one.
 
+pub mod distributed;
 mod error;
 #[cfg(feature = "fusion")]
 pub mod fusion;
 mod generated;
 mod host;
 mod matmul_mode;
+pub mod mesh_pair;
 mod numerics;
 mod ops;
+mod probe;
 pub mod profile;
 mod random;
 mod registry;
 mod report;
+pub mod resident;
 mod server;
 pub mod storage;
 mod tensor;
 mod topology;
+pub mod tp;
 mod trace;
 mod traffic;
 mod unsupported;
@@ -57,23 +62,27 @@ pub use error::TtError;
 pub use matmul_mode::{accurate_matmul, exact_matmul, with_matmul_mode, MatmulMode};
 pub use numerics::{numerics, with_numerics, Numerics};
 #[doc(hidden)]
-pub use ops::norm::{add_rms_norm_count, rms_norm, rms_norm_count, set_add_rms_norm};
+pub use ops::norm::{rms_norm, rms_norm_count};
 #[doc(hidden)]
 pub use ops::rope::{rope, rope_as, rope_count};
 pub use ops::rounded::{attention_wide, matmul_as, matmul_wide, rms_norm_as, silu_mul_as};
 pub use ops::{
-    attention_block, set_accurate_matmul_slicing, set_argmax_row, set_attention_block,
-    set_attention_rows, set_exact_matmul_chunk_products, set_softmax_rows, set_softmax_rows_auto,
+    attention_block, attention_sinks, attention_sinks_folded, fold_row, matmul_routed,
+    set_accurate_matmul_slicing, set_argmax_row, set_attention_block, set_attention_rows,
+    set_exact_matmul_chunk_products, set_softmax_rows, set_softmax_rows_auto, top_k_ids,
 };
+#[doc(hidden)]
+pub use probe::{probe_free, probe_free_count};
 pub use random::Draw;
 pub use report::{
     host_ok, report, report_reset, server_report, server_report_reset, set_strict, strict,
     strictly, with_report, OpStat, Report, ServerStat,
 };
 pub use server::{
-    attach, device_traffic, mesh_execution, weight_layout, AttachGuard, BlockArg, BufferId,
-    DramBuffers, Elem, Engine, GenericTraceRun, InputPayload, KmdEngine, MeshEngine, OutputKind,
-    OutputPayload, PowArg, Serve, SortedBuffers, TraceRun,
+    attach, attach_together, device_traffic, mesh_execution, weight_layout, AttachGuard, BlockArg,
+    BufferId, CardEngine, DramBuffers, Elem, Engine, GenericTraceRun, InputPayload, KmdEngine,
+    MeshEngine, OutputKind, OutputPayload, PowArg, Serve, SessionBox, SessionSlot, SortedBuffers,
+    TraceRun,
 };
 #[cfg(feature = "fusion")]
 pub use tensor::TtHandle;
@@ -87,6 +96,7 @@ pub use trace::{
 pub use trace::{
     SetFootprint, SharedStateTraces, StepTiming, Trace, TracedInference, TracedTrainingStep,
 };
+pub use tt_kernels::tensor::Routed;
 
 #[cfg(feature = "fusion")]
 pub type Tt = burn_fusion::Fusion<TtBackend>;
@@ -95,7 +105,7 @@ pub type Tt = burn_fusion::Fusion<TtBackend>;
 pub use fusion::resolve_int_tensor;
 #[cfg(feature = "fusion")]
 pub use fusion::{
-    fused_add_relu_count, fused_count, fused_relu_count, reset_fusion_counters,
+    fused_add_relu_count, fused_count, fused_counts, fused_relu_count, reset_fusion_counters,
     resolve_float_tensor,
 };
 #[cfg(not(feature = "fusion"))]

@@ -20,9 +20,9 @@
 //! Only a `profile` image logs, so the gate needs `tt-tests/profile`.
 #![cfg(feature = "profile")]
 
-use tt_device::trace::TraceEvent;
 use tensix_isa::dataflow::{Action, Stream};
 use tensix_isa::dm::nc_log as l;
+use tt_device::trace::TraceEvent;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::profile::Event;
 use tt_kernels::session::{Session, TileChoice};

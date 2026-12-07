@@ -23,7 +23,6 @@
 //!
 //! Every case forks, so a refusal is a recorded result rather than a dead runner.
 
-use tt_device::{core_control::WaitError, tlb::WindowKind};
 use tensix_isa::backend;
 use tensix_isa::cfg::generated::alu;
 use tensix_isa::cfg::ConfigField;
@@ -32,6 +31,7 @@ use tensix_isa::mailbox::{self, status};
 use tensix_isa::noc::{Noc0, NocCoord};
 use tensix_isa::sfpu::{self, store_format};
 use tensix_isa::tensix::{self, Core};
+use tt_device::{core_control::WaitError, tlb::WindowKind};
 use tt_tests::firmware;
 use tt_tests::harness::{self, advance, in_device, Dev};
 

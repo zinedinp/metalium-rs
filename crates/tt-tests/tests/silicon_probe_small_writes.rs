@@ -19,8 +19,8 @@
 
 #![cfg(feature = "silicon")]
 
-use tt_device::tlb::WindowKind;
 use tensix_isa::dm::{op, Mover};
+use tt_device::tlb::WindowKind;
 use tt_kernels::dm::{DataMover, WriteNoc};
 use tt_tests::bench::on_card;
 

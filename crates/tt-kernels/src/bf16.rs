@@ -181,7 +181,10 @@ fn roles(layout: &kernel::Layout, compress: bool) -> [Vec<Instruction>; 3] {
                 5,
             );
             words
-                .set(tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled, 1)
+                .set(
+                    tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled,
+                    1,
+                )
                 .unwrap();
             words
                 .set(
@@ -192,7 +195,9 @@ fn roles(layout: &kernel::Layout, compress: bool) -> [Vec<Instruction>; 3] {
             unpack.extend(datapath::config_program(&words));
             unpack.push(datapath::set_adc_x(datapath::Unpacker::SrcA, 0, 127));
             let (i, banks) = empty
-                .unpack_a(tensix_isa::isa::generated::encode::UnpacrRegular::ZERO.multi_context_mode(1))
+                .unpack_a(
+                    tensix_isa::isa::generated::encode::UnpacrRegular::ZERO.multi_context_mode(1),
+                )
                 .unwrap();
             unpack.push(i);
             unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
@@ -298,7 +303,8 @@ pub(crate) fn expand(alloc: &mut DramAlloc, input: &Bf16Tensor) -> Result<Work> 
     let out = DramTensor::alloc(alloc, input.rows, input.cols)?;
     let jobs = jobs(&input.placement, &out.placement, false)?;
     out.set_pad(Pad::Undefined);
-    Ok(Work { out, jobs })
+    let desc = crate::graph::OpDesc::placed("bf16 expand", [&input.placement], [&out.placement]);
+    Ok(Work { out, jobs, desc })
 }
 
 /// Bit-preserving BF16 repack. The host builds coordinates; B copies halfwords
@@ -308,7 +314,7 @@ pub(crate) fn repack(
     input: &Bf16Tensor,
     sources: &[[usize; 2]],
     [rows, cols]: [usize; 2],
-) -> Result<(Bf16Tensor, Vec<Job>)> {
+) -> Result<(Bf16Tensor, Vec<Job>, crate::graph::OpDesc)> {
     let sources: Vec<_> = sources.iter().copied().map(Some).collect();
     repack_padded(alloc, input, &sources, [rows, cols], 0)
 }
@@ -319,7 +325,7 @@ pub(crate) fn repack_padded(
     sources: &[Option<[usize; 2]>],
     [rows, cols]: [usize; 2],
     padding: u16,
-) -> Result<(Bf16Tensor, Vec<Job>)> {
+) -> Result<(Bf16Tensor, Vec<Job>, crate::graph::OpDesc)> {
     if rows == 0 || cols == 0 || rows.checked_mul(cols) != Some(sources.len()) {
         return Err(TensorError::Shape("invalid BF16 repack mapping".into()));
     }
@@ -329,7 +335,7 @@ pub(crate) fn repack_padded(
         placement: alloc.alloc_slots(rows.div_ceil(32) * cols.div_ceil(32), TILE_SLOT)?,
     };
     match repack_padded_into(input, sources, &output, padding) {
-        Ok(jobs) => Ok((output, jobs)),
+        Ok((jobs, desc)) => Ok((output, jobs, desc)),
         Err(error) => {
             alloc.free(&output.placement);
             Err(error)
@@ -339,12 +345,13 @@ pub(crate) fn repack_padded(
 
 /// Reuse a bounded staging allocation. Every output tile is initialized before
 /// copying; ordered submission preserves producer/consumer and trace lifetimes.
+/// Returns the jobs and what they touch ([`repack_tiles`]).
 pub(crate) fn repack_padded_into(
     input: &Bf16Tensor,
     sources: &[Option<[usize; 2]>],
     output: &Bf16Tensor,
     padding: u16,
-) -> Result<Vec<Job>> {
+) -> Result<(Vec<Job>, crate::graph::OpDesc)> {
     let mapping: Vec<_> = sources.iter().map(|x| x.map(|at| (0, at))).collect();
     repack_many_into(&[input], &mapping, output, padding)
 }
@@ -354,7 +361,7 @@ pub(crate) fn repack_many(
     inputs: &[&Bf16Tensor],
     sources: &[(usize, [usize; 2])],
     [rows, cols]: [usize; 2],
-) -> Result<(Bf16Tensor, Vec<Job>)> {
+) -> Result<(Bf16Tensor, Vec<Job>, crate::graph::OpDesc)> {
     if rows == 0 || cols == 0 || rows.checked_mul(cols) != Some(sources.len()) {
         return Err(TensorError::Shape("invalid BF16 repack mapping".into()));
     }
@@ -365,7 +372,7 @@ pub(crate) fn repack_many(
     };
     let mapping: Vec<_> = sources.iter().copied().map(Some).collect();
     match repack_many_into(inputs, &mapping, &output, 0) {
-        Ok(jobs) => Ok((output, jobs)),
+        Ok((jobs, desc)) => Ok((output, jobs, desc)),
         Err(error) => {
             alloc.free(&output.placement);
             Err(error)
@@ -376,7 +383,7 @@ pub(crate) fn repack_many(
 pub(crate) fn zeros(
     alloc: &mut DramAlloc,
     [rows, cols]: [usize; 2],
-) -> Result<(Bf16Tensor, Vec<Job>)> {
+) -> Result<(Bf16Tensor, Vec<Job>, crate::graph::OpDesc)> {
     let count = rows
         .checked_mul(cols)
         .filter(|&n| n > 0)
@@ -387,7 +394,7 @@ pub(crate) fn zeros(
         placement: alloc.alloc_slots(rows.div_ceil(32) * cols.div_ceil(32), TILE_SLOT)?,
     };
     match repack_many_into(&[], &vec![None; count], &output, 0) {
-        Ok(jobs) => Ok((output, jobs)),
+        Ok((jobs, desc)) => Ok((output, jobs, desc)),
         Err(error) => {
             alloc.free(&output.placement);
             Err(error)
@@ -395,15 +402,64 @@ pub(crate) fn zeros(
     }
 }
 
+/// `src`'s bits copied into `dst`, an existing allocation of the same shape (whose identity a
+/// trace may hold). A whole tile is one read and one write of its payload; a ragged edge tile is
+/// the repack's halfword copy, its padding zero. Either way every output tile is what
+/// [`repack_padded_into`] with every element's own coordinates writes, at a tile's two transfers
+/// instead of a list a halfword (a 1.7B batch's KV cache is 8,192 tiles a tensor).
+/// Returns the jobs and what they touch.
+pub(crate) fn copy_into(
+    src: &Bf16Tensor,
+    dst: &Bf16Tensor,
+) -> Result<(Vec<Job>, crate::graph::OpDesc)> {
+    use crate::tensor::TransferBatch;
+    let (rows, cols) = (dst.rows, dst.cols);
+    if [src.rows, src.cols] != [rows, cols] || rows == 0 || cols == 0 {
+        return Err(TensorError::Shape("BF16 copy_into shapes differ".into()));
+    }
+    let mut req = crate::l1::Requirements::new(1);
+    let buf = req.scratch("BF16 tile copy", TILE_SLOT, 64, 0..1);
+    let buf = req
+        .plan(crate::l1::arena())
+        .map_err(|e| TensorError::Shape(e.to_string()))?
+        .addr(buf);
+    let ct = cols.div_ceil(32);
+    let whole = |tile: usize| (tile / ct + 1) * 32 <= rows && (tile % ct + 1) * 32 <= cols;
+    let edges: Vec<usize> = (0..dst.tile_count()).filter(|&t| !whole(t)).collect();
+    let (edge_jobs, edge_desc) =
+        repack_tiles(&[src], &|i| Some((0, [i / cols, i % cols])), dst, 0, &edges)?;
+    let mut edge_jobs = edge_jobs.into_iter();
+    let mut desc =
+        crate::graph::OpDesc::placed("bf16 copy_into", [&src.placement], [&dst.placement]);
+    // An edge tile of more than one batch reads back what the batch before wrote.
+    if edge_desc.reads_id(crate::graph::TensorId::of(&dst.placement)) {
+        desc.reads.push(crate::graph::Declared::of(&dst.placement));
+    }
+    let jobs = (0..dst.tile_count())
+        .map(|tile| {
+            if !whole(tile) {
+                return edge_jobs.next().expect("a job an edge tile");
+            }
+            vec![Step::Transfer {
+                what: "BF16 tile copy",
+                depth: 1,
+                batches: vec![TransferBatch {
+                    read: vec![transfer(src.slot(tile), true, buf, TILE_SLOT as u32)],
+                    write: vec![transfer(dst.slot(tile), false, buf, 2048)],
+                }],
+            }]
+        })
+        .collect();
+    Ok((jobs, desc))
+}
+
 fn repack_many_into(
     inputs: &[&Bf16Tensor],
     sources: &[Option<(usize, [usize; 2])>],
     output: &Bf16Tensor,
     padding: u16,
-) -> Result<Vec<Job>> {
+) -> Result<(Vec<Job>, crate::graph::OpDesc)> {
     let (rows, cols) = (output.rows, output.cols);
-    use crate::tensor::TransferBatch;
-    use tensix_isa::dm::face_index;
     if rows == 0
         || cols == 0
         || rows.checked_mul(cols) != Some(sources.len())
@@ -414,6 +470,26 @@ fn repack_many_into(
     {
         return Err(TensorError::Shape("invalid BF16 repack mapping".into()));
     }
+    let tiles: Vec<usize> = (0..output.tile_count()).collect();
+    repack_tiles(inputs, &|i| sources[i], output, padding, &tiles)
+}
+
+/// The halfword repack of `output`'s `tiles` (a job each, in that order): element `i` (row-major
+/// over `output`) from `source(i)`, padding where `None`. The mapping is already checked.
+/// Returns the jobs and what they touch: the inputs a source names, and `output`, which a tile
+/// of more than one batch reads back too.
+fn repack_tiles(
+    inputs: &[&Bf16Tensor],
+    source: &dyn Fn(usize) -> Option<(usize, [usize; 2])>,
+    output: &Bf16Tensor,
+    padding: u16,
+    tiles: &[usize],
+) -> Result<(Vec<Job>, crate::graph::OpDesc)> {
+    let mut used = std::collections::BTreeSet::new();
+    let mut rereads = false;
+    let (rows, cols) = (output.rows, output.cols);
+    use crate::tensor::TransferBatch;
+    use tensix_isa::dm::face_index;
     let mut req = crate::l1::Requirements::new(1);
     let src = req.scratch("BF16 repack source", TILE_SLOT, 64, 0..1);
     let dst = req.scratch("BF16 repack output", TILE_SLOT, 64, 0..1);
@@ -425,12 +501,12 @@ fn repack_many_into(
     let constant = layout.addr(constant);
     let ct = cols.div_ceil(32);
     let mut jobs = Vec::new();
-    for tile in 0..output.tile_count() {
+    for &tile in tiles {
         let mut by_tile = std::collections::BTreeMap::<(usize, usize), Vec<(usize, usize)>>::new();
         for r in 0..32.min(rows - tile / ct * 32) {
             for c in 0..32.min(cols - tile % ct * 32) {
                 let Some((source, [sr, sc])) =
-                    sources[(tile / ct * 32 + r) * cols + tile % ct * 32 + c]
+                    source((tile / ct * 32 + r) * cols + tile % ct * 32 + c)
                 else {
                     continue;
                 };
@@ -468,10 +544,12 @@ fn repack_many_into(
         };
         for ((source, source_tile), pairs) in by_tile {
             let input = inputs[source];
+            used.insert(source);
             for chunk in pairs.chunks(200) {
                 let mut read = Vec::new();
                 if !batches.is_empty() {
                     read.push(transfer(out_range, true, dst, TILE_SLOT as u32));
+                    rereads = true;
                 } else {
                     read.extend(initialise());
                 }
@@ -511,7 +589,12 @@ fn repack_many_into(
             batches,
         }]);
     }
-    Ok(jobs)
+    let reads = used
+        .into_iter()
+        .map(|i| &inputs[i].placement)
+        .chain(rereads.then_some(&output.placement));
+    let desc = crate::graph::OpDesc::placed("bf16 repack", reads, [&output.placement]);
+    Ok((jobs, desc))
 }
 
 #[cfg(test)]
@@ -531,6 +614,55 @@ mod tests {
                 "{i}"
             );
         }
+    }
+
+    /// A copy moves a whole tile as one read and one payload write, and only a ragged edge
+    /// tile through the halfword repack; the edge jobs are the repack's own for those tiles.
+    #[test]
+    fn copy_into_moves_whole_tiles_whole() {
+        use crate::tensor::{Step, TransferBatch};
+        let mut alloc = crate::tensor::DramAlloc::new(&tensix_isa::dram::Dram::FULL);
+        let (src, ..) = super::zeros(&mut alloc, [65, 70]).unwrap();
+        let (dst, ..) = super::zeros(&mut alloc, [65, 70]).unwrap();
+        let batches = |job: &crate::tensor::Job| -> Vec<TransferBatch> {
+            match &job[..] {
+                [Step::Transfer { batches, .. }] => batches.clone(),
+                other => panic!("not one transfer step: {other:?}"),
+            }
+        };
+        let (jobs, _) = super::copy_into(&src, &dst).unwrap();
+        let sources: Vec<_> = (0..65 * 70).map(|i| Some([i / 70, i % 70])).collect();
+        let (repack, _) = super::repack_padded_into(&src, &sources, &dst, 0).unwrap();
+        assert_eq!(jobs.len(), 3 * 3);
+        for (tile, (job, repacked)) in jobs.iter().zip(&repack).enumerate() {
+            let whole = tile / 3 < 2 && tile % 3 < 2;
+            if whole {
+                let b = batches(job);
+                assert_eq!(b.len(), 1, "tile {tile}");
+                assert_eq!([b[0].read.len(), b[0].write.len()], [1, 1], "tile {tile}");
+                assert_eq!(
+                    b[0].read[0][3],
+                    src.slot(tile).offset() as u32,
+                    "tile {tile}"
+                );
+                assert_eq!(
+                    b[0].write[0][3],
+                    (dst.slot(tile).offset() + tensix_isa::dm::TILE_DATA) as u32,
+                    "tile {tile}"
+                );
+            } else {
+                let pairs = |b: Vec<TransferBatch>| -> Vec<_> {
+                    b.into_iter().map(|b| (b.read, b.write)).collect()
+                };
+                assert_eq!(
+                    pairs(batches(job)),
+                    pairs(batches(repacked)),
+                    "edge tile {tile}"
+                );
+            }
+        }
+        let (other, ..) = super::zeros(&mut alloc, [64, 70]).unwrap();
+        assert!(super::copy_into(&src, &other).is_err(), "shapes differ");
     }
 
     /// The quantize as loop items is the quantize: the backend receives the same stream,

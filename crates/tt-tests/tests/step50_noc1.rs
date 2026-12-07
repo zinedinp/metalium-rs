@@ -13,12 +13,12 @@
 //! NoC #1's NIU translates coordinates as NoC #0's does
 //! (`NoC/Coordinates.md`, "Coordinate Translation"): checked first.
 
-use tt_device::tlb::WindowKind;
-use tt_device::Window;
 use tensix_isa::dm::{op, Mover};
 use tensix_isa::dram::PORTS;
 use tensix_isa::noc::niu::{self, Niu};
 use tensix_isa::noc::Noc0;
+use tt_device::tlb::WindowKind;
+use tt_device::Window;
 use tt_kernels::dm::{DataMover, DmError, WriteNoc};
 use tt_tests::backend::GATE_TILE;
 use tt_tests::harness::{in_device, tile, Dev};

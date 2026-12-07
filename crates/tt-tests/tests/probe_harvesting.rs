@@ -24,10 +24,10 @@
 
 #![cfg(feature = "silicon")]
 
-use tt_device::telemetry::TelemetryTable;
-use tt_device::{tlb::WindowKind, Device};
 use tensix_isa::arc;
 use tensix_isa::noc::grid;
+use tt_device::telemetry::TelemetryTable;
+use tt_device::{tlb::WindowKind, Device};
 use tt_kmd::Kmd;
 
 #[test]

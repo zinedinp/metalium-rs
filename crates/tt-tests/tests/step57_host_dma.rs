@@ -8,9 +8,9 @@
 //! offsets into the buffer; and a move outside the PCIe tile's two windows to
 //! the host, or misaligned, is refused before it reaches the mover.
 
+use tensix_isa::dm::{error, op};
 use tt_device::tlb::WindowKind;
 use tt_device::Transport;
-use tensix_isa::dm::{error, op};
 use tt_kernels::dm::{DataMover, DmError};
 use tt_tests::backend::GATE_TILE;
 use tt_tests::harness::{in_device, tile};

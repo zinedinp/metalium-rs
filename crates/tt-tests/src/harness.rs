@@ -18,13 +18,13 @@
 //! with it, and it is the child's file descriptor closing that fires the driver's
 //! registered cleanup write. See [`crate::backend`].
 
-use tt_device::core_control::WaitError;
-use tt_device::tlb::WindowKind;
-use tt_device::Window;
 use tensix_isa::isa::Instruction;
 use tensix_isa::mailbox::{self, status};
 use tensix_isa::noc::{grid, Noc0, NocCoord};
 use tensix_isa::tensix::Core;
+use tt_device::core_control::WaitError;
+use tt_device::tlb::WindowKind;
+use tt_device::Window;
 
 /// Re-exported so a gate can say `harness::Dev` without caring which target it
 /// is built for. [`crate::backend`] is where the choice is made.

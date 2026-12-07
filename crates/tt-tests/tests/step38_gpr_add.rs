@@ -12,13 +12,13 @@
 //! debug pair (`probe_cfgreg`). Every field takes several values, so a passing
 //! run on ttsim and both cards confirms the layout.
 
-use tt_device::{core_control::WaitError, tlb::WindowKind};
 use tensix_isa::backend;
 use tensix_isa::cfg::generated::thcon;
 use tensix_isa::isa::generated::encode;
 use tensix_isa::isa::Instruction;
 use tensix_isa::mailbox::{self, status};
 use tensix_isa::tensix;
+use tt_device::{core_control::WaitError, tlb::WindowKind};
 use tt_tests::firmware;
 use tt_tests::harness::{self, advance, in_device, Dev, BUDGET, DST_FMT_FP32};
 

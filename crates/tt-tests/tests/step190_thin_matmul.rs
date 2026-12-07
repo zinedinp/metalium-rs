@@ -22,9 +22,9 @@
 //!   with zero padding along `K` would hide it: the Matrix Unit's product with
 //!   zero is zero, whatever the other holds.)
 
+use tensix_isa::dm::{face_index, TILE_DATA, TILE_SLOT};
 use tt_device::tlb::WindowKind;
 use tt_device::Window;
-use tensix_isa::dm::{face_index, TILE_DATA, TILE_SLOT};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};

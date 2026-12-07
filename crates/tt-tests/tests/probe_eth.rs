@@ -12,8 +12,8 @@
 use std::fs;
 use std::path::PathBuf;
 
-use tt_device::{tlb::WindowKind, Device};
 use tensix_isa::noc::{niu, Noc0, NocCoord};
+use tt_device::{tlb::WindowKind, Device};
 use tt_ttsim::{fork_scope, Simulator};
 
 /// Candidate Ethernet coordinates: row 1, skipping the non-memory and DRAM

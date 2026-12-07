@@ -86,8 +86,8 @@ fn with_tiles(tiles: TileChoice, f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
 /// Every datum of `t`'s padding rows NaN, in GDDR: what a block that reads another matrix's `A`
 /// slots by mistake carries into valid outputs.
 fn poison_padding_rows<T: tt_device::Transport>(s: &mut Session<T>, t: &DramTensor) {
-    use tt_device::tlb::WindowKind;
     use tensix_isa::dm::{face_index, TILE_DATA};
+    use tt_device::tlb::WindowKind;
     s.sync().unwrap();
     let w = s.device().alloc_window(WindowKind::FourGib).unwrap();
     let [rt, ct] = t.grid();

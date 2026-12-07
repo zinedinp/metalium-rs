@@ -38,11 +38,11 @@
 //!   into a peer's capture-only arena and its last program slot land byte for byte. Only what the card's decode refuses is sent raw: a
 //!   geometry-valid tile the chip may not have is never sent past the host.
 
-use tt_device::tlb::WindowKind;
-use tt_device::Window;
 use tensix_isa::dm::{self, op, Mover};
 use tensix_isa::noc::niu::Niu;
 use tensix_isa::noc::Noc0;
+use tt_device::tlb::WindowKind;
+use tt_device::Window;
 use tt_kernels::dm::{DataMover, DmError, L1Writes};
 use tt_tests::backend::GATE_TILE;
 use tt_tests::harness::{in_device, tile, Dev};

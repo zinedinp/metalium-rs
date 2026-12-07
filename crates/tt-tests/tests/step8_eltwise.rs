@@ -82,7 +82,8 @@ fn binary_kernel(
 /// `staged[i] = values[i]`, as an L1 tile image.
 fn staged_values(descriptor: TileDescriptor, values: &[f32]) -> Vec<u8> {
     let mut bytes = staged_image(descriptor, 0);
-    let image = tensix_isa::tile::TileImage::new(descriptor, tensix_isa::tile::L1Format::Fp32).unwrap();
+    let image =
+        tensix_isa::tile::TileImage::new(descriptor, tensix_isa::tile::L1Format::Fp32).unwrap();
     for (i, v) in values.iter().enumerate() {
         let off = image.datum_bit_offset(i) / 8;
         bytes[off..off + 4].copy_from_slice(&v.to_bits().to_le_bytes());

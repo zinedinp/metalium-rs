@@ -85,20 +85,19 @@ jobs:
       - name: Instruction set blacklist gate
         run: cargo check -p tt-firmware-images
 
-      # The B mover's other read modes (AGENTS.md, "Avoid hardware failures"): `fast-reads` runs host-encoded
-      # reads, `encoded-guard` adds the card's semantic guard. They are separate images, so they are linted
-      # and put through the instruction gate separately.
-      - name: Clippy (firmware, encoded-guard)
-        run: cargo clippy --manifest-path crates/tt-firmware/Cargo.toml --target riscv32im-unknown-none-elf --bins --lib --features encoded-guard -- -D warnings
-
-      - name: Instruction set blacklist gate (fast images)
-        run: cargo check -p tt-firmware-images --features encoded-guard
-
   lint-and-silicon:
     name: Lints & Silicon compilation
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+
+      # Every test binary with debug information outgrows the runner's free disk (`No space
+      # left on device` while linking, 2026-12-05): the preinstalled SDKs this workflow never
+      # uses are removed first (~20 GB).
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
 
       - name: Install toolchain
         run: |
@@ -150,6 +149,14 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+
+      # Every test binary with debug information outgrows the runner's free disk (`No space
+      # left on device` while linking, 2026-12-05): the preinstalled SDKs this workflow never
+      # uses are removed first (~20 GB).
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
 
       - name: Install toolchain
         run: |
@@ -219,13 +226,9 @@ jobs:
       - name: Test (simulator smoke)
         run: cargo test -p tt-tests --test step1_harness --test step4_tensix --test step8_eltwise
 
-      # The B mover's three read modes, each against its own firmware image: the safe image refuses an
-      # encoded read, a fast one runs it, an encoded-guard one also guards it.
-      - name: Test (encoded reads - safe, fast, guard)
-        run: |
-          cargo test -p tt-tests --test step172_encoded_reads --test step173_mover_differential
-          cargo test -p tt-tests --features fast-reads --test step172_encoded_reads --test step173_mover_differential
-          cargo test -p tt-tests --features encoded-guard --test step172_encoded_reads --test step173_mover_differential
+      # The B mover's reads land the oracle's bytes, and the retired host-encoded read is refused.
+      - name: Test (mover reads)
+        run: cargo test -p tt-tests --test step172_encoded_reads --test step173_mover_differential
 
   simulator-full:
     name: Full simulator regression
@@ -282,11 +285,6 @@ jobs:
       # Full simulator validation suite (model workloads are silicon-tier and show as ignored)
       - name: Test (simulator all)
         run: cargo test -p tt-tests
-
-      # The same suite against the fast read mode's firmware (host-encoded reads on every list that has a
-      # plain read): the nightly proof that turning it on changes no result.
-      - name: Test (simulator all, fast-reads)
-        run: cargo test -p tt-tests --features fast-reads
 
       - name: Cache the pinned Burn test suite
         uses: actions/cache@v4

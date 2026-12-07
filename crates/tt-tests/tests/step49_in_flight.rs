@@ -9,8 +9,8 @@
 //! waits are asserted on silicon only: ttsim completes each request before the
 //! next is issued (divergence row 72).
 
-use tt_device::tlb::WindowKind;
 use tensix_isa::dm::op;
+use tt_device::tlb::WindowKind;
 use tt_kernels::dm::DataMover;
 use tt_tests::backend::GATE_TILE;
 use tt_tests::harness::{in_device, tile};

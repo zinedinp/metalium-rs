@@ -681,16 +681,17 @@ fn mover_read_shapes() {
                 .map(|i| entry(ch_of(i), port_of(i), i * len, L1 + (i * len) % L1_SPAN, len))
                 .collect::<Vec<_>>()
         };
-        let time = |d: &mut Dev<'_>, m: &mut DataMover<tensix_isa::noc::Noc0>, list: &[[u32; 8]]| {
-            let mut v = Vec::new();
-            for _ in 0..REPS {
-                let t0 = Instant::now();
-                m.submit_list(d, &w, list).unwrap();
-                m.wait(d, &w).unwrap();
-                v.push(t0.elapsed());
-            }
-            median(v)
-        };
+        let time =
+            |d: &mut Dev<'_>, m: &mut DataMover<tensix_isa::noc::Noc0>, list: &[[u32; 8]]| {
+                let mut v = Vec::new();
+                for _ in 0..REPS {
+                    let t0 = Instant::now();
+                    m.submit_list(d, &w, list).unwrap();
+                    m.wait(d, &w).unwrap();
+                    v.push(t0.elapsed());
+                }
+                median(v)
+            };
         let empty = time(d, &mut m, &[[op::WAIT, 0, 0, 0, 0, 0, 0, 0]]);
         println!("MEASURE mover_read empty list {empty:?}");
         let n = chans.len();
@@ -795,12 +796,13 @@ fn mover_read_fast_path() {
                 .map(|i| entry(ch_of(i), port_of(i), i * len, L1 + (i * len) % L1_SPAN, len))
                 .collect::<Vec<_>>()
         };
-        let time = |d: &mut Dev<'_>, m: &mut DataMover<tensix_isa::noc::Noc0>, list: &[[u32; 8]]| {
-            let t0 = Instant::now();
-            m.submit_list(d, &w, list).unwrap();
-            m.wait(d, &w).unwrap();
-            t0.elapsed()
-        };
+        let time =
+            |d: &mut Dev<'_>, m: &mut DataMover<tensix_isa::noc::Noc0>, list: &[[u32; 8]]| {
+                let t0 = Instant::now();
+                m.submit_list(d, &w, list).unwrap();
+                m.wait(d, &w).unwrap();
+                t0.elapsed()
+            };
         m.set_read_fast(d, &w, false).unwrap();
         let empty = median(
             (0..REPS)

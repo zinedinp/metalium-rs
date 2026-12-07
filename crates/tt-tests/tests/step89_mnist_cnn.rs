@@ -210,7 +210,7 @@ fn cnn_trace(dtype: DType) {
                         trace
                             .step(vec![
                                 InputPayload::F32(image(i)),
-                                InputPayload::Bits(vec![u32::from(split.labels[i])]),
+                                InputPayload::Bits(vec![u32::from(label)]),
                             ])
                             .unwrap()
                             .loss

@@ -28,6 +28,9 @@ memmap2.workspace = true
 rayon.workspace = true
 safetensors.workspace = true
 
+# Inkling 2 Mini's experts stay packed in the memory-mapped checkpoint (98 GB as F32) and are
+# dequantised when routed to (`inkling::ExpertBank`); rayon dequantises a layer's experts at once.
+
 # Decodes the pinned JPEG test inputs (`cargo xtask fetch-weights` also fetches them). Dev-only
 # like the rest of the crate; the workspace's `image` carries no codecs, so this adds one.
 [dependencies.image]

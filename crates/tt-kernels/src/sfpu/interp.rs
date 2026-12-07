@@ -596,8 +596,9 @@ impl Vector {
                     [0; 32]
                 };
                 let d = self.read(at, vd)?;
-                let v: [u32; 32] =
-                    std::array::from_fn(|l| tensix_isa::numerics::sfpu::arecip(mod1, b[l], c[l], d[l]));
+                let v: [u32; 32] = std::array::from_fn(|l| {
+                    tensix_isa::numerics::sfpu::arecip(mod1, b[l], c[l], d[l])
+                });
                 self.write(vd, v, false);
             }
             "SFPGT" | "SFPLE" => {

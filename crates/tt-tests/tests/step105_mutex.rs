@@ -1069,7 +1069,9 @@ fn the_runner_refuses_a_poke_outside_the_data_arena() {
             other => panic!("expected the runner to refuse, got {other:?}"),
         }
         assert_ne!(
-            launch.read32(dev, tensix_isa::mailbox::MAILBOX_BASE).unwrap(),
+            launch
+                .read32(dev, tensix_isa::mailbox::MAILBOX_BASE)
+                .unwrap(),
             7,
             "nothing was written"
         );

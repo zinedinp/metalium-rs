@@ -14,9 +14,9 @@
 //! chip is reset to recover, and the PCIe link drops. That is why `tensix` takes a
 //! [`Tensix`] and why nothing in this file mentions a tile count.
 
-use tt_device::{tlb::WindowKind, Window};
 use tensix_isa::noc::grid::Tensix;
 use tensix_isa::noc::{Noc0, NocCoord};
+use tt_device::{tlb::WindowKind, Window};
 use tt_tests::harness::{in_device, tensix_grid};
 
 /// A Tensix coordinate this chip actually has.

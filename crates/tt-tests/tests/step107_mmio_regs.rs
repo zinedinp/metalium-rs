@@ -259,8 +259,8 @@ fn indirect_encoder_checks_registers_and_fields() {
 #[cfg(not(feature = "silicon"))]
 mod simulator {
     use super::*;
-    use tt_device::tlb::WindowKind;
     use tensix_isa::isa::Instruction;
+    use tt_device::tlb::WindowKind;
     use tt_tests::harness::{self, Run};
 
     fn survives_program(p: &[Instruction]) -> bool {
@@ -377,11 +377,11 @@ mod simulator {
 #[cfg(feature = "silicon")]
 mod silicon {
     use super::*;
-    use tt_device::tlb::WindowKind;
     use tensix_isa::{
         isa::Instruction,
         scalar::{self, TransferWidth},
     };
+    use tt_device::tlb::WindowKind;
     use tt_tests::harness::{self, Roles, Run};
 
     const DST: u64 = tensix_isa::l1::DATA.base;

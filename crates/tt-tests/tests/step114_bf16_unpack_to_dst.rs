@@ -114,7 +114,8 @@ fn staged_patterns_are_raw_and_the_oracle_is_a_pure_shift() {
     let halves = patterns(128);
     let descriptor = bf16_flat_descriptor(128);
     let image = staged_bf16_image(descriptor, &halves);
-    let tile = tensix_isa::tile::TileImage::new(descriptor, tensix_isa::tile::L1Format::Bf16).unwrap();
+    let tile =
+        tensix_isa::tile::TileImage::new(descriptor, tensix_isa::tile::L1Format::Bf16).unwrap();
     for (i, &h) in halves.iter().enumerate() {
         let at = tile.datum_bit_offset(i) / 8;
         assert_eq!(u16::from_le_bytes([image[at], image[at + 1]]), h);

@@ -38,8 +38,8 @@
 
 use std::collections::HashMap;
 
-use tt_device::Transport;
 use tensix_isa::dram::DramRange;
+use tt_device::Transport;
 
 use crate::session::Session;
 use crate::shard::Fabric;

@@ -55,12 +55,12 @@
 //! makes ttsim and silicon draw different (equally good) streams.
 
 use std::sync::Arc;
-use tt_device::Transport;
 use tensix_isa::dataflow::seed_directive;
 use tensix_isa::dm::record;
 use tensix_isa::isa::generated::encode;
 use tensix_isa::isa::Instruction;
 use tensix_isa::numerics::stochastic::advance;
+use tt_device::Transport;
 
 use crate::code::Loop;
 use crate::session::Session;
@@ -421,7 +421,9 @@ impl<T: Transport> Session<T> {
             ]);
         }
         out.set_pad(Pad::Undefined);
-        if let Err(e) = self.submit_jobs(jobs, crate::session::RESET_BUDGET) {
+        // Each job gathers its (unwritten) output tile before it writes it: `out` is read too.
+        let desc = crate::graph::OpDesc::new("random", [&out], [&out]);
+        if let Err(e) = self.submit_jobs(jobs, desc, crate::session::RESET_BUDGET) {
             self.dram_alloc()?.free(&out.placement);
             return Err(e);
         }

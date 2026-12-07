@@ -12,8 +12,8 @@
 
 use std::time::{Duration, Instant};
 
-use tt_device::tlb::WindowKind;
 use tensix_isa::noc::{Noc0, NocCoord};
+use tt_device::tlb::WindowKind;
 use tt_tests::backend::{open_card, scrub};
 use tt_tests::harness::{assert_on_silicon, Dev};
 use tt_ttsim::fork_scope;
@@ -184,7 +184,8 @@ fn e1_heartbeat(x: u8) {
         let after = a.eth_link_state(&w, t).unwrap();
         println!(
             "MEASURE x={x} after: {after:?}, soft_reset={:#x}",
-            a.read32(&w, t.coord(), tensix_isa::eth::SOFT_RESET_0).unwrap()
+            a.read32(&w, t.coord(), tensix_isa::eth::SOFT_RESET_0)
+                .unwrap()
         );
         assert_eq!(before.port, after.port, "the port changed state");
     });

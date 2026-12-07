@@ -14,8 +14,8 @@
 //! - **The negative control:** with each holder's readers pointed at the reader after it
 //!   (`probe_row_misroute`), a reader that is no holder reads poison, and the check sees it.
 
-use tt_device::tlb::WindowKind;
 use tensix_isa::dm::{TILE_DATA, TILE_SLOT};
+use tt_device::tlb::WindowKind;
 use tt_kernels::residency::RowScheme;
 use tt_kernels::session::{probe_row_misroute, RowLayout, Session, TileChoice};
 use tt_kernels::tensor::DramTensor;

@@ -346,8 +346,8 @@ fn integer_range_counts_are_floor_or_ceil_of_two_to_the_23_over_r() {
 /// all 32 lanes with the model (`step91`'s probe, widened to every lane).
 #[test]
 fn lane_initialisation_matches_the_model() {
-    use tt_device::{tlb::WindowKind, Transport};
     use tensix_isa::{backend, mailbox, tensix::Core};
+    use tt_device::{tlb::WindowKind, Transport};
     use tt_kernels::{
         datapath,
         sfpu::{Format, LReg, Program},

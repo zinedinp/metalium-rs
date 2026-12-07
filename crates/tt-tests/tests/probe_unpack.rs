@@ -649,7 +649,9 @@ fn ttsim_does_not_model_state_reset_en() {
         p.extend(sfpu::load_f32(0, 1.5f32.to_bits()).unwrap());
         p.push(sfpu::store(0, sfpu::store_format::FP32, 0, 0).unwrap());
     };
-    let mut reset = tensix_isa::backend::reset_config(SCRATCH_GPR).unwrap().to_vec();
+    let mut reset = tensix_isa::backend::reset_config(SCRATCH_GPR)
+        .unwrap()
+        .to_vec();
     tail(&mut reset);
     assert!(!survives(|dev| {
         let _ = run(dev, &[], &reset, 1);

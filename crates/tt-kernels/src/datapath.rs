@@ -549,8 +549,12 @@ pub fn src_feeder() -> Vec<Instruction> {
             p.push(unpack_src_instruction(u, true));
         }
     }
-    p.push(tensix_isa::backend::wait_for_unpacker0(tensix_isa::backend::Before::EVERYTHING).unwrap());
-    p.push(tensix_isa::backend::wait_for_unpacker1(tensix_isa::backend::Before::EVERYTHING).unwrap());
+    p.push(
+        tensix_isa::backend::wait_for_unpacker0(tensix_isa::backend::Before::EVERYTHING).unwrap(),
+    );
+    p.push(
+        tensix_isa::backend::wait_for_unpacker1(tensix_isa::backend::Before::EVERYTHING).unwrap(),
+    );
     p
 }
 
@@ -568,13 +572,16 @@ pub fn src_feeder() -> Vec<Instruction> {
 /// **Silicon only.** ttsim refuses `SETC16` to some entries at any value
 /// (`SRCB_SET_Base`, divergence row 36), and has nothing to reset.
 pub fn thread_state_reset() -> Vec<Instruction> {
-    let entries: std::collections::BTreeSet<u16> = tensix_isa::cfg::generated::ALL_THREAD_CONFIG_FIELDS
-        .iter()
-        .map(|(_, f)| f.addr32())
-        .collect();
+    let entries: std::collections::BTreeSet<u16> =
+        tensix_isa::cfg::generated::ALL_THREAD_CONFIG_FIELDS
+            .iter()
+            .map(|(_, f)| f.addr32())
+            .collect();
     // `Config` first: it is shared, and tt-metal (or an earlier gate) may have
     // left any of it set (`backend::reset_config`).
-    let mut p: Vec<Instruction> = tensix_isa::backend::reset_config(SCRATCH_GPR).unwrap().to_vec();
+    let mut p: Vec<Instruction> = tensix_isa::backend::reset_config(SCRATCH_GPR)
+        .unwrap()
+        .to_vec();
     p.extend(
         entries
             .into_iter()

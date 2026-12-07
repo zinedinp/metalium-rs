@@ -11,8 +11,8 @@
 
 use std::path::PathBuf;
 
-use tt_device::Device;
 use tensix_isa::noc::{Noc0, NocCoord};
+use tt_device::Device;
 use tt_kernels::link::Link;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::matmul_on;

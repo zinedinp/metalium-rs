@@ -11,10 +11,10 @@
 
 use std::time::Instant;
 
-use tt_device::tlb::WindowKind;
-use tt_device::Transport;
 use tensix_isa::dm::op;
 use tensix_isa::noc::Noc0;
+use tt_device::tlb::WindowKind;
+use tt_device::Transport;
 use tt_kernels::dm::DataMover;
 use tt_tests::backend::tensix_grid;
 use tt_tests::bench::{on_card, report_rate, Stats, REPS};

@@ -25,8 +25,8 @@
 
 use std::time::{Duration, Instant};
 
-use tt_device::tlb::WindowKind;
 use tensix_isa::dm::TILE_SLOT;
+use tt_device::tlb::WindowKind;
 use tt_kernels::kind;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Eltwise};

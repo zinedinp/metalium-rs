@@ -335,8 +335,8 @@ fn the_programs_are_runnable_by_the_runner() {
 #[cfg_attr(not(feature = "silicon"), allow(dead_code))]
 mod experiment {
     use super::*;
-    use tt_device::trace::TraceEvent;
     use tensix_isa::mailbox::trace as ev;
+    use tt_device::trace::TraceEvent;
     use tt_kernels::runtime::{self, Kernel, Schedule};
     use tt_tests::harness::{in_device, tensix_tile, Dev};
 

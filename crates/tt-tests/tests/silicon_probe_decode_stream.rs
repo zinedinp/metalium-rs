@@ -20,8 +20,8 @@
 //! the tiles a stream left in the first and last unit's slots equal `B`'s in GDDR.
 #![cfg(feature = "silicon")]
 
-use tt_device::tlb::WindowKind;
 use tensix_isa::dm::TILE_SLOT;
+use tt_device::tlb::WindowKind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, Spread, StreamOrder, TileChoice};
 use tt_kernels::tensor::DramTensor;

@@ -29,6 +29,7 @@
 //! against ttsim and both cards (`step26_sfpu_isa`).
 
 pub mod approx;
+pub mod chain;
 pub mod integer;
 pub mod interp;
 pub mod kernel;
@@ -41,6 +42,7 @@ pub mod scan;
 pub mod select;
 pub mod softmax;
 pub mod sort;
+pub mod topk;
 
 use tensix_isa::frontend;
 use tensix_isa::isa::generated::{defs, encode};

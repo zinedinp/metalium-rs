@@ -212,7 +212,9 @@ impl<T: Transport> Device<T> {
     ) -> Result<()> {
         let core = Core::NC;
         let stub_at = core.default_reset_pc() as u64;
-        if load_address + image.len() as u64 > tensix::L1_SIZE || load_address < tensix_isa::dm::LIST {
+        if load_address + image.len() as u64 > tensix::L1_SIZE
+            || load_address < tensix_isa::dm::LIST
+        {
             return Err(TransportError::OutOfBounds {
                 bar: crate::Bar::Bar0,
                 offset: load_address,

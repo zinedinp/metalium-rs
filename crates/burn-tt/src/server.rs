@@ -43,6 +43,12 @@ pub trait Engine {
     fn elementwise_mode(&self) -> ElementwiseMode {
         ElementwiseMode::Sfpu
     }
+    /// The two-card mesh this engine's card is one of (`crate::mesh_pair`): what a
+    /// data-parallel exchange over the cards' Ethernet reaches through. `None` for a card on
+    /// its own.
+    fn mesh_pair(&mut self) -> Option<&mut dyn crate::mesh_pair::PairOps> {
+        None
+    }
     /// How matmuls accumulate on this engine, fixed for its attachment: the
     /// fast FPU path unless the engine was built for exact F32.
     fn matmul_mode(&self) -> MatmulMode {
@@ -74,6 +80,11 @@ pub trait Engine {
     /// through L1 if the engine implements them.
     fn supports_dram(&self) -> bool {
         false
+    }
+    /// How many cards this engine computes on as one device: 1, or 2 for a tensor-parallel
+    /// engine (`crate::tp::TpEngine`).
+    fn cards(&self) -> usize {
+        1
     }
     /// A full F32 reduction computed by native kernels, staging through L1
     /// when this engine has no resident tensor storage. Never host arithmetic.
@@ -190,6 +201,51 @@ pub trait Engine {
     }
     /// Forget one.
     fn free(&mut self, _id: BufferId) {}
+    /// Place weight `id` (`[K, N]`) split along `dim` over a tensor-parallel device's cards
+    /// (`docs/plans/tensor-parallelism.md` T4): `segments`, `(width, unit)` of the matrices fused
+    /// along `dim` (`[q, k, v]`, `[gate, up]`, or the whole), each dealt over the cards in whole
+    /// units (32, a tile column; a head's or a key/value head's query heads' width, so that a
+    /// head's columns stay on one card). One card holds everything: nothing to do.
+    ///
+    /// `dim` 0 names a row-parallel projection (`o`, `down`: `segments` its `K`, split where its
+    /// `A`'s producer deals its columns): one card holds it whole, unless
+    /// `TT_ROW_PARALLEL=halves` asks for the Megatron layout's arithmetic on one card (T4 item 14,
+    /// `DramBuffers::place_split`), which an engine without resident buffers refuses by name.
+    fn place_split(
+        &mut self,
+        _id: BufferId,
+        dim: usize,
+        _segments: &[(usize, usize)],
+    ) -> Result<(), TtError> {
+        if dim == 0 && crate::tp::row_parallel_halves()? {
+            return Err(TtError::unsupported(
+                "TT_ROW_PARALLEL=halves on an engine that holds no weight as two `K` halves",
+            ));
+        }
+        Ok(())
+    }
+    /// Place a model's state `id` (a KV cache's `[positions, kv_heads head_dim]` matrix) by its
+    /// columns' `unit`s (a key/value head's `head_dim`) over a tensor-parallel device's cards:
+    /// each card holds its heads' columns only (`docs/plans/tensor-parallelism.md` T4 v2). One
+    /// card holds everything: nothing to do.
+    fn place_heads(&mut self, _id: BufferId, _unit: usize) -> Result<(), TtError> {
+        Ok(())
+    }
+    /// Place a mixture-of-experts layer's expert matrix `id` by expert over a tensor-parallel
+    /// device's cards (`docs/plans/tensor-parallelism.md` T5 design v2): `experts` experts of
+    /// equal width along `dim` (1: `gate`/`up`, the experts' column blocks; 0: `down`, their row
+    /// blocks), laid out as two halves `[E0..h, Z, Eh..2h, Z]` (`h = experts / 2`, `Z` one zero
+    /// block), each card holding its half. Then read only by a routed product, each card over its
+    /// own experts (an id the card does not hold reads its zero block). One card holds
+    /// everything: nothing to do.
+    fn place_experts(
+        &mut self,
+        _id: BufferId,
+        _dim: usize,
+        _experts: usize,
+    ) -> Result<(), TtError> {
+        Ok(())
+    }
     /// `op(A) @ op(B)`, each operand transposed if asked and in its own storage format (F32,
     /// BF16, BFP: one product for every pair, `Session::matmul_dram`), result left on the device as
     /// F32, as `(id, [rows, cols])`.
@@ -271,13 +327,16 @@ pub trait Engine {
         Err(unsupported())
     }
     /// Attention for a few query rows a key/value head, as one op
-    /// (`Session::attention_rows`): `[q, k, v, mask]`, each head's blocks in `items`.
+    /// (`Session::attention_rows_with`): `[q, k, v, mask]`, each head's blocks in `items`, and
+    /// `[bias, sink]` where its softmax has them (`attention::Softmax::BiasSink`).
     fn attention_rows(
         &mut self,
         _buffers: [BufferId; 4],
         _items: &[tt_kernels::attention::Item],
+        _place: tt_kernels::attention::Placement,
         _dims: [usize; 4],
         _scale: f32,
+        _sinks: Option<[BufferId; 2]>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -337,6 +396,16 @@ pub trait Engine {
         _inputs: &[BufferId],
         _sources: &[(usize, [usize; 2])],
         _dims: [usize; 2],
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// A `[1, n]` 32-bit row folded into `dims`, the tail `fill`'s bits
+    /// (`Session::fold_row`).
+    fn fold_row(
+        &mut self,
+        _a: BufferId,
+        _dims: [usize; 2],
+        _fill: u32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -403,6 +472,11 @@ pub trait Engine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// Whether an op failed inside the open capture, which its end then refuses
+    /// (`Session::capture_failed`).
+    fn capture_failed(&mut self) -> bool {
+        false
+    }
     /// [`Engine::scatter_rows`] into `table` itself (`Session::scatter_rows_into`).
     fn scatter_rows_into(
         &mut self,
@@ -439,6 +513,17 @@ pub trait Engine {
     /// Each row's `sqrt(mean(a a) + eps)`, `[rows, 1]`, left on the device
     /// (`tt_kernels::session::Session::rms`).
     fn rms(&mut self, _a: BufferId, _eps: f32) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// Each row's L2 clip factor, `min(scale / (sqrt(sum(a a)) + eps), cap)`, `[rows, 1]`, left
+    /// on the device (`tt_kernels::session::Session::l2_clip_factor`).
+    fn l2_clip_factor(
+        &mut self,
+        _a: BufferId,
+        _eps: f32,
+        _scale: f32,
+        _cap: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
     /// `softmax(scale x, masked)` over each row of `x`, `mask` read for rows `r % mask_rows`,
@@ -479,20 +564,29 @@ pub trait Engine {
         self.free(out);
         narrow
     }
-    /// `s = a + b` and `s`'s RMSNorm times `gamma` if given, `(s, norm)`, left on the device
-    /// (`tt_kernels::session::Session::add_rms_norm`).
-    fn add_rms_norm(
-        &mut self,
-        _a: BufferId,
-        _b: BufferId,
-        _gamma: Option<BufferId>,
-        _eps: f32,
-    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
-        Err(unsupported())
-    }
     /// The index of a `[1, cols]` row's largest element, `[1, 1]` I32, left on the device
     /// (`tt_kernels::session::Session::argmax_row`).
     fn argmax_row(&mut self, _a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// The indices of each row's `k` largest elements, ascending, `[rows, k]` I32, left on the
+    /// device (`tt_kernels::session::Session::top_k_ids`).
+    fn top_k_ids(&mut self, _a: BufferId, _k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// A routed product: `a` against the blocks of `b` that `ids`' row names
+    /// (`tt_kernels::session::Session::matmul_routed`), at `fidelity` or the engine's own.
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_routed(
+        &mut self,
+        _a: BufferId,
+        _b: BufferId,
+        _ids: BufferId,
+        _row_k: [usize; 2],
+        _block: usize,
+        _mode: tt_kernels::tensor::Routed,
+        _fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
     /// Rows `[first, first + rows)` of `a` as a view: no copy. The caller
@@ -629,6 +723,13 @@ pub trait Engine {
     fn has_pending_plan(&mut self) -> Result<bool, TtError> {
         Ok(false)
     }
+    /// Evict every unit's programs, those traces hold too, for a capture refused with
+    /// [`TtError::ProgramsScattered`] to be taken again (`Session::clear_unprotected_programs`).
+    fn clear_unprotected_programs(&mut self) -> Result<(), TtError> {
+        Err(TtError::unsupported(
+            "this engine keeps no program cache to clear",
+        ))
+    }
     /// Start capturing a trace that, with residency on, plans the next
     /// (`Session::begin_trace_plan_pass`); otherwise [`Engine::begin_trace`].
     fn begin_trace_plan_pass(&mut self) -> Result<(), TtError> {
@@ -702,6 +803,25 @@ pub trait Engine {
     /// What the profile mode has recorded so far.
     fn profile_report(&mut self) -> Result<Option<crate::profile::Profile>, TtError> {
         Ok(None)
+    }
+    /// [`Engine::profile_mode`] on every card the engine computes on, each card's profile in
+    /// card order (a tensor-parallel device's two; one card's otherwise).
+    fn profile_mode_cards(
+        &mut self,
+        options: Option<tt_kernels::profile_mode::ProfileOptions>,
+    ) -> Result<Vec<crate::profile::Profile>, TtError> {
+        Ok(self.profile_mode(options)?.into_iter().collect())
+    }
+    /// [`Engine::profile_report`] of every card, in card order.
+    fn profile_reports(&mut self) -> Result<Vec<crate::profile::Profile>, TtError> {
+        Ok(self.profile_report()?.into_iter().collect())
+    }
+    /// The tensor-parallel exchange meter (`crate::tp::probe_exchange_meter`).
+    #[doc(hidden)]
+    fn probe_exchange_meter(&mut self, _on: bool) -> Result<Vec<crate::tp::TraceMeter>, TtError> {
+        Err(TtError::unsupported(
+            "the exchange meter is a tensor-parallel device's (`TT_TOPOLOGY=tp:<a>,<b>`)",
+        ))
     }
     fn trace_footprint(
         &mut self,
@@ -896,9 +1016,108 @@ pub struct DramBuffers {
     /// While the profile mode is on: each replay's input write, replay and output read, by the
     /// session's trace number.
     replay_times: Option<std::collections::BTreeMap<u64, Vec<[std::time::Duration; 3]>>>,
+    /// Row-parallel weights held as two `K` row blocks (`TT_ROW_PARALLEL=halves`, the Megatron
+    /// layout's one-card oracle: [`DramBuffers::place_split`]): each weight's id and its halves'.
+    halves: HashMap<BufferId, [BufferId; 2]>,
 }
 
 impl DramBuffers {
+    /// [`Engine::place_split`] on one card: nothing, unless `TT_ROW_PARALLEL=halves`
+    /// (`crate::tp::set_row_parallel_halves`) and `dim` is 0 (a row-parallel projection, `o` or
+    /// `down`): then the weight is held as two `K` row blocks split where two cards in the
+    /// Megatron layout split it (`crate::tp::row_split`), and every product over it is the halves'
+    /// arithmetic (`Session::matmul_dram_halves_as`), bit for bit the two cards' (T4 item 14). The
+    /// halves are read only as a product's `B`, cast (stored) half by half, and freed together;
+    /// anything else is refused by name.
+    pub fn place_split<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        id: BufferId,
+        dim: usize,
+        segments: &[(usize, usize)],
+    ) -> Result<(), TtError> {
+        if dim != 0 || !crate::tp::row_parallel_halves()? {
+            return Ok(());
+        }
+        let [rows, cols] = {
+            let t = self.operand(id)?;
+            [t.rows, t.cols]
+        };
+        if segments.iter().map(|s| s.0).sum::<usize>() != rows {
+            return Err(TtError::Device(format!(
+                "row-parallel halves: segments {segments:?} do not make the weight's {rows} rows"
+            )));
+        }
+        let Some(h) = crate::tp::row_split(segments)? else {
+            return Ok(());
+        };
+        let mut halves = [BufferId::MAX; 2];
+        for (c, (k0, kc)) in [(0, h), (h, rows - h)].into_iter().enumerate() {
+            let moves = [BlockMove {
+                from: [k0, 0],
+                to: [0, 0],
+                extent: [kc, cols],
+                transposed: false,
+            }];
+            match self.copy_blocks(s, id, &moves, [kc, cols]) {
+                Ok((half, _)) => halves[c] = half,
+                Err(e) => {
+                    if c == 1 {
+                        self.free(s, halves[0]);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        self.free(s, id);
+        self.halves.insert(id, halves);
+        Ok(())
+    }
+
+    /// A weight held as halves read by anything but a product with it as `B`.
+    fn halves_refused(&self, id: BufferId) -> TtError {
+        let dims = |i: BufferId| {
+            self.operand(i)
+                .map(|t| [t.rows, t.cols])
+                .unwrap_or_default()
+        };
+        let h = self.halves[&id];
+        TtError::unsupported(format!(
+            "row-parallel halves (TT_ROW_PARALLEL=halves): buffer {id}, a weight held as two `K` \
+             row blocks {:?} and {:?}, is read only as a product's `B`, untransposed, by at most \
+             32 rows of `A`",
+            dims(h[0]),
+            dims(h[1])
+        ))
+    }
+
+    /// `f` on each half of a weight held as halves, the results a weight held as halves.
+    fn per_half<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        id: BufferId,
+        mut f: impl FnMut(
+            &mut Self,
+            &mut Session<T>,
+            BufferId,
+        ) -> Result<(BufferId, [usize; 2]), TtError>,
+    ) -> Option<Result<(BufferId, [usize; 2]), TtError>> {
+        let h = *self.halves.get(&id)?;
+        let lo = match f(self, s, h[0]) {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
+        };
+        let hi = match f(self, s, h[1]) {
+            Ok(r) => r,
+            Err(e) => {
+                self.free(s, lo.0);
+                return Some(Err(e));
+            }
+        };
+        self.next += 1;
+        self.halves.insert(self.next, [lo.0, hi.0]);
+        Some(Ok((self.next, [lo.1[0] + hi.1[0], lo.1[1]])))
+    }
     /// Configure before attachment. There is no setter on an attached engine.
     pub fn with_elementwise_mode(mut self, mode: ElementwiseMode) -> Self {
         self.elementwise = mode;
@@ -1037,6 +1256,9 @@ impl DramBuffers {
         id: BufferId,
         bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let Some(r) = self.per_half(s, id, |b, s, i| b.cast_float(s, i, bf16)) {
+            return r;
+        }
         if bf16 {
             let t = s.bf16_from_f32(self.get(id)?).map_err(TtError::from)?;
             Ok(self.insert_bf16(t))
@@ -1057,6 +1279,9 @@ impl DramBuffers {
         format: Option<tt_kernels::bfp::BfpFormat>,
         rows: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let Some(r) = self.per_half(s, id, |b, s, i| b.cast_bfp(s, i, format, rows)) {
+            return r;
+        }
         let error = |e: tt_kernels::tensor::TensorError| TtError::from(e);
         if let Some(format) = format {
             let t = match rows {
@@ -1098,6 +1323,9 @@ impl DramBuffers {
         id: BufferId,
         store: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let Some(r) = self.per_half(s, id, |b, s, i| b.cast_bf16_storage(s, i, store)) {
+            return r;
+        }
         let t = self.get(id)?;
         let out = if store {
             s.store_bf16(t)
@@ -1108,7 +1336,10 @@ impl DramBuffers {
         Ok(self.insert(out))
     }
 
-    fn insert_bf16(&mut self, t: tt_kernels::bf16::Bf16Tensor) -> (BufferId, [usize; 2]) {
+    pub(crate) fn insert_bf16(
+        &mut self,
+        t: tt_kernels::bf16::Bf16Tensor,
+    ) -> (BufferId, [usize; 2]) {
         let dims = [t.rows, t.cols];
         self.next += 1;
         self.bf16.insert(self.next, t);
@@ -1482,6 +1713,10 @@ impl DramBuffers {
     }
 
     pub fn free<T: tt_device::Transport>(&mut self, s: &mut Session<T>, id: BufferId) {
+        if let Some(h) = self.halves.remove(&id) {
+            self.free(s, h[0]);
+            self.free(s, h[1]);
+        }
         if let Some(t) = self.live.remove(&id) {
             let _ = s.free(t);
         }
@@ -1531,6 +1766,19 @@ impl DramBuffers {
         budget: u64,
         out: Elem,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if let Some(&h) = self.halves.get(&b) {
+            if a_transposed || b_transposed {
+                return Err(self.halves_refused(b));
+            }
+            let (ta, lo, hi) = (self.operand(a)?, self.operand(h[0])?, self.operand(h[1])?);
+            if ta.rows > 32 {
+                return Err(self.halves_refused(b));
+            }
+            let c = s
+                .matmul_dram_halves_as(&ta, [&lo, &hi], route, fidelity, budget, out)
+                .map_err(TtError::from)?;
+            return Ok(self.insert_any(c));
+        }
         let (ta, tb) = (self.operand(a)?, self.operand(b)?);
         // A packed operand's values are exact in either `Src` type: its edge picks the route.
         let route = match (ta.elem, tb.elem) {
@@ -1566,7 +1814,10 @@ impl DramBuffers {
     }
 
     /// `t` under a new id: a BF16 tensor among the BF16 buffers, every other in the live map.
-    fn insert_any(&mut self, t: tt_kernels::tensor::DramTensor) -> (BufferId, [usize; 2]) {
+    pub(crate) fn insert_any(
+        &mut self,
+        t: tt_kernels::tensor::DramTensor,
+    ) -> (BufferId, [usize; 2]) {
         match t.as_bf16() {
             Some(bf16) => self.insert_bf16(bf16),
             None => self.insert(t),
@@ -1600,18 +1851,37 @@ impl DramBuffers {
         s: &mut Session<T>,
         [q, k, v, mask]: [BufferId; 4],
         items: &[tt_kernels::attention::Item],
+        place: tt_kernels::attention::Placement,
         dims: [usize; 4],
         scale: f32,
         route: SrcRoute,
         fidelity: Fidelity,
         budget: u64,
+        sinks: Option<[BufferId; 2]>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (tq, tm) = (self.get(q)?.clone(), self.get(mask)?.clone());
         // BF16 keys and values (a BF16 KV cache) are read as they lie.
         let (tk, tv) = (self.operand(k)?, self.operand(v)?);
+        let extra = match sinks {
+            Some([bias, sink]) => Some((self.get(bias)?.clone(), self.get(sink)?.clone())),
+            None => None,
+        };
         let c = s
-            .attention_rows(
-                &tq, &tk, &tv, &tm, items, dims, scale, route, fidelity, budget,
+            .attention_rows_with(
+                &tq,
+                &tk,
+                &tv,
+                &tm,
+                items,
+                place,
+                dims,
+                scale,
+                route,
+                fidelity,
+                budget,
+                extra
+                    .as_ref()
+                    .map(|(bias, sink)| tt_kernels::attention::Sinks { bias, sink }),
             )
             .map_err(TtError::from)?;
         Ok(self.insert(c))
@@ -1865,6 +2135,24 @@ impl DramBuffers {
         Ok(self.insert(out))
     }
 
+    pub fn fold_row<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        dims: [usize; 2],
+        fill: u32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        if self.bf16.contains_key(&a) {
+            return Err(TtError::Device(
+                "a row fold of BF16 storage: 32-bit rows only".into(),
+            ));
+        }
+        let out = s
+            .fold_row(self.get(a)?, dims, fill)
+            .map_err(TtError::from)?;
+        Ok(self.insert(out))
+    }
+
     pub fn copy_blocks<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -2094,6 +2382,21 @@ impl DramBuffers {
         Ok(self.insert(c))
     }
 
+    pub fn l2_clip_factor<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        eps: f32,
+        scale: f32,
+        cap: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let ta = self.get(a)?.clone();
+        let c = s
+            .l2_clip_factor(&ta, eps, scale, cap)
+            .map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
     pub fn softmax_rows<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -2137,25 +2440,6 @@ impl DramBuffers {
         Ok(self.insert_any(c))
     }
 
-    pub fn add_rms_norm<T: tt_device::Transport>(
-        &mut self,
-        s: &mut Session<T>,
-        a: BufferId,
-        b: BufferId,
-        gamma: Option<BufferId>,
-        eps: f32,
-    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
-        let (ta, tb) = (self.get(a)?.clone(), self.get(b)?.clone());
-        let tg = match gamma {
-            Some(g) => Some(self.get(g)?.clone()),
-            None => None,
-        };
-        let (sum, out) = s
-            .add_rms_norm(&ta, &tb, tg.as_ref(), eps)
-            .map_err(TtError::from)?;
-        Ok([self.insert(sum), self.insert(out)])
-    }
-
     pub fn argmax_row<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -2163,6 +2447,53 @@ impl DramBuffers {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let ta = self.get(a)?.clone();
         let c = s.argmax_row(&ta).map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    /// The choice among a row's argmax partials side by side
+    /// (`tt_kernels::session::Session::argmax_of_partials`): tensor parallelism's greedy pick
+    /// over each card's part of a row.
+    pub fn argmax_of_partials<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        partials: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let tp = self.get(partials)?.clone();
+        let c = s.argmax_of_partials(&tp).map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    pub fn top_k_ids<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        k: usize,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let ta = self.get(a)?.clone();
+        let c = s.top_k_ids(&ta, k).map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_routed<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        b: BufferId,
+        ids: BufferId,
+        row_k: [usize; 2],
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Fidelity,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (ta, tb, ti) = (
+            self.get(a)?.clone(),
+            self.get(b)?.clone(),
+            self.get(ids)?.clone(),
+        );
+        let c = s
+            .matmul_routed(&ta, &tb, &ti, row_k, block, mode, fidelity, Elem::F32)
+            .map_err(TtError::from)?;
         Ok(self.insert(c))
     }
 
@@ -2265,7 +2596,7 @@ impl DramBuffers {
         Ok(self.insert(v))
     }
 
-    fn insert(&mut self, t: tt_kernels::tensor::DramTensor) -> (BufferId, [usize; 2]) {
+    pub(crate) fn insert(&mut self, t: tt_kernels::tensor::DramTensor) -> (BufferId, [usize; 2]) {
         let dims = [t.rows, t.cols];
         self.next += 1;
         self.live.insert(self.next, t);
@@ -2281,7 +2612,10 @@ impl DramBuffers {
         self.live.is_empty() && self.bf16.is_empty()
     }
 
-    fn get(&self, id: BufferId) -> Result<&tt_kernels::tensor::DramTensor, TtError> {
+    pub(crate) fn get(&self, id: BufferId) -> Result<&tt_kernels::tensor::DramTensor, TtError> {
+        if self.halves.contains_key(&id) {
+            return Err(self.halves_refused(id));
+        }
         self.live
             .get(&id)
             .ok_or_else(|| TtError::Device(format!("no device buffer {id}")))
@@ -2289,7 +2623,7 @@ impl DramBuffers {
 
     /// A product's operand: a buffer of the live map, or a BF16 one as a packed tensor (the same
     /// allocation; its padding unknown, which the product repairs where `K` reaches it).
-    fn operand(&self, id: BufferId) -> Result<tt_kernels::tensor::DramTensor, TtError> {
+    pub(crate) fn operand(&self, id: BufferId) -> Result<tt_kernels::tensor::DramTensor, TtError> {
         if let Some(t) = self.bf16.get(&id) {
             return Ok(tt_kernels::tensor::DramTensor::from_bf16(
                 t.clone(),
@@ -2450,6 +2784,27 @@ impl Ids {
         }
     }
 
+    /// The attachment's first failure, if an op has failed: what
+    /// [`Ids::forget_failures_since`] puts back.
+    pub(crate) fn first_failure(&self) -> Option<Arc<TtError>> {
+        self.failed.clone()
+    }
+
+    /// Forget every failure recorded since `before` was read ([`Ids::first_failure`]). For a
+    /// capture refused whole ([`TtError::ProgramsScattered`]): it kept nothing and its graph is
+    /// taken again, so an op that failed inside it is not the attachment's failure. Kept, it
+    /// failed the retry's first in-place write (the 1.7B's batch-32 step, whose argmax was
+    /// refused after its layers' cache writes: run `1795537901`).
+    pub(crate) fn forget_failures_since(&mut self, before: Option<Arc<TtError>>) {
+        self.failed = before;
+    }
+
+    /// Record that the caller's `id` is the engine's buffer `engine` (`crate::mesh_pair`, whose
+    /// exchange makes buffers on both cards of a pair in one job).
+    pub(crate) fn bind(&mut self, id: BufferId, engine: BufferId) {
+        self.map.insert(id, Ok(engine));
+    }
+
     /// The engine's number for the caller's `id`; an error if the op that was
     /// to make it failed (its message), or if this attachment never made it
     /// -- a tensor that outlived an earlier attachment of its device.
@@ -2477,6 +2832,11 @@ fn dims_of(id: BufferId) -> [usize; 2] {
         .get_or_insert_with(HashMap::new)
         .get(&id)
         .unwrap_or_else(|| panic!("buffer {id} has no recorded shape"))
+}
+
+/// A new caller-side buffer number of shape `dims` ([`name`]), for `crate::mesh_pair`.
+pub(crate) fn name_buffer(dims: [usize; 2]) -> BufferId {
+    name(dims)
 }
 
 fn name(dims: [usize; 2]) -> BufferId {
@@ -2543,6 +2903,47 @@ impl Serve {
                 continue;
             }
             let _ = guarded(&self.poison, self.device, || job(engine, &mut ids));
+        }
+    }
+
+    /// Serve several devices on this one thread, each `Serve` on its own engine, until every
+    /// one is detached: how one hardware owner that cannot leave its thread -- the simulator, a
+    /// process-wide singleton presenting several chips -- serves a [`TtDevice`] a chip, so a
+    /// gate can hold two Burn devices at once (data-parallel collectives, `step293`).
+    ///
+    /// Each device's jobs run in the order they were sent; different devices' jobs interleave
+    /// in the order they arrive. A job that panics ends its own device's service, as in
+    /// [`Serve::serve`], not the others'.
+    pub fn serve_together<'a>(served: Vec<(Serve, &'a mut (dyn Engine + 'a))>) {
+        let (tx, rx) = mpsc::channel::<(usize, Job)>();
+        let mut forwarders = Vec::with_capacity(served.len());
+        let mut engines = Vec::with_capacity(served.len());
+        for (i, (serve, engine)) in served.into_iter().enumerate() {
+            let _ = serve.ready.send(Ok((
+                engine.elementwise_mode(),
+                engine.matmul_mode(),
+                engine.supports_exact_matmul(),
+            )));
+            let (jobs, tx) = (serve.jobs, tx.clone());
+            forwarders.push(std::thread::spawn(move || {
+                while let Ok(job) = jobs.recv() {
+                    if tx.send((i, job)).is_err() {
+                        break;
+                    }
+                }
+            }));
+            engines.push((engine, Ids::default(), serve.poison, serve.device));
+        }
+        drop(tx);
+        while let Ok((i, job)) = rx.recv() {
+            let (engine, ids, poison, device) = &mut engines[i];
+            if poison.get().is_some() {
+                continue;
+            }
+            let _ = guarded(poison, *device, || job(&mut **engine, ids));
+        }
+        for f in forwarders {
+            let _ = f.join();
         }
     }
 }
@@ -2751,6 +3152,9 @@ pub(crate) fn detach(device: TtDevice) -> Result<(), TtError> {
 pub struct AttachGuard {
     device: TtDevice,
     thread: Option<JoinHandle<()>>,
+    /// The server thread of devices attached together ([`attach_together`]): joined by the
+    /// last of their guards to go.
+    shared: Option<Arc<Mutex<Option<JoinHandle<()>>>>>,
     epoch: u32,
 }
 
@@ -2760,6 +3164,7 @@ impl Drop for AttachGuard {
             // Made before a fork: the thread is the parent's, and there is
             // nothing here to join or detach.
             std::mem::forget(self.thread.take());
+            std::mem::forget(self.shared.take());
             return;
         }
         // Removing the sender closes the queue; the server's `recv` fails and
@@ -2768,7 +3173,132 @@ impl Drop for AttachGuard {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        // `Arc::into_inner` is `Some` for exactly one guard: the last.
+        if let Some(t) = self
+            .shared
+            .take()
+            .and_then(Arc::into_inner)
+            .and_then(|m| m.into_inner().unwrap_or_else(|p| p.into_inner()))
+        {
+            let _ = t.join();
+        }
     }
+}
+
+/// Attach several devices served by **one** server thread, which runs `factory` with a
+/// [`Serve`] a device, in `devices`' order (it calls [`Serve::serve_together`], or serves them
+/// some other way). For hardware that cannot leave the thread that opened it and presents
+/// several chips: the simulator's multi-chip builds, so a gate can hold a `TtDevice` a chip.
+/// Each device is detached by its own guard; the thread is joined when the last one goes.
+///
+/// Refused, attaching none, if any device is already attached.
+pub fn attach_together<F>(devices: &[TtDevice], factory: F) -> Result<Vec<AttachGuard>, TtError>
+where
+    F: FnOnce(Vec<Serve>) -> Result<(), TtError> + Send + 'static,
+{
+    note_forks();
+    let epoch = FORKS.load(Ordering::SeqCst);
+    let mut serves = Vec::with_capacity(devices.len());
+    let mut readies = Vec::with_capacity(devices.len());
+    let refused = with_attached(|a| {
+        if let Some(d) = devices.iter().find(|d| a.get(d).is_some_and(|x| x.live())) {
+            return Some(TtError::AlreadyAttached {
+                device: *d,
+                auto: a[d].auto(),
+            });
+        }
+        if let Some((_, d)) = devices
+            .iter()
+            .enumerate()
+            .find(|(i, d)| devices[..*i].contains(d))
+        {
+            return Some(TtError::Device(format!("{d} is named twice")));
+        }
+        for &device in devices {
+            let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let poison = Poison::default();
+            a.insert(
+                device,
+                Attached {
+                    jobs: jobs_tx,
+                    elementwise: ElementwiseMode::Sfpu,
+                    matmul: MatmulMode::Fast,
+                    exact_matmul_ok: true,
+                    numerics: crate::Numerics::Reference,
+                    poison: poison.clone(),
+                    ready: false,
+                    config: None,
+                    epoch,
+                    supports_dram: Arc::default(),
+                    supports_layout: Arc::default(),
+                    serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+                },
+            );
+            serves.push(Serve {
+                ready: ready_tx,
+                jobs: jobs_rx,
+                device,
+                poison,
+            });
+            readies.push(ready_rx);
+        }
+        None
+    });
+    if let Some(e) = refused {
+        return Err(e);
+    }
+    let failed: Vec<_> = serves.iter().map(|s| s.ready.clone()).collect();
+    let spawned = std::thread::Builder::new()
+        .name(format!("burn-tt {}", devices.len()))
+        .spawn(move || {
+            let e = match factory(serves) {
+                Ok(()) => TtError::Device("the engine factory returned without serving".into()),
+                Err(e) => e,
+            };
+            for f in failed {
+                let _ = f.send(Err(e.clone()));
+            }
+        });
+    let thread = match spawned {
+        Ok(t) => t,
+        Err(e) => {
+            with_attached(|a| devices.iter().for_each(|d| drop(a.remove(d))));
+            return Err(TtError::Device(format!(
+                "could not start the server thread: {e}"
+            )));
+        }
+    };
+    let shared = Arc::new(Mutex::new(Some(thread)));
+    let guards: Vec<AttachGuard> = devices
+        .iter()
+        .map(|&device| AttachGuard {
+            device,
+            thread: None,
+            shared: Some(shared.clone()),
+            epoch,
+        })
+        .collect();
+    drop(shared);
+    for (&device, ready) in devices.iter().zip(readies) {
+        match ready.recv() {
+            Ok(Ok((mode, matmul, exact_ok))) => with_attached(|a| {
+                let d = a.get_mut(&device).expect("reserved attachment");
+                d.elementwise = mode;
+                d.matmul = matmul;
+                d.exact_matmul_ok = exact_ok;
+                d.ready = true;
+            }),
+            // The guards detach every device and join the thread.
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(TtError::Device(
+                    "the server thread died before serving".into(),
+                ))
+            }
+        }
+    }
+    Ok(guards)
 }
 
 /// Attach `device`: start its server thread and run `factory` on it.
@@ -2868,6 +3398,7 @@ where
     let guard = AttachGuard {
         device,
         thread: Some(thread),
+        shared: None,
         epoch,
     };
     match ready_rx.recv() {
@@ -3034,59 +3565,6 @@ fn submit(
     (id, dims)
 }
 
-/// [`submit`] for an op that makes two buffers: both named now, `dims` their shapes; a failure
-/// fails both.
-fn submit_pair(
-    kind: &'static str,
-    device: TtDevice,
-    dims: [[usize; 2]; 2],
-    what: impl FnOnce() -> String + Send + 'static,
-    op: impl FnOnce(&mut dyn Engine, &Ids) -> Result<[(BufferId, [usize; 2]); 2], TtError>
-        + Send
-        + 'static,
-) -> [(BufferId, [usize; 2]); 2] {
-    let ids = dims.map(name);
-    crate::traffic::timed(kind, || {
-        send(
-            device,
-            Box::new(move |engine, map| {
-                let made = op(engine, map).and_then(|made| {
-                    if made.iter().zip(&dims).all(|((_, got), want)| got == want) {
-                        Ok(made.map(|(e, _)| e))
-                    } else {
-                        for (e, _) in made {
-                            engine.free(e);
-                        }
-                        Err(TtError::Device(format!(
-                            "made {:?} where {dims:?} was expected",
-                            made.map(|(_, got)| got)
-                        )))
-                    }
-                });
-                match made {
-                    Ok(made) => {
-                        for (id, e) in ids.into_iter().zip(made) {
-                            map.map.insert(id, Ok(e));
-                        }
-                    }
-                    Err(e) => {
-                        let why = Arc::new(TtError::Op {
-                            what: what(),
-                            device,
-                            cause: Arc::new(e),
-                        });
-                        map.failed.get_or_insert_with(|| why.clone());
-                        for id in ids {
-                            map.map.insert(id, Err(why.clone()));
-                        }
-                    }
-                }
-            }),
-        )
-    });
-    [(ids[0], dims[0]), (ids[1], dims[1])]
-}
-
 /// `A[m, k] @ B[k, n]` on `device`, panicking on a device error.
 pub(crate) fn matmul(device: TtDevice, a: &[f32], b: &[f32], mkn: [usize; 3]) -> Vec<f32> {
     crate::report::staged(mkn);
@@ -3154,6 +3632,11 @@ pub(crate) fn supports_dram(device: TtDevice) -> bool {
     })
     .unwrap_or_else(|| panic!("{}", TtError::NotAttached { device }));
     *known.get_or_init(|| run(device, |engine, _| engine.supports_dram()))
+}
+
+/// How many cards `device`'s engine computes on ([`Engine::cards`]).
+pub(crate) fn cards(device: TtDevice) -> usize {
+    run(device, |engine, _| engine.cards())
 }
 
 /// Does `device`'s engine take a batched matmul's layout
@@ -3541,6 +4024,30 @@ pub(crate) fn eltwise_op_as(
     )
 }
 
+/// [`eltwise_op_as`] of an element-wise chain (`tt_kernels::sfpu::chain`), without waiting:
+/// the result is `dims`, `a`'s matrix or its one row where the chain sums rows
+/// (`Chain::reduces`).
+pub(crate) fn chain_op(
+    device: TtDevice,
+    op: tt_kernels::tensor::Eltwise,
+    a: BufferId,
+    b: Option<BufferId>,
+    c: Option<BufferId>,
+    dims: [usize; 2],
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "eltwise",
+        device,
+        dims,
+        move || format!("element-wise chain {:#x}", op.kind),
+        move |engine, ids| {
+            let b = b.map(|b| ids.get(b)).transpose()?;
+            let c = c.map(|c| ids.get(c)).transpose()?;
+            engine.eltwise_op(op, ids.get(a)?, b, c)
+        },
+    )
+}
+
 /// A block of a resident buffer, as [`Engine::eltwise_blocks`] reads it: the
 /// `dims` elements whose top-left is `at` (a tile boundary; ragged only at
 /// the buffer's own edge).
@@ -3667,14 +4174,68 @@ pub(crate) fn reduce_then(
 
 /// RMSNorm's statistic on the device, without waiting: each row's `sqrt(mean(a a) + eps)`,
 /// `[rows, 1]`. The caller has checked the row fits one job (`tt_kernels::sfpu::norm::fits`).
-/// The index of a row's largest element on the device, without waiting.
-pub(crate) fn argmax_row(device: TtDevice, a: BufferId) -> (BufferId, [usize; 2]) {
+/// The index of each of `rows` rows' largest element on the device (`[rows, 1]`, `rows` up to
+/// 32), without waiting.
+pub(crate) fn argmax_row(device: TtDevice, a: BufferId, rows: usize) -> (BufferId, [usize; 2]) {
     submit(
         "argmax_row",
         device,
-        [1, 1],
+        [rows, 1],
         || "argmax row".into(),
         move |engine, ids| engine.argmax_row(ids.get(a)?),
+    )
+}
+
+/// The indices of each row's `k` largest elements on the device, ascending, without waiting.
+pub(crate) fn top_k_ids(
+    device: TtDevice,
+    a: BufferId,
+    rows: usize,
+    k: usize,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "top_k_ids",
+        device,
+        [rows, k],
+        move || format!("top-{k} ids of {rows} rows"),
+        move |engine, ids| engine.top_k_ids(ids.get(a)?, k),
+    )
+}
+
+/// A routed product on the device, without waiting: `a` (`[1, K]` or `[1, k block 32]`) against
+/// the blocks of `b` that row `row` of `ids` names, its first `k` (`Engine::matmul_routed`).
+pub(crate) fn matmul_routed(
+    device: TtDevice,
+    a: BufferId,
+    b: BufferId,
+    ids: BufferId,
+    [row, k]: [usize; 2],
+    block: usize,
+    mode: tt_kernels::tensor::Routed,
+) -> (BufferId, [usize; 2]) {
+    let n = match mode {
+        tt_kernels::tensor::Routed::Columns => k * block * 32,
+        tt_kernels::tensor::Routed::Rows => dims_of(b)[1],
+    };
+    submit(
+        "matmul_routed",
+        device,
+        [1, n],
+        move || format!("routed matmul ({mode:?})"),
+        {
+            let fidelity = crate::matmul_mode::fidelity_override();
+            move |engine, i| {
+                engine.matmul_routed(
+                    i.get(a)?,
+                    i.get(b)?,
+                    i.get(ids)?,
+                    [row, k],
+                    block,
+                    mode,
+                    fidelity,
+                )
+            }
+        },
     )
 }
 
@@ -3742,6 +4303,24 @@ pub(crate) fn rms_stat(device: TtDevice, a: BufferId, eps: f32) -> (BufferId, [u
         [rows, 1],
         move || format!("RMS statistic, eps {eps:e}"),
         move |engine, ids| engine.rms(ids.get(a)?, eps),
+    )
+}
+
+/// Each row's L2 clip factor, `[rows, 1]` F32 (`Engine::l2_clip_factor`), without waiting.
+pub(crate) fn l2_clip_factor(
+    device: TtDevice,
+    a: BufferId,
+    eps: f32,
+    scale: f32,
+    cap: f32,
+) -> (BufferId, [usize; 2]) {
+    let [rows, _] = dims_of(a);
+    submit(
+        "l2_clip_factor",
+        device,
+        [rows, 1],
+        move || format!("eps {eps:e}, scale {scale:e}, cap {cap:e}"),
+        move |engine, ids| engine.l2_clip_factor(ids.get(a)?, eps, scale, cap),
     )
 }
 
@@ -3887,19 +4466,20 @@ pub(crate) fn matmul_dram_batched(
 }
 
 /// Attention for a few query rows a key/value head as one op on the device
-/// (`Session::attention_rows`), without waiting: `[q, k, v, mask]`.
+/// (`Session::attention_rows`), without waiting: `[q, k, v, mask]`, the result `place.out`.
 pub(crate) fn attention_rows(
     device: TtDevice,
     buffers: [BufferId; 4],
     items: Vec<tt_kernels::attention::Item>,
+    place: tt_kernels::attention::Placement,
     dims: [usize; 4],
     scale: f32,
+    sinks: Option<[BufferId; 2]>,
 ) -> (BufferId, [usize; 2]) {
-    let [m, _, _, dv] = dims;
     submit(
         "attention_rows",
         device,
-        [1, items.len() * m * dv],
+        place.out,
         || "attention rows".into(),
         move |engine, ids| {
             let buffers = [
@@ -3908,7 +4488,11 @@ pub(crate) fn attention_rows(
                 ids.get(buffers[2])?,
                 ids.get(buffers[3])?,
             ];
-            engine.attention_rows(buffers, &items, dims, scale)
+            let sinks = match sinks {
+                Some([bias, sink]) => Some([ids.get(bias)?, ids.get(sink)?]),
+                None => None,
+            };
+            engine.attention_rows(buffers, &items, place, dims, scale, sinks)
         },
     )
 }
@@ -3935,42 +4519,19 @@ pub(crate) fn gather_rows(
     )
 }
 
-/// A residual sum and its RMSNorm on the device, `(s, norm)`, without waiting: both `a`'s shape.
-pub(crate) fn add_rms_norm(
-    device: TtDevice,
-    a: BufferId,
-    b: BufferId,
-    gamma: Option<BufferId>,
-    eps: f32,
-) -> [(BufferId, [usize; 2]); 2] {
-    let dims = dims_of(a);
-    submit_pair(
-        "add_rms_norm",
-        device,
-        [dims, dims],
-        move || format!("eps {eps:e}, scaled {}", gamma.is_some()),
-        move |engine, ids| {
-            let gamma = match gamma {
-                Some(g) => Some(ids.get(g)?),
-                None => None,
-            };
-            engine.add_rms_norm(ids.get(a)?, ids.get(b)?, gamma, eps)
-        },
-    )
-}
-
-/// Each row's element at its resident index on the device, without waiting: `[rows, 1]`.
+/// Each row's elements at its resident indices (`[rows, k]`) on the device, without waiting:
+/// `[rows, k]`.
 pub(crate) fn pick_columns(
     device: TtDevice,
     input: BufferId,
     indices: BufferId,
 ) -> (BufferId, [usize; 2]) {
-    let rows = dims_of(input)[0];
+    let dims = dims_of(indices);
     submit(
         "pick_columns",
         device,
-        [rows, 1],
-        || "a pick of one column a row".into(),
+        dims,
+        || "a pick of columns a row".into(),
         move |engine, ids| engine.pick_columns(ids.get(input)?, ids.get(indices)?),
     )
 }
@@ -4143,6 +4704,23 @@ pub(crate) fn select_taps(
     )
 }
 
+/// A `[1, n]` 32-bit row folded into `dims` on the card, the tail `fill`'s bits
+/// (`Session::fold_row`): a new buffer, named before the job runs.
+pub(crate) fn fold_row(
+    device: TtDevice,
+    a: BufferId,
+    dims: [usize; 2],
+    fill: u32,
+) -> (BufferId, [usize; 2]) {
+    submit(
+        "fold_row",
+        device,
+        dims,
+        || "a resident row".into(),
+        move |engine, ids| engine.fold_row(ids.get(a)?, dims, fill),
+    )
+}
+
 pub(crate) fn repack_many(
     device: TtDevice,
     inputs: Vec<BufferId>,
@@ -4167,8 +4745,10 @@ pub(crate) fn repack_many(
 // --- Silicon ------------------------------------------------------------------
 
 /// The silicon engine: a [`Session`] on `/dev/tenstorrent/N`.
-pub struct KmdEngine {
-    pub session: Session<tt_kmd::Kmd>,
+pub struct CardEngine<S> {
+    /// The card's session: owned ([`SessionBox`], [`KmdEngine`]), or one card of a two-card
+    /// mesh shared by two engines served on one thread (`crate::mesh_pair`).
+    pub session: S,
     pub route: SrcRoute,
     pub fidelity: Fidelity,
     /// Per-role budget for each run; on silicon, a floor of one second applies
@@ -4180,7 +4760,37 @@ pub struct KmdEngine {
     pub matmul: MatmulMode,
 }
 
-impl KmdEngine {
+/// The silicon engine: one card's session, owned.
+pub type KmdEngine = CardEngine<SessionBox<tt_kmd::Kmd>>;
+
+/// A session a [`CardEngine`] owns.
+pub struct SessionBox<T: tt_device::Transport>(pub Session<T>);
+
+impl<T: tt_device::Transport> std::ops::Deref for SessionBox<T> {
+    type Target = Session<T>;
+    fn deref(&self) -> &Session<T> {
+        &self.0
+    }
+}
+
+impl<T: tt_device::Transport> std::ops::DerefMut for SessionBox<T> {
+    fn deref_mut(&mut self) -> &mut Session<T> {
+        &mut self.0
+    }
+}
+
+/// What a [`CardEngine`]'s session can do beyond its card: by default nothing (an owned
+/// session); one card of a mesh pair reaches the pair (`crate::mesh_pair`).
+pub trait SessionSlot {
+    /// The two-card mesh this session is one card of, if any.
+    fn mesh_pair(&mut self) -> Option<&mut dyn crate::mesh_pair::PairOps> {
+        None
+    }
+}
+
+impl<T: tt_device::Transport> SessionSlot for SessionBox<T> {}
+
+impl<S> CardEngine<S> {
     /// Consuming builder for a factory, before Serve attaches this engine.
     pub fn with_elementwise_mode(mut self, mode: ElementwiseMode) -> Result<Self, TtError> {
         if let Some(buffers) = self.buffers.take() {
@@ -4194,7 +4804,14 @@ impl KmdEngine {
     }
 }
 
-impl Engine for KmdEngine {
+impl<S, T> Engine for CardEngine<S>
+where
+    T: tt_device::Transport,
+    S: std::ops::DerefMut<Target = Session<T>> + SessionSlot,
+{
+    fn mesh_pair(&mut self) -> Option<&mut dyn crate::mesh_pair::PairOps> {
+        self.session.mesh_pair()
+    }
     fn matmul_mode(&self) -> MatmulMode {
         self.matmul
     }
@@ -4218,7 +4835,7 @@ impl Engine for KmdEngine {
         dims: [usize; 2],
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers.as_mut().ok_or_else(unsupported)?.pool_bf16(
-            &mut self.session,
+            &mut *self.session,
             a,
             windows,
             divisors,
@@ -4227,7 +4844,7 @@ impl Engine for KmdEngine {
     }
     fn upload_bf16(&mut self, bits: &[u16], rows: usize, cols: usize) -> Result<BufferId, TtError> {
         self.buffers.as_mut().ok_or_else(unsupported)?.upload_bf16(
-            &mut self.session,
+            &mut *self.session,
             bits,
             rows,
             cols,
@@ -4237,19 +4854,19 @@ impl Engine for KmdEngine {
         self.buffers
             .as_mut()
             .ok_or_else(unsupported)?
-            .download_bf16(&mut self.session, id)
+            .download_bf16(&mut *self.session, id)
     }
     fn cast_float(&mut self, id: BufferId, bf16: bool) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers
             .as_mut()
             .ok_or_else(unsupported)?
-            .cast_float(&mut self.session, id, bf16)
+            .cast_float(&mut *self.session, id, bf16)
     }
     fn cast_block(&mut self, a: BlockArg, bf16: bool) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers
             .as_mut()
             .ok_or_else(unsupported)?
-            .cast_block(&mut self.session, a, bf16)
+            .cast_block(&mut *self.session, a, bf16)
     }
     fn cast_bfp(
         &mut self,
@@ -4257,10 +4874,12 @@ impl Engine for KmdEngine {
         format: Option<tt_kernels::bfp::BfpFormat>,
         rows: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.buffers
-            .as_mut()
-            .ok_or_else(unsupported)?
-            .cast_bfp(&mut self.session, id, format, rows)
+        self.buffers.as_mut().ok_or_else(unsupported)?.cast_bfp(
+            &mut *self.session,
+            id,
+            format,
+            rows,
+        )
     }
     fn weight_layout(&mut self) -> Result<(usize, bool), TtError> {
         self.session.weight_layout().map_err(TtError::from)
@@ -4278,7 +4897,7 @@ impl Engine for KmdEngine {
         self.buffers
             .as_mut()
             .ok_or_else(unsupported)?
-            .upload_bfp_image(&mut self.session, &image)
+            .upload_bfp_image(&mut *self.session, &image)
     }
     fn cast_bf16_storage(
         &mut self,
@@ -4288,7 +4907,7 @@ impl Engine for KmdEngine {
         self.buffers
             .as_mut()
             .ok_or_else(unsupported)?
-            .cast_bf16_storage(&mut self.session, id, store)
+            .cast_bf16_storage(&mut *self.session, id, store)
     }
     fn matmul(&mut self, a: &[f32], b: &[f32], mkn: [usize; 3]) -> Result<Vec<f32>, TtError> {
         Ok(self
@@ -4300,7 +4919,7 @@ impl Engine for KmdEngine {
     }
     fn upload(&mut self, v: &[f32], rows: usize, cols: usize) -> Result<BufferId, TtError> {
         let b = self.buffers.as_mut().ok_or_else(unsupported)?;
-        b.upload(&mut self.session, v, rows, cols)
+        b.upload(&mut *self.session, v, rows, cols)
     }
     fn metadata(
         &mut self,
@@ -4309,11 +4928,11 @@ impl Engine for KmdEngine {
         elem: Elem,
     ) -> Result<BufferId, TtError> {
         let b = self.buffers.as_mut().ok_or_else(unsupported)?;
-        b.metadata(&mut self.session, bits, dims, elem)
+        b.metadata(&mut *self.session, bits, dims, elem)
     }
     fn download(&mut self, id: BufferId) -> Result<Vec<f32>, TtError> {
         let b = self.buffers.as_mut().ok_or_else(unsupported)?;
-        b.download(&mut self.session, id)
+        b.download(&mut *self.session, id)
     }
     fn upload_bits(
         &mut self,
@@ -4323,15 +4942,29 @@ impl Engine for KmdEngine {
         elem: Elem,
     ) -> Result<BufferId, TtError> {
         let b = self.buffers.as_mut().ok_or_else(unsupported)?;
-        b.upload_bits(&mut self.session, v, rows, cols, elem)
+        b.upload_bits(&mut *self.session, v, rows, cols, elem)
     }
     fn download_bits(&mut self, id: BufferId) -> Result<Vec<u32>, TtError> {
         let b = self.buffers.as_mut().ok_or_else(unsupported)?;
-        b.download_bits(&mut self.session, id)
+        b.download_bits(&mut *self.session, id)
     }
     fn free(&mut self, id: BufferId) {
         if let Some(b) = self.buffers.as_mut() {
-            b.free(&mut self.session, id);
+            b.free(&mut *self.session, id);
+        }
+    }
+    fn place_split(
+        &mut self,
+        id: BufferId,
+        dim: usize,
+        segments: &[(usize, usize)],
+    ) -> Result<(), TtError> {
+        match self.buffers.as_mut() {
+            Some(b) => b.place_split(&mut *self.session, id, dim, segments),
+            None if dim == 0 && crate::tp::row_parallel_halves()? => Err(TtError::unsupported(
+                "TT_ROW_PARALLEL=halves needs resident storage (a weight held as two `K` halves)",
+            )),
+            None => Ok(()),
         }
     }
     fn matmul_dram(
@@ -4343,7 +4976,7 @@ impl Engine for KmdEngine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.matmul(
-            &mut self.session,
+            &mut *self.session,
             a,
             ta,
             b,
@@ -4362,7 +4995,7 @@ impl Engine for KmdEngine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.matmul_as(
-            &mut self.session,
+            &mut *self.session,
             a,
             ta,
             b,
@@ -4383,7 +5016,7 @@ impl Engine for KmdEngine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.matmul(
-            &mut self.session,
+            &mut *self.session,
             a,
             ta,
             b,
@@ -4403,7 +5036,7 @@ impl Engine for KmdEngine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.matmul_batched(
-            &mut self.session,
+            &mut *self.session,
             a,
             b,
             items,
@@ -4422,7 +5055,7 @@ impl Engine for KmdEngine {
         b: Option<BufferId>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.eltwise(&mut self.session, kind, scalar, a, b)
+        bufs.eltwise(&mut *self.session, kind, scalar, a, b)
     }
     fn eltwise_op(
         &mut self,
@@ -4432,7 +5065,7 @@ impl Engine for KmdEngine {
         c: Option<BufferId>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.eltwise_op(&mut self.session, op, a, b, c)
+        bufs.eltwise_op(&mut *self.session, op, a, b, c)
     }
     fn eltwise_blocks(
         &mut self,
@@ -4442,7 +5075,7 @@ impl Engine for KmdEngine {
         c: Option<BlockArg>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.eltwise_blocks(&mut self.session, op, a, b, c)
+        bufs.eltwise_blocks(&mut *self.session, op, a, b, c)
     }
     fn eltwise_op_as(
         &mut self,
@@ -4453,7 +5086,7 @@ impl Engine for KmdEngine {
         bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.eltwise_op_as(&mut self.session, op, a, b, c, bf16.then_some(Elem::BF16))
+        bufs.eltwise_op_as(&mut *self.session, op, a, b, c, bf16.then_some(Elem::BF16))
     }
     fn eltwise_blocks_as(
         &mut self,
@@ -4464,7 +5097,7 @@ impl Engine for KmdEngine {
         bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.eltwise_blocks_as(&mut self.session, op, a, b, c, bf16.then_some(Elem::BF16))
+        bufs.eltwise_blocks_as(&mut *self.session, op, a, b, c, bf16.then_some(Elem::BF16))
     }
     fn rope_blocks(
         &mut self,
@@ -4475,15 +5108,15 @@ impl Engine for KmdEngine {
         bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.rope_blocks(&mut self.session, x, cos, sin, head, bf16)
+        bufs.rope_blocks(&mut *self.session, x, cos, sin, head, bf16)
     }
     fn pow(&mut self, x: BufferId, y: PowArg) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.pow(&mut self.session, x, y)
+        bufs.pow(&mut *self.session, x, y)
     }
     fn sum_rows(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.sum_rows(&mut self.session, a)
+        bufs.sum_rows(&mut *self.session, a)
     }
     fn reduce(
         &mut self,
@@ -4493,11 +5126,21 @@ impl Engine for KmdEngine {
         then: tt_kernels::tensor::ReduceThen,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.reduce(&mut self.session, a, op, axis, then)
+        bufs.reduce(&mut *self.session, a, op, axis, then)
     }
     fn rms(&mut self, a: BufferId, eps: f32) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.rms(&mut self.session, a, eps)
+        bufs.rms(&mut *self.session, a, eps)
+    }
+    fn l2_clip_factor(
+        &mut self,
+        a: BufferId,
+        eps: f32,
+        scale: f32,
+        cap: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.l2_clip_factor(&mut *self.session, a, eps, scale, cap)
     }
     fn softmax_rows(
         &mut self,
@@ -4506,7 +5149,7 @@ impl Engine for KmdEngine {
         scale: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.softmax_rows(&mut self.session, x, mask, scale)
+        bufs.softmax_rows(&mut *self.session, x, mask, scale)
     }
     fn rms_norm(
         &mut self,
@@ -4515,7 +5158,7 @@ impl Engine for KmdEngine {
         eps: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.rms_norm(&mut self.session, a, gamma, eps)
+        bufs.rms_norm(&mut *self.session, a, gamma, eps)
     }
     fn rms_norm_as(
         &mut self,
@@ -4526,21 +5169,29 @@ impl Engine for KmdEngine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         let out = if bf16 { Elem::BF16 } else { Elem::F32 };
-        bufs.rms_norm_as(&mut self.session, a, gamma, eps, out)
-    }
-    fn add_rms_norm(
-        &mut self,
-        a: BufferId,
-        b: BufferId,
-        gamma: Option<BufferId>,
-        eps: f32,
-    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
-        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.add_rms_norm(&mut self.session, a, b, gamma, eps)
+        bufs.rms_norm_as(&mut *self.session, a, gamma, eps, out)
     }
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.argmax_row(&mut self.session, a)
+        bufs.argmax_row(&mut *self.session, a)
+    }
+    fn top_k_ids(&mut self, a: BufferId, k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.top_k_ids(&mut *self.session, a, k)
+    }
+    fn matmul_routed(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        ids: BufferId,
+        row_k: [usize; 2],
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.matmul_routed(&mut *self.session, a, b, ids, row_k, block, mode, f)
     }
     fn scan(
         &mut self,
@@ -4550,7 +5201,7 @@ impl Engine for KmdEngine {
         self.buffers
             .as_mut()
             .ok_or_else(unsupported)?
-            .scan(&mut self.session, a, op)
+            .scan(&mut *self.session, a, op)
     }
     fn slice_rows(
         &mut self,
@@ -4570,7 +5221,7 @@ impl Engine for KmdEngine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.matmul_batched(
-            &mut self.session,
+            &mut *self.session,
             a,
             b,
             items,
@@ -4594,7 +5245,7 @@ impl Engine for KmdEngine {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.matmul_batched(
-            &mut self.session,
+            &mut *self.session,
             a,
             b,
             items,
@@ -4609,19 +5260,23 @@ impl Engine for KmdEngine {
         &mut self,
         buffers: [BufferId; 4],
         items: &[tt_kernels::attention::Item],
+        place: tt_kernels::attention::Placement,
         dims: [usize; 4],
         scale: f32,
+        sinks: Option<[BufferId; 2]>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
         bufs.attention_rows(
-            &mut self.session,
+            &mut *self.session,
             buffers,
             items,
+            place,
             dims,
             scale,
             self.route,
             self.fidelity,
             self.budget,
+            sinks,
         )
     }
     fn copy_blocks(
@@ -4631,7 +5286,7 @@ impl Engine for KmdEngine {
         dims: [usize; 2],
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.copy_blocks(&mut self.session, a, moves, dims)
+        bufs.copy_blocks(&mut *self.session, a, moves, dims)
     }
     fn repack(
         &mut self,
@@ -4640,7 +5295,7 @@ impl Engine for KmdEngine {
         dims: [usize; 2],
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.repack(&mut self.session, a, sources, dims)
+        bufs.repack(&mut *self.session, a, sources, dims)
     }
     fn zeros_dram(
         &mut self,
@@ -4651,7 +5306,7 @@ impl Engine for KmdEngine {
         self.buffers
             .as_mut()
             .ok_or_else(unsupported)?
-            .zeros(&mut self.session, dims, elem, bf16)
+            .zeros(&mut *self.session, dims, elem, bf16)
     }
     fn gather_indexed(
         &mut self,
@@ -4661,7 +5316,7 @@ impl Engine for KmdEngine {
         self.buffers
             .as_mut()
             .ok_or_else(unsupported)?
-            .gather_indexed(&mut self.session, input, indices)
+            .gather_indexed(&mut *self.session, input, indices)
     }
     fn select_rows(
         &mut self,
@@ -4669,7 +5324,7 @@ impl Engine for KmdEngine {
         indices: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers.as_mut().ok_or_else(unsupported)?.select_rows(
-            &mut self.session,
+            &mut *self.session,
             table,
             indices,
         )
@@ -4681,7 +5336,7 @@ impl Engine for KmdEngine {
         zero_row: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers.as_mut().ok_or_else(unsupported)?.select_taps(
-            &mut self.session,
+            &mut *self.session,
             table,
             indices,
             zero_row,
@@ -4694,7 +5349,16 @@ impl Engine for KmdEngine {
         dims: [usize; 2],
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.repack_many(&mut self.session, inputs, sources, dims)
+        bufs.repack_many(&mut *self.session, inputs, sources, dims)
+    }
+    fn fold_row(
+        &mut self,
+        a: BufferId,
+        dims: [usize; 2],
+        fill: u32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
+        bufs.fold_row(&mut *self.session, a, dims, fill)
     }
     fn gather_rows(
         &mut self,
@@ -4703,7 +5367,7 @@ impl Engine for KmdEngine {
         cols: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.gather_rows(&mut self.session, sources, rows, cols)
+        bufs.gather_rows(&mut *self.session, sources, rows, cols)
     }
     fn rows_add(
         &mut self,
@@ -4712,7 +5376,7 @@ impl Engine for KmdEngine {
         value: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.rows_add(&mut self.session, t, indices, value)
+        bufs.rows_add(&mut *self.session, t, indices, value)
     }
     fn select_add_rows(
         &mut self,
@@ -4721,7 +5385,7 @@ impl Engine for KmdEngine {
         value: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.select_add_rows(&mut self.session, t, indices, value)
+        bufs.select_add_rows(&mut *self.session, t, indices, value)
     }
     fn pick_columns(
         &mut self,
@@ -4729,7 +5393,7 @@ impl Engine for KmdEngine {
         indices: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.pick_columns(&mut self.session, input, indices)
+        bufs.pick_columns(&mut *self.session, input, indices)
     }
     fn assign_rows(
         &mut self,
@@ -4738,7 +5402,7 @@ impl Engine for KmdEngine {
         rows: &[(usize, usize)],
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.assign_rows(&mut self.session, t, value, rows)
+        bufs.assign_rows(&mut *self.session, t, value, rows)
     }
     fn scatter_rows(
         &mut self,
@@ -4748,7 +5412,10 @@ impl Engine for KmdEngine {
         column: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.scatter_rows(&mut self.session, table, indices, values, column)
+        bufs.scatter_rows(&mut *self.session, table, indices, values, column)
+    }
+    fn capture_failed(&mut self) -> bool {
+        self.session.capture_failed()
     }
     fn scatter_rows_into(
         &mut self,
@@ -4758,30 +5425,30 @@ impl Engine for KmdEngine {
         column: bool,
     ) -> Result<(), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.scatter_rows_into(&mut self.session, table, indices, values, column)
+        bufs.scatter_rows_into(&mut *self.session, table, indices, values, column)
     }
     fn device_traffic(&mut self) -> Option<tt_device::Traffic> {
         Some(self.session.device().traffic())
     }
     fn begin_trace(&mut self) -> Result<(), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.begin_trace(&mut self.session)
+        bufs.begin_trace(&mut *self.session)
     }
     fn end_trace(&mut self) -> Result<u64, TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.end_trace(&mut self.session)
+        bufs.end_trace(&mut *self.session)
     }
     fn begin_trace_planned(&mut self, key: u64) -> Result<bool, TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.begin_trace_planned(&mut self.session, key)
+        bufs.begin_trace_planned(&mut *self.session, key)
     }
     fn begin_trace_cached(&mut self, key: u64) -> Result<bool, TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.begin_trace_cached(&mut self.session, key)
+        bufs.begin_trace_cached(&mut *self.session, key)
     }
     fn begin_trace_plan_pass(&mut self) -> Result<(), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.begin_trace_plan_pass(&mut self.session)
+        bufs.begin_trace_plan_pass(&mut *self.session)
     }
     fn set_residency(&mut self, bytes: u64) -> Result<(), TtError> {
         self.session.set_residency(bytes);
@@ -4810,6 +5477,9 @@ impl Engine for KmdEngine {
     fn has_pending_plan(&mut self) -> Result<bool, TtError> {
         Ok(self.session.has_pending_plan())
     }
+    fn clear_unprotected_programs(&mut self) -> Result<(), TtError> {
+        Ok(self.session.clear_unprotected_programs()?)
+    }
     fn run_trace(
         &mut self,
         trace: u64,
@@ -4818,11 +5488,11 @@ impl Engine for KmdEngine {
         output: BufferId,
     ) -> Result<TraceRun, TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.run_trace(&mut self.session, trace, input, values, output)
+        bufs.run_trace(&mut *self.session, trace, input, values, output)
     }
     fn release_trace(&mut self, trace: u64) {
         if let Some(b) = self.buffers.as_mut() {
-            b.release_trace(&mut self.session, trace);
+            b.release_trace(&mut *self.session, trace);
         }
     }
     fn set_op_label(&mut self, label: &'static str) {
@@ -4830,14 +5500,14 @@ impl Engine for KmdEngine {
     }
     fn trace_ops(&mut self, trace: u64) -> Result<Vec<tt_kernels::trace::OpRecord>, TtError> {
         let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
-        bufs.trace_ops(&self.session, trace)
+        bufs.trace_ops(&*self.session, trace)
     }
     fn trace_footprint(
         &mut self,
         trace: u64,
     ) -> Result<Vec<Option<tt_kernels::trace::UnitFootprint>>, TtError> {
         let bufs = self.buffers.as_ref().ok_or_else(unsupported)?;
-        bufs.trace_footprint(&self.session, trace)
+        bufs.trace_footprint(&*self.session, trace)
     }
     fn set_trace_name(&mut self, trace: u64, name: String) {
         if let Some(b) = self.buffers.as_mut() {
@@ -4849,11 +5519,11 @@ impl Engine for KmdEngine {
         options: Option<tt_kernels::profile_mode::ProfileOptions>,
     ) -> Result<Option<crate::profile::Profile>, TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.profile_mode(&mut self.session, options)
+        bufs.profile_mode(&mut *self.session, options)
     }
     fn profile_report(&mut self) -> Result<Option<crate::profile::Profile>, TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.profile_report(&mut self.session)
+        bufs.profile_report(&mut *self.session)
     }
     fn set_profile_buffer(&mut self, bytes: Option<u64>) -> Result<(), TtError> {
         self.session
@@ -4902,11 +5572,11 @@ impl Engine for KmdEngine {
         outputs: &[(BufferId, OutputKind)],
     ) -> Result<(GenericTraceRun, tt_kernels::profile::DeviceProfile), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.profile_generic_trace(&mut self.session, trace, inputs, outputs)
+        bufs.profile_generic_trace(&mut *self.session, trace, inputs, outputs)
     }
     fn copy_into(&mut self, src: BufferId, dst: BufferId) -> Result<(), TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.copy_into(&mut self.session, src, dst)
+        bufs.copy_into(&mut *self.session, src, dst)
     }
     fn run_generic_trace(
         &mut self,
@@ -4915,7 +5585,7 @@ impl Engine for KmdEngine {
         outputs: &[(BufferId, OutputKind)],
     ) -> Result<GenericTraceRun, TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.run_generic_trace(&mut self.session, trace, inputs, outputs)
+        bufs.run_generic_trace(&mut *self.session, trace, inputs, outputs)
     }
 
     fn sort_planes(
@@ -4924,7 +5594,7 @@ impl Engine for KmdEngine {
         spec: tt_kernels::sfpu::sort::Spec,
     ) -> Result<SortedBuffers, TtError> {
         let bufs = self.buffers.as_mut().ok_or_else(unsupported)?;
-        bufs.sort_planes(&mut self.session, a, spec)
+        bufs.sort_planes(&mut *self.session, a, spec)
     }
 
     fn random_dram(
@@ -4936,14 +5606,14 @@ impl Engine for KmdEngine {
         self.buffers
             .as_mut()
             .ok_or_else(unsupported)?
-            .random(&mut self.session, dims, draw, base)
+            .random(&mut *self.session, dims, draw, base)
     }
 
     fn cast_f16(&mut self, id: BufferId, to_f16: bool) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers
             .as_mut()
             .ok_or_else(unsupported)?
-            .cast_f16(&mut self.session, id, to_f16)
+            .cast_f16(&mut *self.session, id, to_f16)
     }
 }
 
@@ -5011,10 +5681,66 @@ pub(crate) fn write_generation(id: BufferId) -> u64 {
         .unwrap_or(0)
 }
 
+/// `table` with `values`' row `i` written at its row `indices[i]` (an `[n, 1]` I32 column), in
+/// place (`Session::scatter_rows_into`), by the owner of a traced set's state outside any capture
+/// (`trace::SharedStateTraces::write_state_block`, a block of rows that is not whole tile rows).
+/// The state's handles stay valid, as after [`copy_into`]: no write generation is bumped, and
+/// what the host kept from `table` is dropped ([`written_in_place`]).
+pub(crate) fn write_state_rows(
+    device: TtDevice,
+    table: BufferId,
+    indices: BufferId,
+    values: BlockArg,
+) -> Result<(), TtError> {
+    written_in_place(table);
+    run(device, move |engine, ids| {
+        ids.healthy()?;
+        let values = BlockArg {
+            id: ids.get(values.id)?,
+            ..values
+        };
+        engine.scatter_rows_into(ids.get(table)?, ids.get(indices)?, values, true)
+    })
+}
+
 /// `table` with `values`' row `i` written at its row `indices[i]`, in place
 /// (`Session::scatter_rows_into`), for a buffer the open capture owns as its state
 /// ([`donate`]). Returns the generation of `table`'s contents after the write: handles made
 /// before it are refused from then on ([`crate::tensor::DramRef::current`]).
+/// [`Engine::place_split`] for buffer `id`, waited for.
+pub(crate) fn place_split(
+    device: TtDevice,
+    id: BufferId,
+    dim: usize,
+    segments: Vec<(usize, usize)>,
+) -> Result<(), TtError> {
+    try_run(device, move |engine, ids| {
+        ids.healthy()?;
+        engine.place_split(ids.get(id)?, dim, &segments)
+    })?
+}
+
+/// [`Engine::place_experts`] for buffer `id`, waited for.
+pub(crate) fn place_experts(
+    device: TtDevice,
+    id: BufferId,
+    dim: usize,
+    experts: usize,
+) -> Result<(), TtError> {
+    try_run(device, move |engine, ids| {
+        ids.healthy()?;
+        engine.place_experts(ids.get(id)?, dim, experts)
+    })?
+}
+
+/// [`Engine::place_heads`] for buffer `id`, waited for.
+pub(crate) fn place_heads(device: TtDevice, id: BufferId, unit: usize) -> Result<(), TtError> {
+    try_run(device, move |engine, ids| {
+        ids.healthy()?;
+        engine.place_heads(ids.get(id)?, unit)
+    })?
+}
+
 pub(crate) fn scatter_rows_into(
     device: TtDevice,
     table: BufferId,
@@ -5028,6 +5754,13 @@ pub(crate) fn scatter_rows_into(
         )));
     }
     run(device, move |engine, ids| {
+        // An op that failed inside this capture has the capture refused at its end, keeping
+        // nothing; a refusal for scattered programs is taken again
+        // (`TracedInference::capture_pass_packed`). The write is skipped: failing here failed
+        // the step's own op, a panic past that refusal (Inkling's toy, run `1795988740`).
+        if engine.capture_failed() {
+            return Ok(());
+        }
         ids.healthy()?;
         let values = BlockArg {
             id: ids.get(values.id)?,
@@ -5138,6 +5871,72 @@ fn refuse_retired_settings(get: impl Fn(&str) -> Option<String>) -> Result<(), T
 
 /// A factory that opens `/dev/tenstorrent/{device.chip}` as a [`Session`] computing on
 /// `tile` through `route` at `fidelity`, with an immutable arithmetic selection.
+/// A card's session as every engine on silicon runs it: the environment's settings applied
+/// (`TT_PIPELINE`, `TT_SPREAD`, `TT_HOST_DMA`, `TT_TILIZE`; retired ones refused by name).
+pub(crate) fn configure_session<T: tt_device::Transport>(
+    session: &mut Session<T>,
+) -> Result<(), TtError> {
+    // `TT_ELTWISE` once chose between the SFPU and the data mover's FP32
+    // unit; the mover does no arithmetic now. Refused rather than ignored,
+    // so a script that still sets it learns why it no longer does anything.
+    if let Ok(v) = std::env::var("TT_ELTWISE") {
+        return Err(TtError::Device(format!(
+            "TT_ELTWISE={v}: element-wise ops always run on the SFPU now; unset it"
+        )));
+    }
+    // `TT_PIPELINE=0`: matmuls, element-wise ops and reductions run their
+    // blocks and runs one after another rather than overlapping one's
+    // moves with the next one's compute (`Session::set_pipeline`); the
+    // bits are the same either way.
+    match std::env::var("TT_PIPELINE").as_deref() {
+        Err(_) | Ok("1") => {}
+        Ok("0") => session.set_pipeline(false),
+        Ok(v) => return Err(TtError::Device(format!("TT_PIPELINE={v}: expected 0 or 1"))),
+    }
+    // How many of the session's tiles each op runs on (`Session::set_spread`). By default
+    // an eager op one tile for each 64 of its work, at least 4 ([`EAGER_SPREAD`]), and a
+    // captured op every tile (`Session::set_capture_spread`): a fresh op pays the host for
+    // each tile it runs on, a replayed one does not. `TT_SPREAD` sets both: `all`, a count,
+    // or `work:<share>[:<min>]` (`min` 1 if not given). The bits are the same.
+    session.set_spread(EAGER_SPREAD);
+    session.set_capture_spread(Some(tt_kernels::session::Spread::All));
+    if let Ok(v) = std::env::var("TT_SPREAD") {
+        match parse_spread(&v) {
+            Some(spread) => {
+                session.set_spread(spread);
+                session.set_capture_spread(None);
+            }
+            None => {
+                return Err(TtError::Device(format!(
+                    "TT_SPREAD={v}: expected `all`, a tile count, or `work:<share>[:<min>]`"
+                )))
+            }
+        }
+    }
+    // `TT_HOST_DMA=0`: tensors cross PCIe by the host's own stores and
+    // loads through a BAR, not the card's DMA through pinned host memory
+    // (`Session::set_host_dma`).
+    match std::env::var("TT_HOST_DMA").as_deref() {
+        Err(_) | Ok("1") => {}
+        Ok("0") => session.set_host_dma(false),
+        Ok(v) => return Err(TtError::Device(format!("TT_HOST_DMA={v}: expected 0 or 1"))),
+    }
+    // `TT_TILIZE=card`: tensors take the tile layout on the card's movers
+    // rather than the host's cores (`Session::set_tilize`); `host`, the
+    // default, is faster on every size card 0 measured.
+    match std::env::var("TT_TILIZE").as_deref() {
+        Err(_) | Ok("host") => {}
+        Ok("card") => session.set_tilize(tt_kernels::session::Tilize::Card),
+        Ok(v) => {
+            return Err(TtError::Device(format!(
+                "TT_TILIZE={v}: expected host or card"
+            )))
+        }
+    }
+    refuse_retired_settings(|variable| std::env::var(variable).ok())?;
+    Ok(())
+}
+
 pub(crate) fn kmd_engine_with_elementwise(
     device: TtDevice,
     tile: TileChoice,
@@ -5154,64 +5953,7 @@ pub(crate) fn kmd_engine_with_elementwise(
         session
             .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .map_err(TtError::from)?;
-        // `TT_ELTWISE` once chose between the SFPU and the data mover's FP32
-        // unit; the mover does no arithmetic now. Refused rather than ignored,
-        // so a script that still sets it learns why it no longer does anything.
-        if let Ok(v) = std::env::var("TT_ELTWISE") {
-            return Err(TtError::Device(format!(
-                "TT_ELTWISE={v}: element-wise ops always run on the SFPU now; unset it"
-            )));
-        }
-        // `TT_PIPELINE=0`: matmuls, element-wise ops and reductions run their
-        // blocks and runs one after another rather than overlapping one's
-        // moves with the next one's compute (`Session::set_pipeline`); the
-        // bits are the same either way.
-        match std::env::var("TT_PIPELINE").as_deref() {
-            Err(_) | Ok("1") => {}
-            Ok("0") => session.set_pipeline(false),
-            Ok(v) => return Err(TtError::Device(format!("TT_PIPELINE={v}: expected 0 or 1"))),
-        }
-        // How many of the session's tiles each op runs on (`Session::set_spread`). By default
-        // an eager op one tile for each 64 of its work, at least 4 ([`EAGER_SPREAD`]), and a
-        // captured op every tile (`Session::set_capture_spread`): a fresh op pays the host for
-        // each tile it runs on, a replayed one does not. `TT_SPREAD` sets both: `all`, a count,
-        // or `work:<share>[:<min>]` (`min` 1 if not given). The bits are the same.
-        session.set_spread(EAGER_SPREAD);
-        session.set_capture_spread(Some(tt_kernels::session::Spread::All));
-        if let Ok(v) = std::env::var("TT_SPREAD") {
-            match parse_spread(&v) {
-                Some(spread) => {
-                    session.set_spread(spread);
-                    session.set_capture_spread(None);
-                }
-                None => {
-                    return Err(TtError::Device(format!(
-                        "TT_SPREAD={v}: expected `all`, a tile count, or `work:<share>[:<min>]`"
-                    )))
-                }
-            }
-        }
-        // `TT_HOST_DMA=0`: tensors cross PCIe by the host's own stores and
-        // loads through a BAR, not the card's DMA through pinned host memory
-        // (`Session::set_host_dma`).
-        match std::env::var("TT_HOST_DMA").as_deref() {
-            Err(_) | Ok("1") => {}
-            Ok("0") => session.set_host_dma(false),
-            Ok(v) => return Err(TtError::Device(format!("TT_HOST_DMA={v}: expected 0 or 1"))),
-        }
-        // `TT_TILIZE=card`: tensors take the tile layout on the card's movers
-        // rather than the host's cores (`Session::set_tilize`); `host`, the
-        // default, is faster on every size card 0 measured.
-        match std::env::var("TT_TILIZE").as_deref() {
-            Err(_) | Ok("host") => {}
-            Ok("card") => session.set_tilize(tt_kernels::session::Tilize::Card),
-            Ok(v) => {
-                return Err(TtError::Device(format!(
-                    "TT_TILIZE={v}: expected host or card"
-                )))
-            }
-        }
-        refuse_retired_settings(|variable| std::env::var(variable).ok())?;
+        configure_session(&mut session)?;
         // `TT_PROFILE=<path>`: a device-side profile of everything this
         // attachment runs, written as Chrome trace JSON when it detaches
         // (`tt_kernels::profile`). `{chip}` in the path becomes the card.
@@ -5233,7 +5975,7 @@ pub(crate) fn kmd_engine_with_elementwise(
                 .map_err(|e| TtError::Device(format!("TT_PROFILE: {e}")))?;
         }
         let mut engine = KmdEngine {
-            session,
+            session: SessionBox(session),
             route,
             fidelity,
             budget: 400_000,
@@ -5607,6 +6349,16 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         let bufs = &mut self.buffers;
         bufs.rms(self.fabric.chips[0].session(), a, eps)
     }
+    fn l2_clip_factor(
+        &mut self,
+        a: BufferId,
+        eps: f32,
+        scale: f32,
+        cap: f32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.l2_clip_factor(self.fabric.chips[0].session(), a, eps, scale, cap)
+    }
     fn softmax_rows(
         &mut self,
         x: BufferId,
@@ -5625,19 +6377,36 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
         let bufs = &mut self.buffers;
         bufs.rms_norm(self.fabric.chips[0].session(), a, gamma, eps)
     }
-    fn add_rms_norm(
-        &mut self,
-        a: BufferId,
-        b: BufferId,
-        gamma: Option<BufferId>,
-        eps: f32,
-    ) -> Result<[(BufferId, [usize; 2]); 2], TtError> {
-        let bufs = &mut self.buffers;
-        bufs.add_rms_norm(self.fabric.chips[0].session(), a, b, gamma, eps)
-    }
     fn argmax_row(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
         bufs.argmax_row(self.fabric.chips[0].session(), a)
+    }
+    fn top_k_ids(&mut self, a: BufferId, k: usize) -> Result<(BufferId, [usize; 2]), TtError> {
+        let bufs = &mut self.buffers;
+        bufs.top_k_ids(self.fabric.chips[0].session(), a, k)
+    }
+    fn matmul_routed(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        ids: BufferId,
+        row_k: [usize; 2],
+        block: usize,
+        mode: tt_kernels::tensor::Routed,
+        fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity);
+        let bufs = &mut self.buffers;
+        bufs.matmul_routed(
+            self.fabric.chips[0].session(),
+            a,
+            b,
+            ids,
+            row_k,
+            block,
+            mode,
+            f,
+        )
     }
     fn scan(
         &mut self,
@@ -5795,6 +6564,16 @@ impl<T: tt_device::Transport> Engine for MeshEngine<T> {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers
             .repack_many(self.fabric.chips[0].session(), inputs, sources, dims)
+    }
+
+    fn fold_row(
+        &mut self,
+        a: BufferId,
+        dims: [usize; 2],
+        fill: u32,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.buffers
+            .fold_row(self.fabric.chips[0].session(), a, dims, fill)
     }
 
     fn gather_rows(
@@ -6010,7 +6789,8 @@ pub(crate) fn kmd_mesh_engine(
                 )));
             }
             let tile = s.tile();
-            let relay = tensix_isa::noc::NocCoord::new(relay.0, relay.1).expect("a Tensix coordinate");
+            let relay =
+                tensix_isa::noc::NocCoord::new(relay.0, relay.1).expect("a Tensix coordinate");
             chips.push(Chip::new(s.into_device(), tile, relay).map_err(TtError::from)?);
         }
         let mut links = Vec::new();
@@ -6047,6 +6827,28 @@ pub(crate) fn kmd_mesh_engine(
 #[cfg(test)]
 mod tests {
     use super::refuse_retired_settings;
+
+    /// A refused capture's failures are forgotten back to what the attachment had before it,
+    /// not further: an earlier failure stays.
+    #[test]
+    fn a_refused_capture_s_failures_are_forgotten_and_no_earlier_one() {
+        use super::*;
+        let fail = |what: &str| Arc::new(TtError::Device(what.into()));
+        let mut ids = Ids::default();
+        let before = ids.first_failure();
+        ids.failed = Some(fail("argmax refused"));
+        assert!(ids.healthy().is_err());
+        ids.forget_failures_since(before);
+        assert!(ids.healthy().is_ok());
+
+        ids.failed = Some(fail("an earlier op"));
+        let before = ids.first_failure();
+        ids.forget_failures_since(before);
+        let Err(TtError::EarlierFailure(why)) = ids.healthy() else {
+            panic!("the earlier failure was forgotten");
+        };
+        assert_eq!(why.to_string(), "an earlier op");
+    }
 
     #[test]
     fn arithmetic_mode_is_an_attachment_snapshot_without_per_op_server_queries() {

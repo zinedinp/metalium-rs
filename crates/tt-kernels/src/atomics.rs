@@ -41,9 +41,6 @@ use crate::l1::{Buf, Plan, Requirements};
 use crate::runtime::{word_bytes, RoleImages, SemaphoreInit};
 use std::ops::Range;
 use std::time::{Duration, Instant};
-use tt_device::core_control::{WaitError, CYCLES_PER_POLL};
-use tt_device::tlb::WindowKind;
-use tt_device::{Device, Transport, TransportError};
 use tensix_isa::backend::{self, Before};
 use tensix_isa::isa::Instruction;
 use tensix_isa::mailbox::guard::{self, Guard, PollMode};
@@ -53,6 +50,9 @@ use tensix_isa::noc::{NocCoord, NocId};
 use tensix_isa::scalar::atomic::{self as atomic, AtomicError, Region16};
 use tensix_isa::scalar::{self, OffsetHalf, OffsetIncrement, TransferWidth};
 use tensix_isa::sync::{self, Semaphore};
+use tt_device::core_control::{WaitError, CYCLES_PER_POLL};
+use tt_device::tlb::WindowKind;
+use tt_device::{Device, Transport, TransportError};
 
 /// Why a guarded run could not be built or did not finish.
 #[derive(Debug)]

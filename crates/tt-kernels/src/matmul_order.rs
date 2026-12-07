@@ -214,8 +214,8 @@ impl Machine {
                 }
             }
             "PACR_BH" => {
-                let offset =
-                    self.cfg(tensix_isa::cfg::generated::global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset);
+                let offset = self
+                    .cfg(tensix_isa::cfg::generated::global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset);
                 let mask = op(i, "ReadIntfSel");
                 for k in 0..4 {
                     if mask >> k & 1 == 1 {

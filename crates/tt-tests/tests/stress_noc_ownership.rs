@@ -22,10 +22,10 @@
 
 use std::time::{Duration, Instant};
 
-use tt_device::tlb::WindowKind;
 use tensix_isa::dm::{self, op, Mover};
 use tensix_isa::noc::niu::Niu;
 use tensix_isa::noc::Noc0;
+use tt_device::tlb::WindowKind;
 use tt_kernels::dm::{DataMover, WriteNoc};
 use tt_tests::harness::{in_device, tensix_grid, tile};
 

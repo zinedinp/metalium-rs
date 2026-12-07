@@ -4,7 +4,7 @@
 // Protocol and layout are `tensix_isa::dm`, which the host shares.
 
 use tt_firmware::{l1_read32, l1_write32, mailbox_word, noc, publish};
-use tensix_isa::dm::{self, encoded, op, record, Descriptor, Entry, Transform};
+use tensix_isa::dm::{self, op, record, Descriptor, Entry, Transform};
 use tensix_isa::mailbox::role::Mailbox;
 use tensix_isa::mailbox::{offset, status};
 use tensix_isa::noc::niu::{Command, DramMove, Niu, TxnId};
@@ -428,6 +428,7 @@ fn issue_write(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
 #[inline(never)]
 fn issue_l1_write(me: (u8, u8), at: (u8, u8), to: u32, from: u32, len: u32) -> Result<(), u32> {
     use tensix_isa::noc::niu::Endpoint;
+    ethernet_on_noc1(at)?;
     let w = *writes();
     let (niu, me) = match w.niu {
         Niu::Noc1 => (Niu::Noc1, w.me1),
@@ -445,6 +446,22 @@ fn issue_l1_write(me: (u8, u8), at: (u8, u8), to: u32, from: u32, len: u32) -> R
     noc::issue(niu, &cmd, me, TXN).map_err(|_| dm::error::ALIGNMENT)
 }
 
+/// An Ethernet tile (its translated coordinate, which the decode admits only
+/// into its ring) is written and credited by NC alone, on NoC #1 alone, with
+/// its writes not alternating: E1 issues on NoC #1, and base firmware on E0
+/// uses NoC #0 (`docs/proposals/zero-copy.md` Z0 d). Anything else is
+/// [`dm::error::DIRECTION`], before any request.
+#[inline(always)]
+fn ethernet_on_noc1(at: (u8, u8)) -> Result<(), u32> {
+    if tensix_isa::noc::grid::is_ethernet_translated(at.0, at.1) {
+        let w = *writes();
+        if !IS_NC || w.niu != Niu::Noc1 || w.alternate {
+            return Err(dm::error::DIRECTION);
+        }
+    }
+    Ok(())
+}
+
 /// [`op::CREDIT`]: once every request this mover has issued under its own ID has completed (a
 /// multicast run is already counted: it ends before any other entry), one full-width atomic
 /// increment of the word at `addr` in the L1 of `at`, then a wait for its response. A write
@@ -455,6 +472,7 @@ fn issue_l1_write(me: (u8, u8), at: (u8, u8), to: u32, from: u32, len: u32) -> R
 #[inline(never)]
 fn credit(me: (u8, u8), at: (u8, u8), addr: u32, value: u32) -> Result<(), u32> {
     use tensix_isa::noc::niu::Endpoint;
+    ethernet_on_noc1(at)?;
     noc::wait(TXN);
     publish();
     let (niu, me) = match (IS_NC, writes().niu) {
@@ -475,8 +493,10 @@ fn credit(me: (u8, u8), at: (u8, u8), addr: u32, value: u32) -> Result<(), u32> 
     Ok(())
 }
 
-/// [`op::WRITE_L1_MCAST`], NC's: once its earlier writes have landed, one multicast of `len` bytes
-/// at `from` to `to` in every tile of `start..=end` through NoC #1, then its acknowledgements
+/// [`op::WRITE_L1_MCAST`], NC's: once its earlier writes have landed, the multicast of `len` bytes
+/// at `from` to `to` in every tile of `start..=end` through NoC #1, as requests of at most
+/// `MAX_REQUEST_BYTES` issued back to back (`dm::MCAST_LEN_MAX` an entry: a strip's whole range is
+/// decoded and checked once, not a request at a time), then their acknowledgements
 /// counted on that NIU's write-ack counter, which nothing else then moves (B never writes through
 /// NoC #1). Refused through NoC #0, whose counter B's barrier release moves, and for a rectangle
 /// holding this tile. One of a run ([`dm::MCAST_RUN_ACKS`]) adds its acknowledgements to the run's
@@ -504,16 +524,32 @@ fn multicast_l1(
     if (start.0..=end.0).contains(&me.0) && (start.1..=end.1).contains(&me.1) {
         return Err(dm::error::RANGE);
     }
-    let regs = registers_to(from, to, len, corners_hi(start, end, Niu::Noc1), w.me1, MCAST_TXN)
-        .map_err(|_| dm::error::ALIGNMENT)?;
+    let hi = corners_hi(start, end, Niu::Noc1);
+    let max = tensix_isa::noc::niu::MAX_REQUEST_BYTES;
+    // Every request's registers are checked before the first goes out, so a refusal leaves
+    // nothing half sent.
+    let mut off = 0;
+    while off < len {
+        let piece = (len - off).min(max);
+        registers_to(from + off, to + off, piece, hi, w.me1, MCAST_TXN)
+            .map_err(|_| dm::error::ALIGNMENT)?;
+        off += piece;
+    }
     let acks = (end.0 - start.0 + 1) as u32 * (end.1 - start.1 + 1) as u32;
     let r = mcast_run();
     if r.acks == 0 {
         noc::wait(TXN);
         r.before = noc::wr_acks_on(Niu::Noc1);
     }
-    noc::issue_multicast_on(Niu::Noc1, &regs);
-    r.acks += acks;
+    let mut off = 0;
+    while off < len {
+        let piece = (len - off).min(max);
+        if let Ok(regs) = registers_to(from + off, to + off, piece, hi, w.me1, MCAST_TXN) {
+            noc::issue_multicast_on(Niu::Noc1, &regs);
+            r.acks += acks;
+        }
+        off += piece;
+    }
     if !run {
         settle_multicasts();
     }
@@ -560,7 +596,12 @@ struct PlannedReads {
     usable: u32,
     txn: TxnId,
     plan: dm::ReadPlan,
+    /// The chip's endpoints, read in place in local data RAM ([`read_table`]).
+    table: &'static dm::ReadTable,
     batch: Option<noc::ReadBatch>,
+    /// What a `profile` image's gather probe skips (`dm::PROBE_GATHER`): only there.
+    #[cfg(feature = "profile")]
+    probe: u32,
 }
 
 impl PlannedReads {
@@ -585,6 +626,84 @@ impl PlannedReads {
     }
 }
 
+#[cfg(feature = "profile")]
+impl PlannedReads {
+    /// A tile read under the gather probe (`dm::PROBE_GATHER`, a `profile` image's): its request
+    /// made without the checks, or made and not issued, or neither. Out of line, so the probe
+    /// moves nothing in the path it measures.
+    #[cold]
+    #[inline(never)]
+    fn probed(&mut self, channel: u32, port: u32, offset: u32, to: u32, len: u32) -> Result<(), u32> {
+        use dm::probe_gather::{SKIP_CHECKS, SKIP_ISSUE, SKIP_REQUEST};
+        if self.probe & SKIP_REQUEST != 0 {
+            return Ok(());
+        }
+        let r = if self.probe & SKIP_CHECKS != 0 {
+            self.plan.read_unchecked(channel, port, offset, to, len)
+        } else {
+            self.plan.read(channel, port, offset, to, len)?
+        };
+        match r {
+            Some(r) if self.probe & SKIP_ISSUE == 0 => self.issue(r),
+            Some(_) => {}
+            None => return Err(dm::error::RANGE),
+        }
+        Ok(())
+    }
+}
+
+/// B's read endpoints ([`dm::ReadTable`], the chip's alone, whatever the tile or read ID): made
+/// in [`firmware_main`] for the chip's usable channels and read in place by every record's tile
+/// reads ([`read_table`]). In local data RAM: B has no data cache, and a table kept in L1 and
+/// copied into each record's sink cost Inkling 2 Mini's decode step 0.4 ms (2026-11-28,
+/// `docs/learnings/performance-log.md`).
+#[link_section = ".local"]
+static mut READ_TABLE: dm::ReadTable = dm::ReadTable::EMPTY;
+
+/// The read table for `usable` ([`READ_TABLE`]): one word compared, and remade only for other
+/// channels than it was made for (never, after [`firmware_main`]'s).
+#[inline(always)]
+fn read_table(usable: u32) -> &'static dm::ReadTable {
+    // SAFETY: B's own single-threaded state; nothing else holds it across this call.
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(READ_TABLE) };
+    if table.usable() != usable {
+        remake_read_table(table, usable);
+    }
+    table
+}
+
+#[cold]
+#[inline(never)]
+fn remake_read_table(table: &mut dm::ReadTable, usable: u32) {
+    *table = dm::ReadTable::new(usable);
+}
+
+/// A gather row's whole tiles ([`record::Sink::row`]) as RISCV B reads them: one small function,
+/// its state in registers, each tile's request made from the read table and issued, the read
+/// path chosen once. The same reads in the same order, refused where the per-tile path refuses.
+#[inline(never)]
+fn planned_row(
+    sink: &mut PlannedReads,
+    cursor: &mut record::Cursor<'_>,
+    count: u32,
+    port0: u32,
+    to: u32,
+    len: u32,
+) -> Result<(), u32> {
+    const PORTS: u32 = tensix_isa::dram::PORTS as u32;
+    let mut port = port0 % PORTS;
+    for k in 0..count {
+        let (ch, off) = cursor.next_with_slot(len as u64)?;
+        let at = to + k * len;
+        match sink.plan.read_from(sink.table, ch, port, off, at, len)? {
+            Some(r) => sink.issue(r),
+            None => record::Sink::entry(sink, [op::READ, ch, port, off, at, len, 0, 0])?,
+        }
+        port = if port + 1 == PORTS { 0 } else { port + 1 };
+    }
+    Ok(())
+}
+
 impl record::Sink for PlannedReads {
     /// Out of line: every one of a record's entries but a gather's tile reads comes here, from
     /// some thirty places in the expansion, which inlined copies of it grew by ~5 KiB -- moving
@@ -606,7 +725,11 @@ impl record::Sink for PlannedReads {
 
     #[inline(always)]
     fn read(&mut self, channel: u32, port: u32, offset: u32, to: u32, len: u32) -> Result<(), u32> {
-        match self.plan.read(channel, port, offset, to, len)? {
+        #[cfg(feature = "profile")]
+        if self.probe != 0 {
+            return self.probed(channel, port, offset, to, len);
+        }
+        match self.plan.read_from(self.table, channel, port, offset, to, len)? {
             Some(r) => {
                 self.issue(r);
                 Ok(())
@@ -615,6 +738,29 @@ impl record::Sink for PlannedReads {
         }
     }
 
+    #[inline(always)]
+    fn row(
+        &mut self,
+        cursor: &mut record::Cursor<'_>,
+        count: u32,
+        port0: u32,
+        to: u32,
+        len: u32,
+    ) -> Result<(), u32> {
+        // The gather probe takes the tiles one at a time, as before the row's own path.
+        #[cfg(feature = "profile")]
+        if self.probe != 0 {
+            const PORTS: u32 = tensix_isa::dram::PORTS as u32;
+            let mut port = port0 % PORTS;
+            for k in 0..count {
+                let (ch, off) = cursor.next_with_slot(len as u64)?;
+                record::Sink::read(self, ch, port, off, to + k * len, len)?;
+                port = if port + 1 == PORTS { 0 } else { port + 1 };
+            }
+            return Ok(());
+        }
+        planned_row(self, cursor, count, port0, to, len)
+    }
 }
 
 /// One GDDR read request on NoC #0 under `txn`, made and checked already ([`dm::ReadPlan`]):
@@ -878,7 +1024,8 @@ fn await_roles(generation: u32) -> Result<(), u32> {
 
 /// After a stamped `ROLES_DONE`: T0's and T2's batch tables (`mailbox::BATCH_TIMES`), if the
 /// kernel was a streamed run that kept them (`mailbox::trace_word::BATCHES`), copied into B's
-/// batch log (`dm::BATCH_LOG`) as one record, and one `BATCH_BASE` stamp naming it; then the
+/// batch log (`dm::BATCH_LOG`) as one record with the three roles' run totals after them
+/// (`mailbox::ROLE_TOTAL_WORDS` each), and one `BATCH_BASE` stamp naming it; then the
 /// tables' counts cleared, so a table is logged once. The roles wrote them before acknowledging,
 /// which [`await_roles`] read through a fence. Only the base goes through the timestamper: a burst
 /// of stamps there came out repeated and lost (`mailbox::trace::BATCH_BASE`). Cold: only the
@@ -886,7 +1033,7 @@ fn await_roles(generation: u32) -> Result<(), u32> {
 #[cold]
 #[inline(never)]
 fn stamp_batches() {
-    use tensix_isa::mailbox::{trace as ev, BATCH_TIMES_MAX, BATCH_TIME_WORDS};
+    use tensix_isa::mailbox::{trace as ev, BATCH_TIMES_MAX, BATCH_TIME_WORDS, ROLE_TOTAL_WORDS};
     let (t0, t2) = (Mailbox::of(0), Mailbox::of(2));
     publish();
     let (n0, n2) = (rd(t0.batch_count()), rd(t2.batch_count()));
@@ -904,7 +1051,7 @@ fn stamp_batches() {
     // The host zeroes the used count when it reads the log; this core's reads of it go through a
     // fence (above), past whatever its L0 cache held.
     let used = rd(dm::BATCH_LOG);
-    let words = 1 + 2 * BATCH_TIME_WORDS * n;
+    let words = 1 + 2 * BATCH_TIME_WORDS * n + 3 * ROLE_TOTAL_WORDS;
     if 1 + used + words > dm::BATCH_LOG_WORDS {
         trace(true, ev::BATCH_BASE, ev::BATCH_LOG_FULL);
     } else {
@@ -917,6 +1064,13 @@ fn stamp_batches() {
                     wr(at, rd(mb.batch_time(batch, k)));
                     at += 4;
                 }
+            }
+        }
+        for t in 0..3 {
+            let mb = Mailbox::of(t);
+            for k in 0..ROLE_TOTAL_WORDS {
+                wr(at, rd(mb.role_total(k)));
+                at += 4;
             }
         }
         wr(dm::BATCH_LOG, used + words);
@@ -1123,16 +1277,6 @@ fn run(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
     Ok(())
 }
 
-/// Whether this image runs host-encoded reads ([`op::READ_ENCODED`]): the `fast-reads`
-/// feature, B only. Without it (the default, "safe" mode) the card decodes and checks
-/// every read itself, and a `READ_ENCODED` entry is an unknown op that reaches no NIU
-/// (`error::OP`). A const, so a safe image carries none of the code below.
-const FAST_READS: bool = cfg!(feature = "fast-reads") && !IS_NC;
-
-/// Whether, besides the checksum, each encoded read is run through [`encoded::guard`]:
-/// the `encoded-guard` feature (about 50 cycles an entry).
-const ENCODED_GUARD: bool = FAST_READS && cfg!(feature = "encoded-guard");
-
 /// Whether this image can stamp its work at all (the `profile` feature): without it every stamp,
 /// and every read of [`dm::TRACE`], is compiled out.
 const STAMPS: bool = cfg!(feature = "profile");
@@ -1235,83 +1379,13 @@ fn nc_log(tag: u32) {
 }
 
 /// What this image tells the host it can do ([`dm::CAPS`]).
-const CAPS: u32 = dm::caps::VALID
-    | if FAST_READS { dm::caps::FAST_READS } else { 0 }
-    | if ENCODED_GUARD { dm::caps::GUARD } else { 0 }
-    | if STAMPS { dm::caps::STAMPS } else { 0 };
-
-/// `op::READ_ENCODED`: one GDDR read the host validated and encoded
-/// (`tensix_isa::dm::encoded`). The card verifies the entry's checksum -- damage in
-/// transit, an overwritten list, or an entry the encoder did not make -- and issues it
-/// as `issue_via` issues the words of a decoded one, with the tag and control word a B
-/// read always has. With `encoded-guard` it also runs the semantic guard first.
-#[link_section = ".text.hot"]
-#[inline(never)]
-fn read_encoded(me: (u8, u8), e: [u32; 8]) -> Result<(), u32> {
-    reader_only()?;
-    if !encoded::verify_with(&e, unsafe { ENCODE_SEED }) {
-        return Err(dm::error::ENCODED);
-    }
-    if ENCODED_GUARD {
-        let bit = |hi: u32| rd(M.at(encoded::ENDPOINTS) + (hi as u64 / 32) * 4) >> (hi % 32) & 1 != 0;
-        if !encoded::guard(&e, encoded::endpoint_hi(me.0, me.1), bit) {
-            return Err(dm::error::ENCODED);
-        }
-    }
-    if noc::read_fast() {
-        noc::room_for_read(TXN);
-        noc::issue_read(e[1], e[2], e[3], e[4], encoded::TAG, encoded::CTRL, e[7], TXN);
-    } else {
-        noc::issue_dram_on::<false>(e[1], e[2], e[3], e[4], encoded::TAG, encoded::CTRL, e[7], TXN);
-    }
-    Ok(())
-}
-
-/// A run of host-encoded reads from the ring at `base`, at most `max` entries, stopping at the first
-/// entry that is not one: `(entries issued, error code or 0)`. [`read_encoded`] for each, as a loop of
-/// its own: the seed, the guard's tile word and the issue's state stay in registers for the run, one
-/// `CMD_CTRL` read-back fences the run ([`noc::ReadBatch`]), and no entry is copied through an array.
-/// Entries before a bad one are issued, as they would be one at a time; the run is always ended, so
-/// they are counted. For the fast read path only, untraced.
-#[link_section = ".text.hot"]
-#[inline(never)]
-fn run_encoded_reads(me: (u8, u8), base: u64, max: u32) -> (u32, u32) {
-    let seed = unsafe { ENCODE_SEED };
-    let me_hi = encoded::endpoint_hi(me.0, me.1);
-    let mut batch = noc::ReadBatch::begin(TXN);
-    let mut k = 0u32;
-    let mut code = 0;
-    while k < max {
-        let e = entry_at(base + k as u64 * dm::ENTRY_BYTES);
-        if e[0] != op::READ_ENCODED {
-            break;
-        }
-        if !encoded::verify_with(&e, seed) {
-            code = dm::error::ENCODED;
-            break;
-        }
-        if ENCODED_GUARD {
-            let bit = |hi: u32| rd(M.at(encoded::ENDPOINTS) + (hi as u64 / 32) * 4) >> (hi % 32) & 1 != 0;
-            if !encoded::guard(&e, me_hi, bit) {
-                code = dm::error::ENCODED;
-                break;
-            }
-        }
-        batch.issue(e[1], e[2], e[3], e[4], encoded::TAG, encoded::CTRL, e[7]);
-        k += 1;
-    }
-    batch.end();
-    (k, code)
-}
+const CAPS: u32 = dm::caps::VALID | if STAMPS { dm::caps::STAMPS } else { 0 };
 
 /// Run one list entry: plain entries are issued without waiting; a transposed
 /// read waits for its own tile before rearranging it; a kernel or a wait entry
 /// first waits for everything before it.
 #[link_section = ".text.hot"]
 fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
-    if FAST_READS && w[0] == op::READ_ENCODED {
-        return read_encoded(me, w);
-    }
     match Entry::decode(usable, w)? {
         Entry::IndexPick { indices, source, output, bound, first, rows, bytes } => {
             reader_only()?;
@@ -1772,37 +1846,6 @@ fn run_list_at(me: (u8, u8), usable: u32, first: u32, count: u32) -> Result<(), 
 const IS_CALL: u32 = u32::MAX;
 
 static mut CALL_BASE: u32 = 0;
-/// The seed of an encoded read's checksum (`encoded::context_seed`): this mover's key, tile,
-/// chip and op, set once at boot; [`TRACE_SEED`] while a trace replays, so an encoded read
-/// inside a trace fails its check.
-static mut ENCODE_SEED: u32 = 0;
-/// [`ENCODE_SEED`] in a trace's domain (`encoded::TRACE_DOMAIN`), set once at boot.
-static mut TRACE_SEED: u32 = 0;
-
-/// Enter a trace's domain of [`ENCODE_SEED`] (a safe image has none), returning the seed to
-/// restore ([`leave_trace_domain`]). Set, not toggled: a call inside a call (a pair's reader
-/// section, a layer body's chunks) is in the trace's domain too.
-#[inline(always)]
-fn enter_trace_domain() -> u32 {
-    if FAST_READS {
-        unsafe {
-            let saved = ENCODE_SEED;
-            ENCODE_SEED = TRACE_SEED;
-            saved
-        }
-    } else {
-        0
-    }
-}
-
-#[inline(always)]
-fn leave_trace_domain(saved: u32) {
-    if FAST_READS {
-        unsafe {
-            ENCODE_SEED = saved;
-        }
-    }
-}
 static mut PAIR_ACTIVE: bool = false;
 static mut TRACE_DEPTH: u32 = 0;
 /// `BARRIER` entries the outermost traced list has run (`dm::TRACE_WINDOW`), and that list's window.
@@ -1924,6 +1967,11 @@ fn pair_call(
     _capacity: u16,
     generation_base: u32,
 ) -> Result<(), u32> {
+    use tensix_isa::mailbox::trace as ev;
+    // The pair's start, stamped as `PAIR_START`; a start that fails leaves its stamp open, which
+    // the host drops with the op. Without `STAMPS` nothing is read for it.
+    let stamped = STAMPS && stamps_waits();
+    trace(stamped, ev::ENTRY_BEGIN, dm::trace_mode::PAIR_START);
     let sequence = begin_pair()?;
     let peer = dm::Mover::NC;
     wr(peer.at(dm::OP), op::CALL);
@@ -1933,6 +1981,7 @@ fn pair_call(
     publish();
     wr(peer.at(dm::SEQ), sequence);
     publish();
+    trace(stamped, ev::ENTRY_END, dm::trace_mode::PAIR_START);
     let result = call(
         me,
         usable,
@@ -1944,7 +1993,10 @@ fn pair_call(
     );
     // The next pair's first reader chunk, read while B waits for this one's writer.
     if result.is_ok() {
+        let stamped = STAMPS && stamps_waits();
+        trace(stamped, ev::ENTRY_BEGIN, dm::trace_mode::READ_AHEAD);
         fetch_ahead(me, usable, Some(reader[1]));
+        trace(stamped, ev::ENTRY_END, dm::trace_mode::READ_AHEAD);
     }
     finish_pair(sequence, result)
 }
@@ -1988,7 +2040,7 @@ fn run_entries(me: (u8, u8), usable: u32, base: u64, count: u32) -> Result<(), u
             // (`dm::TRACE_WINDOW`) only the ops within it.
             let entry_traced = traced
                 && head[0] != op::PAIR_CALL
-                && !(mode == dm::trace_mode::LISTS && (head[0] == op::READ || head[0] == op::READ_ENCODED))
+                && !(mode == dm::trace_mode::LISTS && head[0] == op::READ)
                 && (mode != dm::trace_mode::OPS || dm::trace_mode::ops_stamped_with(head[0], credits))
                 && in_window();
             trace(entry_traced, ev::ENTRY_BEGIN, dm::entry_detail(&head));
@@ -2002,25 +2054,7 @@ fn run_entries(me: (u8, u8), usable: u32, base: u64, count: u32) -> Result<(), u
                 nc_log(dm::nc_log::tag_for(&head));
             }
             if n == 1 {
-                // A run of host-encoded reads is one loop (`run_encoded_reads`), untraced, on the
-                // fast read path; past it, each goes straight to its issue, past `exec`'s
-                // prologue and decode (`exec` also takes it, for the other callers).
-                if FAST_READS && !entry_traced && head[0] == op::READ_ENCODED && noc::read_fast() {
-                    let (done, code) =
-                        run_encoded_reads(me, base + i * dm::ENTRY_BYTES, (count as u64 - i) as u32);
-                    if code != 0 {
-                        wr(M.mailbox + offset::RESULT, head[0]);
-                        return Err(code);
-                    }
-                    i += done as u64;
-                    continue;
-                }
-                let r = if FAST_READS && head[0] == op::READ_ENCODED {
-                    read_encoded(me, head)
-                } else {
-                    exec(me, usable, head)
-                };
-                if let Err(code) = r {
+                if let Err(code) = exec(me, usable, head) {
                     wr(M.mailbox + offset::RESULT, head[0]);
                     return Err(code);
                 }
@@ -2110,12 +2144,19 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
         }
         record::expand_writes(&rec[..n], |at| rd(at.into()), |e| record_entry(me, usable, e))
     } else {
-        if rec[0][0] == record::SELECT_ROWS {
+        let mut n = n;
+        if matches!(rec[0][0], record::SELECT_ROWS | record::GATHER_INDEXED) {
             // Its indices were read into L1 by entries before it: they have
             // landed, and are visible to this core, before the first is read
             // (as `INDEX_PICK`'s).
             noc::wait(TXN);
             publish();
+        }
+        if rec[0][0] == record::GATHER_INDEXED {
+            // The `GATHER` its index makes, in place: expanded as any other.
+            let g = record::indexed_gather(&rec[..n], &mut |at| rd(at.into()))?;
+            rec[..5].copy_from_slice(&g);
+            n = 5;
         }
         let prefetch = rec[0][0] == record::GATHER && rec[0][1] & record::GATHER_PREFETCH != 0;
         if prefetch {
@@ -2153,7 +2194,10 @@ fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
             usable,
             txn: read_txn(),
             plan: dm::ReadPlan::new(usable, me, read_txn()),
+            table: read_table(usable),
             batch: None,
+            #[cfg(feature = "profile")]
+            probe: dm::probe_gather::modes(rd(M.at(dm::PROBE_GATHER))),
         };
         let result = record::expand_reads_into(&rec[..n], |at| rd(at.into()), &mut sink);
         sink.end();
@@ -2309,6 +2353,7 @@ fn call_chunks(
         trace(stamped, ev::ENTRY_END, dm::trace_mode::FETCH);
         // The chunk is in L1, written by the NoC past the L0 cache.
         publish();
+        trace(stamped, ev::ENTRY_BEGIN, dm::trace_mode::PATCH);
         let mut i = 0u32;
         while i < n {
             let a = chunk + i as u64 * dm::ENTRY_BYTES;
@@ -2328,22 +2373,23 @@ fn call_chunks(
             return Err(dm::error::LENGTH);
         }
         publish();
+        trace(stamped, ev::ENTRY_END, dm::trace_mode::PATCH);
         // An outer chunk: its first pair's first reader chunk read ahead now.
         let outer = !IS_NC && !unsafe { PAIR_ACTIVE };
         if outer {
             unsafe { OUTER = Some((chunk, n)) };
+            trace(stamped, ev::ENTRY_BEGIN, dm::trace_mode::READ_AHEAD);
             fetch_ahead(me, usable, None);
+            trace(stamped, ev::ENTRY_END, dm::trace_mode::READ_AHEAD);
         }
         let previous = unsafe { CALL_BASE };
         unsafe {
             CALL_BASE = generation_base;
         }
-        let saved = enter_trace_domain();
         let result = run_entries(me, usable, chunk, n);
         if outer {
             unsafe { OUTER = None };
         }
-        leave_trace_domain(saved);
         unsafe {
             CALL_BASE = previous;
         }
@@ -2372,13 +2418,6 @@ pub extern "Rust" fn firmware_main() -> ! {
         };
     }
     let usable = rd(M.at(dm::USABLE));
-    if FAST_READS {
-        unsafe {
-            ENCODE_SEED =
-                encoded::context_seed(rd(M.at(dm::ENCODE_KEY)), me, usable, op::READ_ENCODED);
-            TRACE_SEED = ENCODE_SEED ^ encoded::TRACE_DOMAIN;
-        }
-    }
     let mut beat: u32 = 0;
     noc::set_clock(wall_clock);
     // Nothing is in flight yet: the prefetch ID's cap, once (`set_cap` resets its room).
@@ -2390,6 +2429,8 @@ pub extern "Rust" fn firmware_main() -> ! {
         OUTER = None;
     }
     set_read_txn(TXN);
+    // SAFETY: as `pump_slot`; before the first list.
+    unsafe { READ_TABLE = dm::ReadTable::new(usable) };
     *pump_slot() = None;
     // SAFETY: as `pump_slot`.
     unsafe {

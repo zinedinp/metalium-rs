@@ -10,9 +10,9 @@
 //! barrier, so the `k`-th of a session with `n` units completes at `k * n`.
 //! B's barrier is its packet's trailer, run once NC's write is acknowledged.
 
-use tt_device::tlb::WindowKind;
 use tensix_isa::dataflow::{Action, Stream};
 use tensix_isa::dm::{self, op};
+use tt_device::tlb::WindowKind;
 use tt_kernels::dm::{DataMover, WriteNoc};
 use tt_tests::harness::{in_device, tensix_grid};
 
@@ -160,7 +160,10 @@ fn queued_lists_run_in_order_without_waiting() {
         let w = d.alloc_window(WindowKind::TwoMib).unwrap();
         let w4 = d.alloc_window(WindowKind::FourGib).unwrap();
         let dram = d.dram_grid(&w).unwrap();
-        let t = tensix_grid(d).tiles::<tensix_isa::noc::Noc0>().next().unwrap();
+        let t = tensix_grid(d)
+            .tiles::<tensix_isa::noc::Noc0>()
+            .next()
+            .unwrap();
         let (_, image, _) = tt_firmware_images::DM_B;
         let mut m = DataMover::start(d, &w, t, &dram, image).unwrap();
         let nc = DataMover::start_on(d, &w, t, &dram, dm::Mover::NC, tt_firmware_images::DM_NC.1)

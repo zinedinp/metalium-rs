@@ -16,8 +16,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use tt_device::{tlb::WindowKind, Device};
 use tensix_isa::noc::{Noc0, NocCoord};
+use tt_device::{tlb::WindowKind, Device};
 use tt_ttsim::{fork_scope, Simulator};
 
 /// UMD's `DRAM_CORES_NOC0` (`blackhole_implementation.hpp:96-105`): channel `c`'s

@@ -9,9 +9,9 @@
 //! asserted. The simulator does not model the cache, so its numbers mean
 //! nothing; run it on silicon.
 
-use tt_device::tlb::WindowKind;
 use tensix_isa::mailbox::{offset, status, MAILBOX_BASE};
 use tensix_isa::tensix::Core;
+use tt_device::tlb::WindowKind;
 use tt_tests::backend::GATE_TILE;
 use tt_tests::harness::{in_device, tile};
 

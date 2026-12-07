@@ -6,11 +6,11 @@
 //! coordinate as each NIU names it, and on request writes a buffer to GDDR
 //! through NoC #1 (port 1) and reads it back through NoC #0.
 
-use tt_device::tlb::WindowKind;
 use tensix_isa::dm::{self, nc};
 use tensix_isa::mailbox::{offset, status};
 use tensix_isa::noc::niu;
 use tensix_isa::tensix::Core;
+use tt_device::tlb::WindowKind;
 use tt_tests::backend::GATE_TILE;
 use tt_tests::harness::{in_device, tile};
 

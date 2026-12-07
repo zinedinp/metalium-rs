@@ -23,11 +23,11 @@
 
 use std::time::{Duration, Instant};
 
-use tt_device::tlb::WindowKind;
-use tt_device::Window;
 use tensix_isa::dm::{self, op, Mover};
 use tensix_isa::noc::niu::Niu;
 use tensix_isa::noc::Noc0;
+use tt_device::tlb::WindowKind;
+use tt_device::Window;
 use tt_kernels::channel::{self, Ring, Slots};
 use tt_kernels::dm::{DataMover, L1Writes};
 use tt_tests::backend::{device_index, GATE_TILE};

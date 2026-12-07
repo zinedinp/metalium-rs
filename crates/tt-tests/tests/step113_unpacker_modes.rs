@@ -266,7 +266,10 @@ fn run_src_block_on(dev: &mut harness::Dev<'_>, bits: &[u32], transpose: bool) -
         unpack_src_config(&mut words, Unpacker::SrcA, descriptor, STAGE, TF32);
     }
     words
-        .set(tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled, 1)
+        .set(
+            tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled,
+            1,
+        )
         .unwrap();
     unpack.extend(config_program(&words));
     unpack.push(set_adc_x(Unpacker::SrcA, 0, 255));
@@ -376,7 +379,10 @@ fn silicon_probe_transpose_isolated() {
     let mut words = ConfigWords::new();
     unpack_src_transposed_config(&mut words, flat_descriptor(256), STAGE, TF32).unwrap();
     words
-        .set(tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled, 1)
+        .set(
+            tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled,
+            1,
+        )
         .unwrap();
     unpack.extend(config_program(&words));
     unpack.push(set_adc_x(Unpacker::SrcA, 0, 255));

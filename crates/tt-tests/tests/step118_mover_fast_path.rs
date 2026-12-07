@@ -218,8 +218,8 @@ fn a_request_in_the_model_writes_only_what_changed() {
 // The mover's fast read path against the slow one.
 // ---------------------------------------------------------------------------
 
-use tt_device::tlb::WindowKind;
 use tensix_isa::dm::op;
+use tt_device::tlb::WindowKind;
 use tt_kernels::dm::DataMover;
 
 /// Each channel's pattern, written at `DRAM_AT`, a MiB of it.

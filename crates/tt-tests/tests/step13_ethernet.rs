@@ -7,9 +7,9 @@
 
 #![cfg(not(feature = "silicon"))]
 
-use tt_device::{tlb::WindowKind, Device};
 use tensix_isa::eth::{self, EthTile, Ethernet, PortStatus};
 use tensix_isa::mailbox::offset;
+use tt_device::{tlb::WindowKind, Device};
 use tt_ttsim::{fork_scope, Simulator};
 
 type Dev<'a> = Device<tt_ttsim::LibTtsim<'a>>;
@@ -161,9 +161,11 @@ fn rust_runs_on_e1() {
         let t = tile(2);
         a.load_and_start_e1(&w, t, tt_firmware_images::ETH_E1)
             .unwrap_or_else(|e| panic!("{e}"));
-        a.wait_for_e1_status(&w, t, 200_000, |s| s == tensix_isa::mailbox::status::RUNNING)
-            .unwrap()
-            .unwrap();
+        a.wait_for_e1_status(&w, t, 200_000, |s| {
+            s == tensix_isa::mailbox::status::RUNNING
+        })
+        .unwrap()
+        .unwrap();
         let mut last = 0;
         for _ in 0..4 {
             a.tick(10_000);

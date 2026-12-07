@@ -22,8 +22,8 @@
 //! microseconds, and their sum.
 #![cfg(all(feature = "silicon", feature = "profile"))]
 
-use tt_device::tlb::WindowKind;
 use tensix_isa::dm::{TILE_DATA, TILE_SLOT};
+use tt_device::tlb::WindowKind;
 use tt_kernels::profile_mode::ProfileOptions;
 use tt_kernels::residency::RowScheme;
 use tt_kernels::session::{

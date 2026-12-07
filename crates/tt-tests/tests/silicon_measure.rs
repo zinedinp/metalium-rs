@@ -197,7 +197,9 @@ fn fp32_operands() -> Vec<u32> {
 
 fn bf16_operands() -> Vec<u32> {
     (0..N)
-        .map(|i| u32::from(tensix_isa::tile::fp32_to_bf16_truncate((1.0f32 + i as f32).to_bits()) | 1))
+        .map(|i| {
+            u32::from(tensix_isa::tile::fp32_to_bf16_truncate((1.0f32 + i as f32).to_bits()) | 1)
+        })
         .collect()
 }
 
@@ -222,7 +224,8 @@ fn m02_src_landing_fp32_to_tf32() {
 #[test]
 fn m03_src_landing_bf16() {
     assert_on_silicon();
-    let to_bf16 = |d: u32| tensix_isa::tile::bf16_to_fp32(tensix_isa::tile::fp32_to_bf16_truncate(d));
+    let to_bf16 =
+        |d: u32| tensix_isa::tile::bf16_to_fp32(tensix_isa::tile::fp32_to_bf16_truncate(d));
     let bf16_as_fp32 = |d: u32| tensix_isa::tile::bf16_to_fp32(d as u16);
     for (key, u) in [("srca", Unpacker::SrcA), ("srcb", Unpacker::SrcB)] {
         src_probe(

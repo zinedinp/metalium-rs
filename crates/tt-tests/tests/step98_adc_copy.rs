@@ -230,7 +230,10 @@ fn check_xy_masks(masks: std::ops::Range<u32>) {
                     .set(unpack1::UNP0_ADDR_CTRL_XY_REG_1_Ystride, 64)
                     .unwrap();
                 words
-                    .set(tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled, 1)
+                    .set(
+                        tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled,
+                        1,
+                    )
                     .unwrap();
                 unpack.extend(dp::config_program(&words));
                 unpack.push(tensix_isa::isa::generated::encode::zeroacc(3, 0, 0, 0).unwrap());
@@ -697,7 +700,10 @@ fn unpacker1_and_packer_targets_select_their_own_counters() {
                 4,
             );
             words
-                .set(tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled, 1)
+                .set(
+                    tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled,
+                    1,
+                )
                 .unwrap();
             unpack.extend(dp::config_program(&words));
             unpack.push(

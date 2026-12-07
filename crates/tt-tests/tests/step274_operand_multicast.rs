@@ -26,8 +26,8 @@
 //! a sender that does not wait for its readers' frees, a sender's B that gathers into a half its
 //! NC may still be multicasting from, and a reader that does not wait for its strip; silicon runs
 //! the same products with real concurrency.
-use tt_device::tlb::WindowKind;
 use tensix_isa::dm::{credit_word, CREDIT_WORDS};
+use tt_device::tlb::WindowKind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{BlockStream, DramTensor, Reuse};

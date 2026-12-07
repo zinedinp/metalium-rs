@@ -39,9 +39,9 @@
 #[cfg(not(feature = "silicon"))]
 mod model {
 
+    use tensix_isa::noc::{Noc0, NocCoord};
     use tt_device::tlb::{self, WindowKind};
     use tt_device::{Bar, ConfigOffset, Device, FencedWrite, Result, Transport, Window};
-    use tensix_isa::noc::{Noc0, NocCoord};
     use tt_ttsim::{fork_scope, Simulator};
 
     const ADDR: u64 = 0x2_0000;

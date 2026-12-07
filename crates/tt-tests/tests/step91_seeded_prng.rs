@@ -10,8 +10,8 @@ use tt_tests::harness::{self, Run};
 /// between seed writes. T1's Dst mapping is supported on both targets.
 #[test]
 fn riscv_seed_store_characterization() {
-    use tt_device::tlb::WindowKind;
     use tensix_isa::{mailbox, tensix::Core};
+    use tt_device::tlb::WindowKind;
     harness::in_device(|dev| {
         let tile = harness::tensix_tile();
         let w = dev.alloc_window(WindowKind::TwoMib).unwrap();
@@ -136,7 +136,8 @@ fn seed_register_advance_and_predication() {
                 .unwrap();
                 harness::advance(dev, 64);
                 assert_eq!(
-                    dev.read32(&w, tile, tensix_isa::tensix::CFGREG_RDDATA).unwrap(),
+                    dev.read32(&w, tile, tensix_isa::tensix::CFGREG_RDDATA)
+                        .unwrap(),
                     seed,
                     "seed register write must land"
                 );

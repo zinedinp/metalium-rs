@@ -515,8 +515,8 @@ fn streaming_ragged_broadcast_and_nonbatched_execution() {
 
 #[test]
 fn failed_reader_cancels_the_waiting_writer() {
-    use tt_device::tlb::WindowKind;
     use tensix_isa::dm::{self, op, Mover};
+    use tt_device::tlb::WindowKind;
     use tt_kernels::dm::DataMover;
     with_tiles(1, |session| {
         let tile = session.tile();
@@ -592,8 +592,8 @@ fn failed_reader_cancels_the_waiting_writer() {
 
 #[test]
 fn failed_writer_cancels_the_waiting_reader() {
-    use tt_device::tlb::WindowKind;
     use tensix_isa::dm::{self, op, Mover};
+    use tt_device::tlb::WindowKind;
     use tt_kernels::dm::DataMover;
     with_tiles(1, |session| {
         let tile = session.tile();
@@ -707,9 +707,9 @@ fn a_warm_streaming_region_has_one_host_commit() {
 
 #[test]
 fn a_sixteen_page_ring_runs_without_sync_unit_counters() {
-    use tt_device::tlb::WindowKind;
     use tensix_isa::dataflow::{Action, STREAMED, VERSION};
     use tensix_isa::dm::{op, Mover};
+    use tt_device::tlb::WindowKind;
     use tt_kernels::dm::DataMover;
     with_tiles(1, |session| {
         let tile = session.tile();
@@ -838,7 +838,12 @@ fn a_failed_stream_role_invalidates_traces_and_recovers() {
             )
             .unwrap();
         device
-            .write32(&window, tile, address as u64, tensix_isa::dataflow::VERSION + 1)
+            .write32(
+                &window,
+                tile,
+                address as u64,
+                tensix_isa::dataflow::VERSION + 1,
+            )
             .unwrap();
         session.replay(trace).unwrap();
         assert!(session.sync().is_err());
@@ -879,7 +884,12 @@ fn releasing_a_stale_trace_leaves_a_newer_traces_programs_held() {
             )
             .unwrap();
         device
-            .write32(&window, tile, address as u64, tensix_isa::dataflow::VERSION + 1)
+            .write32(
+                &window,
+                tile,
+                address as u64,
+                tensix_isa::dataflow::VERSION + 1,
+            )
             .unwrap();
         session.replay(stale).unwrap();
         assert!(session.sync().is_err());

@@ -6,9 +6,9 @@
 //! span several NoC requests. What crosses PCIe for each move is a descriptor,
 //! and that is asserted, not assumed: it is the point of the phase.
 
-use tt_device::tlb::WindowKind;
 use tensix_isa::dm;
 use tensix_isa::dram::{Dram, PORTS};
+use tt_device::tlb::WindowKind;
 use tt_kernels::dm::{DataMover, DmError};
 use tt_tests::backend::GATE_TILE;
 use tt_tests::harness::{in_device, tile, Dev};

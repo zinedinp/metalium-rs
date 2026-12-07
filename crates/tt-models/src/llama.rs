@@ -251,7 +251,7 @@ pub struct Layer<B: Backend> {
 }
 
 /// Each key/value head repeated for its group of query heads (`repeat_interleave`).
-pub(crate) fn repeat_kv<B: Backend>(x: Tensor<B, 4>, groups: usize) -> Tensor<B, 4> {
+pub fn repeat_kv<B: Backend>(x: Tensor<B, 4>, groups: usize) -> Tensor<B, 4> {
     let [n, kv, l, d] = x.dims();
     let mut heads = Vec::with_capacity(kv * groups);
     for h in 0..kv {
@@ -264,34 +264,6 @@ pub(crate) fn repeat_kv<B: Backend>(x: Tensor<B, 4>, groups: usize) -> Tensor<B,
 /// A named activation boundary: `"layers.3.mlp_hidden"` and `"layers.3.attn_ctx"` pass through it,
 /// so a precision plan can hold an activation in another format ([`crate::quant`]).
 pub type ActFn<B> = std::sync::Arc<dyn Fn(&str, Tensor<B, 3>) -> Tensor<B, 3> + Send + Sync>;
-
-/// What [`probe_free_consumers`] removes: bit 0 the residual adds after `o` and `down`, bit 1
-/// `silu(gate) * up`.
-static PROBE_FREE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-/// A timing bound (`docs/completed-plans/dataflow-compiler.md` F6.0, H10): with `adds`, a layer's residual
-/// adds return the projection alone; with `silu_mul`, the MLP's hidden state is `up` alone. The
-/// step then runs as if those ops were free, its graph whole otherwise, so captures, residency
-/// plans and prefetches see a consistent model. **Timing only: the logits are wrong.**
-/// Process-wide; dev-facing.
-#[doc(hidden)]
-pub fn probe_free_consumers(adds: bool, silu_mul: bool) {
-    let bits = u8::from(adds) | u8::from(silu_mul) << 1;
-    PROBE_FREE.store(bits, std::sync::atomic::Ordering::SeqCst);
-}
-
-fn probing_free(bit: u8) -> bool {
-    PROBE_FREE.load(std::sync::atomic::Ordering::Relaxed) & bit != 0
-}
-
-/// `x + y`, or `y` alone under [`probe_free_consumers`].
-fn residual<B: Backend>(x: Tensor<B, 3>, y: Tensor<B, 3>) -> Tensor<B, 3> {
-    if probing_free(1) {
-        y
-    } else {
-        x + y
-    }
-}
 
 /// [`project`] with its result in `stream` where `x` is in another dtype (a BF16 operand of an F32
 /// stream, [`Llama::operand`]): `x`'s values multiplied in the weight's dtype and the result cast
@@ -475,7 +447,7 @@ impl<B: Backend> Layer<B> {
             "attn_ctx",
             out.swap_dims(1, 2).reshape([n, t, cfg.heads * head_dim]),
         );
-        let x = residual(x, project_into(context, &a.o_proj, stream));
+        let x = x + project_into(context, &a.o_proj, stream);
 
         let h = normed_as(&self.post_attention_layernorm, x.clone(), operand);
         let m = &self.mlp;
@@ -486,24 +458,15 @@ impl<B: Backend> Layer<B> {
                 project_into(h, part(&m.up_proj), stream),
             ],
         };
-        let hidden = if probing_free(2) {
-            drop(gate);
-            up
-        } else {
-            match operand {
-                // Rounded once where it is made (`burn_tt::silu_mul_as`): bit for bit the F32
-                // product then the cast.
-                Some(dtype) if dtype != gate.dtype() => burn_tt::silu_mul_as(&gate, &up, dtype)
-                    .unwrap_or_else(|| (silu(gate) * up).cast(dtype)),
-                _ => silu(gate) * up,
-            }
+        let hidden = match operand {
+            // Rounded once where it is made (`burn_tt::silu_mul_as`): bit for bit the F32
+            // product then the cast.
+            Some(dtype) if dtype != gate.dtype() => burn_tt::silu_mul_as(&gate, &up, dtype)
+                .unwrap_or_else(|| (silu(gate) * up).cast(dtype)),
+            _ => silu(gate) * up,
         };
         let hidden = hook("mlp_hidden", hidden);
-        (
-            residual(x, project_into(hidden, &m.down_proj, stream)),
-            new_k,
-            new_v,
-        )
+        (x + project_into(hidden, &m.down_proj, stream), new_k, new_v)
     }
 }
 
@@ -553,6 +516,11 @@ impl<B: Backend> LlamaCache<B> {
 
     pub fn kv(&self) -> &FixedCache<B> {
         &self.kv
+    }
+
+    /// The sequences the cache holds ([`Llama::fixed_batched_cache_as`]).
+    pub fn batch(&self) -> usize {
+        self.kv.batch()
     }
 }
 
@@ -666,6 +634,72 @@ impl<B: Backend> Llama<B> {
             layer.fuse();
         }
         self
+    }
+
+    /// Each projection dealt over a tensor-parallel device's cards (`burn_tt::tp::place_split`,
+    /// `docs/plans/tensor-parallelism.md` T4): a fused `q|k|v` and `gate|up` by their segments
+    /// (each card its share of each), the unfused projections, `o` and `down` by their `K` (below),
+    /// an untied head by vocabulary. On one card it does nothing. Call it after [`Llama::fused`] and before
+    /// a [`crate::quant`] plan stores the weights, which then stores each card's parts. The
+    /// embedding table stays on both cards (its lookup reads any row); a tied head reading it is
+    /// dealt by the engine itself. Model-generic: it names `Linear`s and their fused widths.
+    ///
+    /// `q`, `k` and `v` are dealt by heads (T4 v2, attention by head): `k` and `v` in whole
+    /// `head_dim`s and `q` in whole groups of a key/value head's query heads (`groups head_dim`),
+    /// so each card holds whole key/value heads and their query heads, as the cache placed by
+    /// heads ([`FixedCache`]) does: RoPE, the cache's writes and attention then run on each card's
+    /// heads with no exchange. Where `head_dim` is not whole tiles, by tile columns.
+    ///
+    /// `o` and `down` are named **row-parallel** (`dim` 0, T4 item 14), their `K` split exactly
+    /// where their `A`'s producer deals its columns: `o`'s by `q`'s units (each card's heads'
+    /// context is its `K` half), `down`'s by `gate|up`'s tile columns (each card's `silu * up`
+    /// columns). The engine decides what that means: two cards deal their rows (the Megatron
+    /// layout), each card its `K` half's partial and one cross-card sum; one card holds them whole,
+    /// or as two `K` halves under `TT_ROW_PARALLEL=halves` (the Megatron layout's arithmetic on one
+    /// card, its oracle).
+    pub fn place_split(self) -> Result<Self, burn_tt::TtError> {
+        let split =
+            |l: &Linear<B>, widths: &[usize]| burn_tt::tp::place_split(&l.weight.val(), 1, widths);
+        let by = |l: &Linear<B>, segments: &[(usize, usize)]| {
+            burn_tt::tp::place_split_units(&l.weight.val(), 1, segments)
+        };
+        let rows = |l: &Linear<B>, segments: &[(usize, usize)]| {
+            burn_tt::tp::place_split_units(&l.weight.val(), 0, segments)
+        };
+        let c = self.config;
+        let (q, kv) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
+        let (qu, ku) = match c.head_dim % 32 {
+            0 => (c.groups() * c.head_dim, c.head_dim),
+            _ => (32, 32),
+        };
+        for layer in &self.layers {
+            let a = &layer.self_attn;
+            match &a.qkv {
+                Some(qkv) => by(qkv, &[(q, qu), (kv, ku), (kv, ku)])?,
+                None => {
+                    for (p, w, u) in [(&a.q_proj, q, qu), (&a.k_proj, kv, ku), (&a.v_proj, kv, ku)]
+                    {
+                        by(part(p), &[(w, u)])?;
+                    }
+                }
+            }
+            rows(&a.o_proj, &[(q, qu)])?;
+            let m = &layer.mlp;
+            match &m.gate_up {
+                Some(gu) => split(gu, &[c.ff, c.ff])?,
+                None => {
+                    split(part(&m.gate_proj), &[c.ff])?;
+                    split(part(&m.up_proj), &[c.ff])?;
+                }
+            }
+            rows(&m.down_proj, &[(c.ff, 32)])?;
+        }
+        // A head of its own; a tied table's transpose (`Llama::untied`) is the table, dealt by the
+        // engine as it is read.
+        if let (Some(head), false) = (&self.lm_head, c.tied_head) {
+            split(head, &[c.vocab])?;
+        }
+        Ok(self)
     }
 
     /// The same model with a tied output head made a projection of its own: the embedding table,
@@ -889,6 +923,35 @@ impl<B: Backend> Llama<B> {
         kv: DType,
         device: &B::Device,
     ) -> LlamaCache<B> {
+        self.fixed_batched_cache_in_as(max_len, 1, layout, dtype, kv, device)
+    }
+
+    /// An empty [`LlamaCache`] for `max_len` positions of each of `batch` sequences, decoded
+    /// together, a step at one shared position ([`Self::fixed_step_within`]); the keys and
+    /// values in `kv`, the rotary table in `dtype`.
+    pub fn fixed_batched_cache_as(
+        &self,
+        max_len: usize,
+        batch: usize,
+        dtype: DType,
+        kv: DType,
+        device: &B::Device,
+    ) -> LlamaCache<B> {
+        let cfg = &self.config;
+        let layout = CacheLayout::for_heads(cfg.kv_heads, cfg.head_dim);
+        self.fixed_batched_cache_in_as(max_len, batch, layout, dtype, kv, device)
+    }
+
+    /// [`Self::fixed_batched_cache_as`] laid out as `layout` says.
+    pub fn fixed_batched_cache_in_as(
+        &self,
+        max_len: usize,
+        batch: usize,
+        layout: CacheLayout,
+        dtype: DType,
+        kv: DType,
+        device: &B::Device,
+    ) -> LlamaCache<B> {
         let cfg = &self.config;
         assert_eq!(
             layout.heads(),
@@ -896,7 +959,7 @@ impl<B: Backend> Llama<B> {
             "a layout of the model's key/value heads"
         );
         LlamaCache {
-            kv: FixedCache::zeros_in(cfg.layers, layout, max_len, kv, device),
+            kv: FixedCache::zeros_batched_in(cfg.layers, layout, max_len, batch, kv, device),
             rope: Rope::table(max_len, cfg.head_dim, cfg.rope_theta, dtype, device),
         }
     }
@@ -931,6 +994,11 @@ impl<B: Backend> Llama<B> {
 
     /// [`Self::fixed_step`] attending only to the cache's first `len` positions (`position` below
     /// `len`): the same logits, at a cost that follows `len` (`FixedCache::step_write_within`).
+    ///
+    /// Over a batched cache (`n` sequences, [`Self::fixed_batched_cache_as`]), `x` is `[n, 1,
+    /// hidden]`, a token of each sequence, every one at `position`, and the logits are `[n,
+    /// vocab]`: each sequence's row bit for bit its own step's alone, since every op keeps a row
+    /// to itself and attention reads each sequence's own block (`docs/plans/batched-decode.md`).
     pub fn fixed_step_within(
         &self,
         mut x: Tensor<B, 3>,
@@ -939,12 +1007,22 @@ impl<B: Backend> Llama<B> {
         cache: &LlamaCache<B>,
         dtype: DType,
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
-        assert_eq!(x.dims(), [1, 1, self.config.hidden], "one token a step");
+        let n = cache.batch();
+        assert_eq!(
+            x.dims(),
+            [n, 1, self.config.hidden],
+            "one token a sequence a step"
+        );
         if x.dtype() != dtype {
             x = x.cast(dtype);
         }
         let write = cache.kv.step_write_within(position.clone(), len);
-        let rope = cache.rope.at(position);
+        // A batch's tables one row a sequence (`Rope::each`), as its keys' rows are, so RoPE is
+        // one native op that writes the keys as rows the cache write takes in place.
+        let rope = match n {
+            1 => cache.rope.at(position),
+            _ => cache.rope.each(position.expand([n])),
+        };
         let (x, state) = self.layers_fixed(x, &rope, cache, &write);
         (self.head(x, 1), state)
     }
@@ -985,6 +1063,13 @@ impl<B: Backend> Llama<B> {
     /// [`Self::fixed_chunk`] attending only to the cache's first `len` positions (every row of
     /// the chunk below `len`): the same logits, at a cost that follows `len`
     /// (`FixedCache::chunk_write_within`).
+    ///
+    /// Over a batched cache (`n` sequences, [`Self::fixed_batched_cache_as`]), `x` is `[n, c,
+    /// hidden]`, a chunk of each sequence's prompt, every one from `start` with its last token at
+    /// row `last`, and the logits are `[n, vocab]`: several prompts in one chunk (W3), the
+    /// products on all their rows together. Each sequence's row is bit for bit its own chunk's
+    /// alone, since every op keeps a row to itself and attention reads each sequence's own block
+    /// (an item a sequence and head), so no sequence sees another's keys.
     pub fn fixed_chunk_within(
         &self,
         mut x: Tensor<B, 3>,
@@ -998,19 +1083,34 @@ impl<B: Backend> Llama<B> {
         let hidden = self.config.hidden;
         let max_len = cache.max_len();
         assert!(
-            n == 1 && h == hidden && c <= len && len <= max_len,
-            "a chunk of {c} tokens attending to {len} of {max_len} positions"
+            n == cache.batch() && h == hidden && c <= len && len <= max_len,
+            "a chunk of {c} tokens of {n} sequences attending to {len} of {max_len} positions \
+             of a cache of {}",
+            cache.batch()
         );
         if x.dtype() != dtype {
             x = x.cast(dtype);
         }
         let (write, own) = cache.kv.chunk_write_within(start, c, len);
+        // Every sequence at the same positions: one `[1, 1, c, d]` table for all of them.
         let rope = cache.rope.at(own.clamp_max(max_len as i64 - 1));
         let (x, state) = self.layers_fixed(x, &rope, cache, &write);
-        let row = normed(&self.norm, x)
-            .reshape([c, hidden])
-            .select(0, last)
-            .reshape([1, hidden]);
+        let row = match n {
+            1 => normed(&self.norm, x)
+                .reshape([c, hidden])
+                .select(0, last)
+                .reshape([1, hidden]),
+            // Row `last` of each sequence's chunk: rows `b c + last` of the `[n c, hidden]` rows,
+            // a select of rows as batch 1's (a select along another dimension is staged).
+            _ => {
+                let rows = Tensor::<B, 1, Int>::arange(0..n as i64, &last.device())
+                    .mul_scalar(c as i64)
+                    + last.expand([n]);
+                normed(&self.norm, x)
+                    .reshape([n * c, hidden])
+                    .select(0, rows)
+            }
+        };
         (self.project_out(row), state)
     }
 
@@ -1051,16 +1151,17 @@ impl<B: Backend> Llama<B> {
         (x, state)
     }
 
-    /// The logits `[1, vocab]` of the last of `t` positions of `x`.
+    /// The logits `[n, vocab]` of the last of `t` positions of each of `x`'s `n` sequences.
     fn head(&self, x: Tensor<B, 3>, t: usize) -> Tensor<B, 2> {
         let hidden = self.config.hidden;
+        let n = x.dims()[0];
         let last = normed(&self.norm, x)
-            .slice([0..1, t - 1..t, 0..hidden])
-            .reshape([1, hidden]);
+            .slice([0..n, t - 1..t, 0..hidden])
+            .reshape([n, hidden]);
         self.project_out(last)
     }
 
-    /// The logits `[1, vocab]` of a normed hidden row `[1, hidden]`.
+    /// The logits `[n, vocab]` of normed hidden rows `[n, hidden]`.
     fn project_out(&self, last: Tensor<B, 2>) -> Tensor<B, 2> {
         if let Some(head) = &self.lm_head {
             let weight = head.weight.val().dtype();
@@ -1101,6 +1202,21 @@ impl<B: Backend> FixedShapeDecoder<B> for Llama<B> {
     /// A cache in the contract's dtype ([`Llama::kv_dtype`]), its rotary table in the stream's.
     fn new_cache(&self, max_len: usize, device: &B::Device) -> LlamaCache<B> {
         self.fixed_cache_as(max_len, self.stream_dtype(), self.kv_dtype(), device)
+    }
+
+    fn new_batched_cache(
+        &self,
+        max_len: usize,
+        batch: usize,
+        device: &B::Device,
+    ) -> Result<LlamaCache<B>, crate::generate::GenerateError> {
+        Ok(self.fixed_batched_cache_as(
+            max_len,
+            batch,
+            self.stream_dtype(),
+            self.kv_dtype(),
+            device,
+        ))
     }
 
     fn chunk(
@@ -1255,12 +1371,17 @@ impl<B: burn_tt::storage::StorageBackend> Llama<B> {
         options: crate::quant::WeightOptions,
     ) -> Self {
         let stream = self.stream_dtype();
+        // On a tensor-parallel device each projection is dealt over the cards before it is
+        // stored (nothing on one card).
         let model = self.fused();
         let model = if options.untied_head {
             model.untied()
         } else {
             model
         };
+        let model = model
+            .place_split()
+            .unwrap_or_else(|e| panic!("dealing the projections over the cards: {e}"));
         let mut model = crate::quant::apply(
             model,
             &crate::quant::Plan::for_numerics(numerics, options),

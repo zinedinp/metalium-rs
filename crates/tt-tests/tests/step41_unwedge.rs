@@ -67,7 +67,8 @@ fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
 
 /// A math role of one `MVMUL` and nothing to feed it.
 fn starved() -> Kernel<'static> {
-    static MVMUL: std::sync::OnceLock<Vec<tensix_isa::isa::Instruction>> = std::sync::OnceLock::new();
+    static MVMUL: std::sync::OnceLock<Vec<tensix_isa::isa::Instruction>> =
+        std::sync::OnceLock::new();
     let mvmul = MVMUL.get_or_init(|| {
         vec![tensix_isa::isa::generated::encode::Mvmul::ZERO
             .encode()

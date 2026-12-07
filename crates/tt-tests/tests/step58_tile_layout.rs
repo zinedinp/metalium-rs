@@ -9,8 +9,8 @@
 //! filled with a sentinel, the valid datums come back and nothing outside
 //! them is written; and a malformed entry is refused on the host.
 
-use tt_device::tlb::WindowKind;
 use tensix_isa::dm::{error, fill, op};
+use tt_device::tlb::WindowKind;
 use tt_kernels::dm::{DataMover, DmError};
 use tt_kernels::matmul;
 use tt_tests::backend::GATE_TILE;
