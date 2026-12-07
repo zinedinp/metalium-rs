@@ -7423,9 +7423,14 @@ impl<T: Transport> Session<T> {
             .map(|key| (key, capture.applied.clone().filter(|_| refused.is_none())));
         // Which of its barriers its data needs (`crate::barriers`): written out for
         // `TT_PROBE_BARRIERS`, and the rest dropped from its streams unless pruning is off.
+        // A plan pass that left a plan is released unreplayed for the planned capture
+        // (`TracedInference::capture_donating_planned`), which is analysed itself: its barriers
+        // stay, as a plain capture's do with pruning off.
+        let superseded = capture.plan_pass && self.last_plan.is_some();
         let prune = self.barrier_prune
             && self.units.len() > 1
             && refused.is_none()
+            && !superseded
             && capture.ops.len() > 1;
         let coords: Vec<(u8, u8)> = self
             .units
