@@ -409,7 +409,7 @@ struct Seg {
 
 /// Per space, segments by start; only the ranges some op writes are tracked (a range nothing
 /// writes orders nothing).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Memory {
     spaces: HashMap<Space, BTreeMap<u64, Seg>>,
 }
@@ -618,6 +618,7 @@ pub(crate) fn analyse(
     in_l1: &BTreeSet<crate::graph::TensorId>,
 ) -> Analysis {
     let check_declared = !IGNORE_DECLARED.load(std::sync::atomic::Ordering::Relaxed);
+    let mut times = Laps::new();
     let mut unseen = Vec::new();
     // Each (op, unit)'s footprint.
     let mut feet: Vec<BTreeMap<u16, Vec<Access>>> = Vec::with_capacity(c.ops.len());
@@ -659,6 +660,7 @@ pub(crate) fn analyse(
         feet.push(per);
         ops.push((rec.label, rec.what, units));
     }
+    times.lap("footprints");
     // What is written anywhere: only those ranges are tracked.
     let mut memory = Memory::default();
     for per in &feet {
@@ -700,13 +702,90 @@ pub(crate) fn analyse(
             }
         }
     }
+    times.lap("written ranges");
+    let probe_merge = std::env::var("TT_PROBE_BARRIER_MERGE").as_deref() == Ok("1");
+    let unmerged = probe_merge.then(|| memory.clone());
+    let (deps_all, raw, merged) = dependencies(&feet, memory, true);
+    if let Some(memory) = unmerged {
+        let (plain, _, _) = dependencies(&feet, memory, false);
+        assert!(
+            plain == deps_all,
+            "TT_PROBE_BARRIER_MERGE: merged ranges changed an op's dependencies"
+        );
+        eprintln!("tt-kernels barrier analysis: merged ranges checked against unmerged, same");
+    }
+    // Keep barriers greedily: op `k` joins the run since the last kept barrier unless one of its
+    // units depends on another unit's op in that run.
+    times.lap("dependencies");
+    times.note(format!("{raw} accesses, {merged} merged"));
+    let mut classes = Vec::with_capacity(feet.len().saturating_sub(1));
+    let mut start = 0u32;
+    // The units of ops `start..k`, grown by one op a step and emptied at a kept barrier.
+    let mut since: BTreeSet<u16> = BTreeSet::new();
+    for (k, deps) in deps_all.iter().enumerate().skip(1) {
+        since.extend(feet[k - 1].keys().copied());
+        let needs = deps.values().any(|d| d.values().any(|&j| j >= start));
+        if !needs {
+            classes.push(Class::Unneeded);
+            continue;
+        }
+        let full = deps.iter().any(|(u, d)| {
+            let from: BTreeSet<u16> = d
+                .iter()
+                .filter(|&(_, &j)| j >= start)
+                .map(|(&p, _)| p)
+                .collect();
+            since.iter().all(|p| p == u || from.contains(p))
+        });
+        classes.push(if full { Class::Full } else { Class::Sparse });
+        start = k as u32;
+        since.clear();
+    }
+    times.lap("classes");
+    let unread = unread(&feet);
+    times.lap("unread");
+    times.report(feet.len());
+    Analysis {
+        ops,
+        deps: deps_all,
+        classes,
+        unknown,
+        unseen,
+        unread,
+    }
+}
+
+/// Per op, per unit it ran on: the latest op of each other unit it must follow. `merge` joins
+/// each unit's ranges first ([`coalesce`]); the dependencies are the same either way
+/// (`TT_PROBE_BARRIER_MERGE=1` checks it). Also the access counts before and after.
+type Deps = Vec<BTreeMap<u16, BTreeMap<u16, u32>>>;
+
+fn dependencies(
+    feet: &[BTreeMap<u16, Vec<Access>>],
+    mut memory: Memory,
+    merge: bool,
+) -> (Deps, usize, usize) {
     // The latest op each unit ran so far: what "everything" means for an unplaced move.
     let mut latest: BTreeMap<u16, u32> = BTreeMap::new();
     // The ops since an unplaced move, which every later access must follow.
     let mut deps_all: Vec<BTreeMap<u16, BTreeMap<u16, u32>>> = Vec::with_capacity(feet.len());
     let mut last_unknown: Option<BTreeMap<u16, u32>> = None;
+    let (mut raw, mut merged) = (0usize, 0usize);
     for (k, per) in feet.iter().enumerate() {
         let k32 = k as u32;
+        // Each unit's ranges merged: all of them are this op's on this unit, so where they meet
+        // or overlap (reads with reads, writes with writes) one touch finds and records what
+        // each would.
+        let per: BTreeMap<u16, Vec<Access>> = per
+            .iter()
+            .map(|(&u, accs)| {
+                raw += accs.len();
+                let m = if merge { coalesce(accs) } else { accs.clone() };
+                merged += m.len();
+                (u, m)
+            })
+            .collect();
+        let per = &per;
         let mut op_deps: BTreeMap<u16, BTreeMap<u16, u32>> = BTreeMap::new();
         for (&u, accs) in per {
             let mut d: BTreeMap<u16, u32> = BTreeMap::new();
@@ -732,7 +811,7 @@ pub(crate) fn analyse(
                         memory.touch(space, lo..hi, write, (u, k32), &mut d, false);
                     }
                     Access::Unknown => {
-                        add(&mut d, &latest.clone());
+                        add(&mut d, &latest);
                     }
                 }
             }
@@ -762,39 +841,91 @@ pub(crate) fn analyse(
         }
         deps_all.push(op_deps);
     }
-    // Keep barriers greedily: op `k` joins the run since the last kept barrier unless one of its
-    // units depends on another unit's op in that run.
-    let mut classes = Vec::with_capacity(feet.len().saturating_sub(1));
-    let mut start = 0u32;
-    for (k, deps) in deps_all.iter().enumerate().skip(1) {
-        let since: BTreeSet<u16> = feet[start as usize..k]
-            .iter()
-            .flat_map(|p| p.keys().copied())
-            .collect();
-        let needs = deps.values().any(|d| d.values().any(|&j| j >= start));
-        if !needs {
-            classes.push(Class::Unneeded);
-            continue;
+    (deps_all, raw, merged)
+}
+
+/// `accs` with the ranges of one space and one direction that meet or overlap joined, sorted;
+/// an unplaced move is kept once.
+fn coalesce(accs: &[Access]) -> Vec<Access> {
+    let mut ranges: Vec<(bool, Space, u64, u64)> = Vec::with_capacity(accs.len());
+    let mut unknown = false;
+    for a in accs {
+        match *a {
+            Access::Range {
+                space,
+                lo,
+                hi,
+                write,
+            } => ranges.push((write, space, lo, hi)),
+            Access::Unknown => unknown = true,
         }
-        let full = deps.iter().any(|(u, d)| {
-            let from: BTreeSet<u16> = d
-                .iter()
-                .filter(|&(_, &j)| j >= start)
-                .map(|(&p, _)| p)
-                .collect();
-            since.iter().all(|p| p == u || from.contains(p))
-        });
-        classes.push(if full { Class::Full } else { Class::Sparse });
-        start = k as u32;
     }
-    let unread = unread(&feet);
-    Analysis {
-        ops,
-        deps: deps_all,
-        classes,
-        unknown,
-        unseen,
-        unread,
+    ranges.sort_unstable();
+    let mut out: Vec<Access> = Vec::with_capacity(ranges.len() + usize::from(unknown));
+    for (write, space, lo, hi) in ranges {
+        if let Some(Access::Range {
+            space: s,
+            hi: h,
+            write: w,
+            ..
+        }) = out.last_mut()
+        {
+            if *s == space && *w == write && lo <= *h {
+                *h = (*h).max(hi);
+                continue;
+            }
+        }
+        out.push(Access::Range {
+            space,
+            lo,
+            hi,
+            write,
+        });
+    }
+    if unknown {
+        out.push(Access::Unknown);
+    }
+    out
+}
+
+/// Where [`analyse`] spends its time, printed with `TT_CAPTURE_TIMES=1` beside the capture's own
+/// laps (`Session::end_trace`).
+struct Laps(Option<(std::time::Instant, Vec<(String, f64)>)>);
+
+impl Laps {
+    fn new() -> Self {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var("TT_CAPTURE_TIMES").as_deref() == Ok("1"));
+        Laps(on.then(|| (std::time::Instant::now(), Vec::new())))
+    }
+
+    fn lap(&mut self, what: &'static str) {
+        if let Some((at, laps)) = &mut self.0 {
+            laps.push((what.into(), at.elapsed().as_secs_f64()));
+            *at = std::time::Instant::now();
+        }
+    }
+
+    fn note(&mut self, what: String) {
+        if let Some((_, laps)) = &mut self.0 {
+            laps.push((what, f64::NAN));
+        }
+    }
+
+    fn report(&self, ops: usize) {
+        if let Some((_, laps)) = &self.0 {
+            let parts: Vec<String> = laps
+                .iter()
+                .map(|(w, t)| match t.is_nan() {
+                    true => format!("({w})"),
+                    false => format!("{w} {t:.2} s"),
+                })
+                .collect();
+            eprintln!(
+                "tt-kernels barrier analysis ({ops} ops): {}",
+                parts.join(", ")
+            );
+        }
     }
 }
 
