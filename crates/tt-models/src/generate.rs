@@ -24,6 +24,8 @@
 
 use std::time::{Duration, Instant};
 
+use crate::progress::{report, Progress, Stage};
+
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Int, Tensor, TensorData, TensorPrimitive};
 use burn_tt::{
@@ -109,14 +111,17 @@ pub enum Sampler {
     Greedy,
     /// A draw from `softmax(logits / temperature)` over what top-k and then top-p keep, in that
     /// order (as `transformers`' warpers apply them):
-    /// - `top_k`: the `k` largest logits, exactly `k` (a logit tied with the `k`-th largest past
-    ///   them is left out, where `transformers` keeps it), at most `SORT_MAX / 2` (512); without
-    ///   it, the 512 largest (all of a vocabulary that small; past it, a token outside them has a
-    ///   probability no normal temperature leaves above ~`1 / vocab`);
-    /// - `top_p`: of those, by probability, the fewest whose total reaches `p`;
-    /// - the draw: the first kept token, largest first, whose running total of the kept
-    ///   probabilities passes a uniform `u` in `[0, 1)`, one a step from a generator seeded with
-    ///   `seed` on the host.
+    /// - `top_k`: the `k` largest logits and any equal to the `k`-th (`transformers` keeps ties
+    ///   too); without it, every token;
+    /// - `top_p`: of those, by probability, the fewest whose total reaches `p`, and any as
+    ///   likely as the last of them;
+    /// - the draw: Gumbel-max, the largest of `logits / temperature + g` over the kept tokens,
+    ///   `g` a Gumbel draw a token from a generator seeded with `seed` on the host
+    ///   ([`Draws::gumbel`]): exactly a draw from the kept tokens' softmax, with no sort and no
+    ///   cumulative sum.
+    ///
+    /// The cut-offs are found to [`CUT_RESOLUTION`] of a logit ([`choose`]): a token that close
+    /// to the edge of the kept set is kept with it, as a tie is.
     Sample {
         temperature: f32,
         top_k: Option<usize>,
@@ -131,46 +136,282 @@ impl Sampler {
     }
 }
 
+/// How far below the largest logit (after temperature) a token can still be drawn: a Gumbel draw
+/// from [`Draws::gumbel`] lies in about `[-2.86, 17.33]` (its uniforms in `[2^-25, 1 - 2^-25]`), so a
+/// token more than ~20.2 below the largest never wins the draw. The cut-offs are searched in the
+/// `REACH` below the largest; tokens past it are kept or not as the search ends, and are never
+/// drawn either way.
+pub const REACH: f32 = 32.0;
+
+/// Halvings of [`REACH`] a cut-off's search takes.
+pub const CUT_HALVINGS: usize = 20;
+
+/// The resolution, in logits after temperature, to which [`choose`] finds its cut-offs
+/// (`REACH / 2^CUT_HALVINGS`, ~3.1e-5: a probability within ~0.003% of the edge token's).
+pub const CUT_RESOLUTION: f32 = REACH / (1u32 << CUT_HALVINGS) as f32;
+
+/// Columns of the layout [`choose`] searches a wide row in: a `[1, vocab]` row past this many is
+/// laid out `[ceil(vocab / DENSE), DENSE]` (row-major, the tail `-inf`), whose tiles hold 32 rows
+/// each where the single row's hold one: an eager op's host work is by the tile (a 200,058-token
+/// row is 6,252 tiles one way, 224 the other).
+pub const DENSE: usize = 1024;
+
+/// The `[rows, cols]` layout [`choose`] reads a `vocab`-token row in for `sampler`
+/// ([`gumbel_tensor`]): the row as it is for a vocabulary of at most [`DENSE`]; else `DENSE`
+/// columns, or the widest multiple of 32 up to it that divides `vocab` (where a backend has no
+/// fold, a reshape with no padding), the tail of the last row padded. Dense for temperature alone
+/// too: the noise's upload is the dense tiles' (~0.9 MB at 200,058) rather than the row's (~25 MB).
+pub fn sample_layout(vocab: usize, sampler: &Sampler) -> [usize; 2] {
+    if matches!(sampler, Sampler::Greedy) || vocab <= DENSE {
+        return [1, vocab];
+    }
+    let w = (32..=DENSE)
+        .rev()
+        .step_by(32)
+        .find(|w| vocab % w == 0)
+        .unwrap_or(DENSE);
+    [vocab.div_ceil(w), w]
+}
+
+/// A sampled token's noise for a `vocab`-token row as values, laid out `[rows, cols]` row-major in
+/// [`sample_layout`] ([`gumbel_tensor`]'s data; a sampler trace's input).
+pub fn gumbel_values(draws: &mut Draws, vocab: usize, sampler: &Sampler) -> (Vec<f32>, [usize; 2]) {
+    let [r, w] = sample_layout(vocab, sampler);
+    let mut g = draws.gumbel(vocab);
+    g.resize(r * w, 0.0);
+    (g, [r, w])
+}
+
+/// A sampled token's noise for a `vocab`-token row: `vocab` Gumbel draws ([`Draws::gumbel`]) in
+/// [`sample_layout`], the padding past `vocab` zero (its logits are `-inf`).
+pub fn gumbel_tensor<B: Backend>(
+    draws: &mut Draws,
+    vocab: usize,
+    sampler: &Sampler,
+    device: &B::Device,
+) -> Tensor<B, 2> {
+    let [r, w] = sample_layout(vocab, sampler);
+    let mut g = draws.gumbel(vocab);
+    g.resize(r * w, 0.0);
+    Tensor::from_data(TensorData::new(g, [r, w]), device)
+}
+
+/// `x` (`[1, vocab]`) in [`sample_layout`]: on the card folded in one op (`burn_tt::fold_row`);
+/// elsewhere a reshape where it divides, else the row written into a `-inf` one first.
+fn laid_out<B: Backend>(x: Tensor<B, 2>) -> Tensor<B, 2> {
+    let vocab = x.dims()[1];
+    let sampled = Sampler::Sample {
+        temperature: 1.0,
+        top_k: None,
+        top_p: None,
+        seed: 0,
+    };
+    let [r, w] = sample_layout(vocab, &sampled);
+    if r == 1 {
+        return x;
+    }
+    // On the card one op whose host work is a few entries a row (`burn_tt::fold_row`), where a
+    // reshape builds a source an element and a padding `cat` or `slice_assign` more.
+    if let Some(folded) = burn_tt::fold_row(&x, w, f32::NEG_INFINITY) {
+        return folded;
+    }
+    if r * w == vocab {
+        return x.reshape([r, w]);
+    }
+    Tensor::full([1, r * w], f32::NEG_INFINITY, &x.device())
+        .slice_assign([0..1, 0..vocab], x)
+        .reshape([r, w])
+}
+
+/// `t` (`[1, 1]`) as a column of `x`'s rows, which `x`'s ops broadcast along each row natively.
+fn column<B: Backend>(t: Tensor<B, 2>, x: &Tensor<B, 2>) -> Tensor<B, 2> {
+    let r = x.dims()[0];
+    if r == 1 {
+        t
+    } else {
+        t.expand([r, 1])
+    }
+}
+
+/// `[1, 1]`: the sum of all of `x`.
+fn total<B: Backend>(x: Tensor<B, 2>) -> Tensor<B, 2> {
+    x.sum_dim(1).sum_dim(0)
+}
+
+/// `[1, 1]`: the largest of all of `x`.
+fn largest_of<B: Backend>(x: Tensor<B, 2>) -> Tensor<B, 2> {
+    x.max_dim(1).max_dim(0)
+}
+
+/// Which of `sampler`'s cut-offs apply to a `vocab`-token row: top-k (a `k` below `vocab`), top-p
+/// (a `p` below 1). Each pair is one shape of [`choose_with`]'s ops, one capture.
+pub fn cut_offs(sampler: &Sampler, vocab: usize) -> (bool, bool) {
+    match *sampler {
+        Sampler::Greedy => (false, false),
+        Sampler::Sample { top_k, top_p, .. } => (
+            top_k.is_some_and(|k| k < vocab),
+            top_p.is_some_and(|p| p < 1.0),
+        ),
+    }
+}
+
+/// A sampled choice's parameters as `[1, 1]` tensors, so a captured choice takes them as inputs
+/// ([`TracedGenerator`]'s sampler traces): `1 / temperature`, and `k` (as F32) and `p` where their
+/// cut-offs apply ([`cut_offs`]).
+pub struct SamplerInputs<B: Backend> {
+    pub inv_temperature: Tensor<B, 2>,
+    pub top_k: Option<Tensor<B, 2>>,
+    pub top_p: Option<Tensor<B, 2>>,
+}
+
+impl<B: Backend> SamplerInputs<B> {
+    /// The values, in the order [`SamplerInputs::of`] makes the tensors: `1 / temperature`, then
+    /// `k` and `p` where they apply.
+    pub fn values(sampler: &Sampler, vocab: usize) -> Vec<f32> {
+        let Sampler::Sample {
+            temperature,
+            top_k,
+            top_p,
+            ..
+        } = *sampler
+        else {
+            return Vec::new();
+        };
+        let (k, p) = cut_offs(sampler, vocab);
+        let mut v = vec![1.0 / temperature];
+        if k {
+            v.push(top_k.unwrap_or(vocab) as f32);
+        }
+        if p {
+            v.push(top_p.unwrap_or(1.0));
+        }
+        v
+    }
+
+    /// `sampler`'s parameters for a `vocab`-token row on `device`.
+    pub fn of(sampler: &Sampler, vocab: usize, device: &B::Device) -> Self {
+        let (k, p) = cut_offs(sampler, vocab);
+        let mut v = Self::values(sampler, vocab).into_iter();
+        let mut next = || {
+            Tensor::from_data(
+                TensorData::new(vec![v.next().expect("a value a tensor")], [1, 1]),
+                device,
+            )
+        };
+        let inv_temperature = next();
+        let top_k = k.then(&mut next);
+        let top_p = p.then(&mut next);
+        SamplerInputs {
+            inv_temperature,
+            top_k,
+            top_p,
+        }
+    }
+}
+
 /// `[1, 1]`: the token `sampler` chooses from `logits` (`[1, vocab]`), as Burn ops, so it runs on
-/// whichever backend `logits` lives on: on the card inside a trace, on burn-flex as its oracle.
-/// `u` (`[1, 1]`, in `[0, 1)`) is the draw, needed only by [`Sampler::Sample`].
+/// whichever backend `logits` lives on: on the card, eagerly or captured ([`TracedGenerator`]), on
+/// burn-flex as its oracle. `gumbel` ([`gumbel_tensor`]) is the draw's noise, needed only by
+/// [`Sampler::Sample`]. [`choose_with`] with the parameters made tensors here.
 pub fn choose<B: Backend>(
     logits: Tensor<B, 2>,
     sampler: &Sampler,
-    u: Option<Tensor<B, 2>>,
+    gumbel: Option<Tensor<B, 2>>,
 ) -> Tensor<B, 2, Int> {
-    let Sampler::Sample {
-        temperature,
-        top_k,
-        top_p,
-        ..
-    } = *sampler
-    else {
+    if !sampler.draws() {
         return logits.argmax(1);
-    };
-    let vocab = logits.dims()[1];
-    let x = if temperature == 1.0 {
-        logits
-    } else {
-        logits.div_scalar(temperature)
-    };
-    let k = top_k
-        .unwrap_or(SORT_MAX / 2)
-        .clamp(1, vocab.min(SORT_MAX / 2));
-    let (sorted, order) = largest(x, k);
-    let mut probs = burn::tensor::activation::softmax(sorted, 1);
-    if let Some(p) = top_p {
-        // Keep an entry while the mass before it is under `p`: the fewest whose total reaches it,
-        // the first always.
-        let before = probs.clone().cumsum(1) - probs.clone();
-        let drop = before.greater_equal_elem(p);
-        probs = probs.mask_fill(drop, 0.0);
-        probs = probs.clone() / probs.sum_dim(1);
     }
-    let u = u.expect("a draw for a sampled token");
-    let below = probs.cumsum(1).lower(u.expand([1, k]));
-    let at = below.int().sum_dim(1).clamp_max(k as i32 - 1);
-    order.gather(1, at)
+    let vocab = logits.dims()[1];
+    let inputs = SamplerInputs::of(sampler, vocab, &logits.device());
+    choose_with(
+        logits,
+        &inputs,
+        gumbel.expect("Gumbel noise for a sampled token"),
+    )
+}
+
+/// [`choose`] with the parameters as `[1, 1]` tensors: the same ops whatever their values, so a
+/// capture holds them and a replay takes new ones as inputs. No op sorts, gathers or sums
+/// cumulatively: the cut-offs are thresholds found by halving ([`CUT_HALVINGS`] steps of a compare
+/// and a sum over the row, in [`sample_layout`]), the draw one argmax (a row's, then the rows'
+/// best).
+pub fn choose_with<B: Backend>(
+    logits: Tensor<B, 2>,
+    inputs: &SamplerInputs<B>,
+    gumbel: Tensor<B, 2>,
+) -> Tensor<B, 2, Int> {
+    // Laid out first, then times `1 / temperature`: every op after this one reads the dense
+    // tiles, not the row's (a scalar product over a 200,058-token row cost ~46 ms of host work, over
+    // its dense layout well under one). A product, not a division, which is not one native op (one
+    // rounding more than `x / temperature`, which only two near-equal scores can tell).
+    let x = laid_out(logits);
+    let mut x = x.clone() * column(inputs.inv_temperature.clone(), &x);
+    // Kept tokens keep their logit; the others are `-inf`, never drawn. Each threshold is a
+    // column the rows' ops broadcast natively (`x - t`), never a row expanded from it.
+    let cut = |x: Tensor<B, 2>, below: Tensor<B, 2>| {
+        let out = (x.clone() - column(below, &x)).lower_elem(0.0);
+        x.mask_fill(out, f32::NEG_INFINITY)
+    };
+    if let Some(k) = &inputs.top_k {
+        let edge = kth_largest(&x, k);
+        x = cut(x, edge);
+    }
+    if let Some(p) = &inputs.top_p {
+        let top = largest_of(x.clone());
+        let e = (x.clone() - column(top, &x)).exp();
+        let probs = e.clone() / column(total(e), &x);
+        let edge = halving_cut(&x, |t| {
+            let out = (x.clone() - column(t, &x)).lower_elem(0.0);
+            total(probs.clone().mask_fill(out, 0.0)).greater_equal(p.clone())
+        });
+        x = cut(x, edge);
+    }
+    let s = x + gumbel;
+    let [r, w] = s.dims();
+    if r == 1 {
+        return s.argmax(1);
+    }
+    // The first of the rows' maxima, then that row's first: the first largest in row-major
+    // order, the flat row's. Each a row's argmax (one native op on the card for any width; an
+    // argmax along the rows of a matrix is not) over a row: the rows' maxima laid out as one, then
+    // the best row selected.
+    let best: Tensor<B, 2, Int> = s.clone().max_dim(1).reshape([1, r]).argmax(1);
+    let at = s.select(0, best.clone().reshape([1])).argmax(1);
+    best.mul_scalar(w as i32) + at
+}
+
+/// `[1, 1]`: the `k`-th largest of `x` (in [`sample_layout`], `k` below its count), to
+/// [`CUT_RESOLUTION`] within the [`REACH`] below the largest, by halving on a count. (The card's
+/// one-op top-k, `burn_tt::top_k_ids`, then a pick of its values from the row, cost ~100 ms of host
+/// work at a 200,058-token row, against ~a fifth of that for the halving in the dense layout.)
+fn kth_largest<B: Backend>(x: &Tensor<B, 2>, k: &Tensor<B, 2>) -> Tensor<B, 2> {
+    halving_cut(x, |t| {
+        total((x.clone() - column(t, x)).greater_equal_elem(0.0).float()).greater_equal(k.clone())
+    })
+}
+
+/// `[1, 1]`: the largest threshold `t` in the [`REACH`] below `x`'s largest for which `enough(t)`
+/// (`[1, 1]`, true at the bottom of the reach and false above some `t`, as a count or a mass of
+/// what is at least `t` is), to [`CUT_RESOLUTION`]: [`CUT_HALVINGS`] halvings of
+/// `[max - REACH, max]`, every one the same ops whatever the data, so a capture could hold them.
+/// Where `enough` holds at the largest itself, the largest; where it fails at the bottom, the
+/// bottom (every token that can be drawn is kept).
+fn halving_cut<B: Backend>(
+    x: &Tensor<B, 2>,
+    enough: impl Fn(Tensor<B, 2>) -> Tensor<B, 2, burn::tensor::Bool>,
+) -> Tensor<B, 2> {
+    let top = largest_of(x.clone());
+    let mut lo = top.clone().sub_scalar(REACH);
+    // The interval above `lo` halves each step by a width known here, so `lo` alone is carried:
+    // `lo + step` is the halving's midpoint, and the top of the interval is never needed.
+    let mut step = REACH;
+    for _ in 0..CUT_HALVINGS {
+        step /= 2.0;
+        let mid = lo.clone().add_scalar(step);
+        let ok = enough(mid.clone());
+        lo = lo.mask_where(ok, mid);
+    }
+    lo.mask_where(enough(top.clone()), top)
 }
 
 /// `[1, 1]`: the first largest of `logits` (`[1, vocab]`), `argmax(1)`'s choice, any NaN above
@@ -181,44 +422,8 @@ pub fn greedy<B: Backend>(logits: Tensor<B, 2>) -> Tensor<B, 2, Int> {
     logits.argmax(1)
 }
 
-/// The widest rows [`largest`] sorts, and so the most candidates a [`Sampler::Sample`] keeps: the
-/// longest axis the device sorts with indices (burn-tt's sort).
-pub const SORT_MAX: usize = 1024;
-
-/// The `k` largest of `x` (`[1, n]`, `k <= SORT_MAX / 2`), largest first, and their indices: rows
-/// of at most [`SORT_MAX`] each sorted, each row's `k` largest kept (the row's `k` largest are
-/// among them, and at most half of each row, so each round at least halves what is left), and
-/// those sorted again until one sort holds them all.
-fn largest<B: Backend>(x: Tensor<B, 2>, k: usize) -> (Tensor<B, 2>, Tensor<B, 2, Int>) {
-    let n = x.dims()[1];
-    let device = x.device();
-    if n <= SORT_MAX {
-        let (v, i) = x.sort_descending_with_indices(1);
-        return (v.slice([0..1, 0..k]), i.slice([0..1, 0..k]));
-    }
-    let rows = n.div_ceil(SORT_MAX);
-    let x = if rows * SORT_MAX > n {
-        let pad = Tensor::<B, 2>::full([1, rows * SORT_MAX - n], f32::NEG_INFINITY, &device);
-        Tensor::cat(vec![x, pad], 1)
-    } else {
-        x
-    };
-    let (v, i) = x.reshape([rows, SORT_MAX]).sort_descending_with_indices(1);
-    let (v, i) = (v.slice([0..rows, 0..k]), i.slice([0..rows, 0..k]));
-    // Each row's first index in `x`: fixed by the shape.
-    let first = Tensor::<B, 2, Int>::from_data(
-        TensorData::new(
-            (0..rows).map(|r| (r * SORT_MAX) as i32).collect::<Vec<_>>(),
-            [rows, 1],
-        ),
-        &device,
-    );
-    let (v, i) = (v.reshape([1, rows * k]), (i + first).reshape([1, rows * k]));
-    let (v, at) = largest(v, k);
-    (v, i.gather(1, at))
-}
-
-/// The host's uniform draws in `[0, 1)` for [`Sampler::Sample`] (SplitMix64, 24 bits a draw).
+/// The host's draws for [`Sampler::Sample`] (SplitMix64, 24 bits a draw): a stream a generation
+/// seeds once and each sampled token reads on.
 #[derive(Clone, Debug)]
 pub struct Draws(u64);
 
@@ -227,14 +432,79 @@ impl Draws {
         Draws(seed)
     }
 
-    pub fn draw(&mut self) -> f32 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
+    /// SplitMix64's step: the state advances by a constant, so the `i`-th draw after a state is a
+    /// function of the state and `i` alone, and a run of draws can be made in any order.
+    const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
+
+    fn mix(state: u64) -> u32 {
+        let mut z = state;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^= z >> 31;
-        (z >> 40) as f32 / (1u64 << 24) as f32
+        (z >> 40) as u32
     }
+
+    fn next_bits(&mut self) -> u32 {
+        self.0 = self.0.wrapping_add(Self::GOLDEN);
+        Self::mix(self.0)
+    }
+
+    /// A uniform draw in `[0, 1)`.
+    pub fn draw(&mut self) -> f32 {
+        self.next_bits() as f32 / (1u64 << 24) as f32
+    }
+
+    /// `n` Gumbel draws, `-ln(-ln u)` for uniforms `u = (bits + 0.5) / 2^24` in
+    /// `[2^-25, 1 - 2^-25]` (never 0 or 1), computed in `f64` and rounded once: a sampled token's
+    /// noise ([`choose`]), the same values whichever backend reads them. The `n` draws are made
+    /// over the host's cores (each a function of the state and its place in the stream: the same
+    /// values as one at a time; 3.1 ms for 200,058 on one core).
+    pub fn gumbel(&mut self, n: usize) -> Vec<f32> {
+        use rayon::prelude::*;
+        let base = self.0;
+        self.0 = base.wrapping_add(Self::GOLDEN.wrapping_mul(n as u64));
+        (0..n)
+            .into_par_iter()
+            .with_min_len(4096)
+            .map(|i| {
+                let bits = Self::mix(base.wrapping_add(Self::GOLDEN.wrapping_mul(i as u64 + 1)));
+                let u = (bits as f64 + 0.5) / (1u64 << 24) as f64;
+                (-(-u.ln()).ln()) as f32
+            })
+            .collect()
+    }
+}
+
+/// `sampler`'s parameters, refused by name where [`choose`] would not compute a distribution from
+/// them: a temperature that is not finite and above zero, a `top_k` of zero, a `top_p` outside
+/// `(0, 1]`.
+pub fn check_sampler(sampler: &Sampler) -> Result<(), GenerateError> {
+    let Sampler::Sample {
+        temperature,
+        top_k,
+        top_p,
+        ..
+    } = *sampler
+    else {
+        return Ok(());
+    };
+    if !(temperature.is_finite() && temperature > 0.0) {
+        return Err(GenerateError::Refused(format!(
+            "a temperature of {temperature}: a sampler's is finite and above zero (greedy \
+             decoding is `Sampler::Greedy`)"
+        )));
+    }
+    if top_k == Some(0) {
+        return Err(GenerateError::Refused(
+            "a top_k of 0: at least 1".to_string(),
+        ));
+    }
+    if let Some(p) = top_p {
+        if !(p > 0.0 && p <= 1.0) {
+            return Err(GenerateError::Refused(format!("a top_p of {p}: in (0, 1]")));
+        }
+    }
+    Ok(())
 }
 
 /// The tokens a run of next-token choices on the card produced ([`TracedGenerator::generate_tokens`]).
@@ -246,12 +516,18 @@ pub struct Tokens {
 }
 
 pub(crate) fn read<B: Backend>(logits: Tensor<B, 2>) -> Vec<f32> {
+    try_read(logits).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// [`read`], a device's failure (a gather that never came, say) returned by name.
+pub(crate) fn try_read<B: Backend>(logits: Tensor<B, 2>) -> Result<Vec<f32>, GenerateError> {
     // BF16 logits widen exactly; F32 ones are unchanged.
-    logits
-        .into_data()
-        .convert::<f32>()
+    let data = logits
+        .try_into_data()
+        .map_err(|e| GenerateError::Refused(format!("reading the logits back: {e:?}")))?;
+    data.convert::<f32>()
         .to_vec::<f32>()
-        .expect("F32 logits")
+        .map_err(|e| GenerateError::Refused(format!("the logits came back as {e:?}")))
 }
 
 /// A decoder's cache: state tensors that a step reads and returns anew.
@@ -296,26 +572,45 @@ pub(crate) fn eager<B: Backend>(
     device: &B::Device,
     mut forward: impl FnMut(Tensor<B, 2, Int>) -> Tensor<B, 2>,
 ) -> Generation {
-    let ids = |tokens: &[i32]| {
-        Tensor::<B, 2, Int>::from_data(TensorData::new(tokens.to_vec(), [1, tokens.len()]), device)
-    };
+    eager_tokens(prompt, steps, continuation, |tokens| {
+        forward(Tensor::<B, 2, Int>::from_data(
+            TensorData::new(tokens.to_vec(), [1, tokens.len()]),
+            device,
+        ))
+    })
+}
+
+/// [`eager`] for a forward function that takes the tokens as the host holds them (a model that
+/// also needs them there, such as Qwen4's n-gram hash).
+pub(crate) fn eager_tokens<B: Backend>(
+    prompt: &[i32],
+    steps: usize,
+    continuation: Option<&[i32]>,
+    mut forward: impl FnMut(&[i32]) -> Tensor<B, 2>,
+) -> Generation {
     let mut out = Generation::new(steps);
-    out.step(|| forward(ids(prompt)));
+    out.step(|| forward(prompt));
+    report(Progress::Prefill { done: 1, total: 1 });
     match continuation {
         None => {
             assert!(steps >= 1);
             for step in 0..steps {
                 let next = argmax(out.logits.last().expect("one prediction per step")) as i32;
                 out.tokens.push(next);
+                report(Progress::Token {
+                    done: step + 1,
+                    total: steps,
+                    token: next,
+                });
                 if step + 1 < steps {
-                    out.step(|| forward(ids(&[next])));
+                    out.step(|| forward(&[next]));
                 }
             }
         }
         Some(fed) => {
             out.tokens = fed.to_vec();
             for &token in fed {
-                out.step(|| forward(ids(&[token])));
+                out.step(|| forward(&[token]));
             }
         }
     }
@@ -337,6 +632,26 @@ pub trait FixedShapeDecoder<B: Backend> {
     /// An empty cache of `max_len` positions, in the model's dtype.
     fn new_cache(&self, max_len: usize, device: &B::Device) -> Self::Cache;
 
+    /// An empty cache of `max_len` positions for each of `batch` sequences, whose [`Self::step`]
+    /// takes a token of each (`[batch, 1]`) at one shared position and gives each one's logits
+    /// (`[batch, vocab]`), each row its own step's alone bit for bit (`crate::batched`,
+    /// `docs/plans/batched-decode.md`). A decoder that steps one sequence at a time refuses a
+    /// batch by name.
+    fn new_batched_cache(
+        &self,
+        max_len: usize,
+        batch: usize,
+        device: &B::Device,
+    ) -> Result<Self::Cache, GenerateError> {
+        if batch == 1 {
+            return Ok(self.new_cache(max_len, device));
+        }
+        Err(GenerateError::Refused(format!(
+            "{} decodes one sequence at a time, not a batch of {batch}",
+            std::any::type_name::<Self>()
+        )))
+    }
+
     /// `tokens` (`[1, c]` ids) from position `start` (`[1]`) on, attending only to the cache's
     /// first `len` positions (`start + c <= len`): the logits `[1, vocab]` of chunk row `last`
     /// (`[1]`), and the cache's new state with the chunk's positions written. Rows of a padded
@@ -344,7 +659,10 @@ pub trait FixedShapeDecoder<B: Backend> {
     /// anything reads them), but none at or past `max_len`: [`Shapes`] keeps a schedule's chunks
     /// inside the cache. As for [`Self::step`], the cost should follow `len`
     /// (`FixedCache::chunk_write_within`), and for rows below `len` the logits must not depend
-    /// on it.
+    /// on it. Over a batched cache ([`Self::new_batched_cache`]), a chunk of each sequence's
+    /// prompt (`[batch, c]`), every one from `start` with its last token at row `last`, and each
+    /// sequence's logits (`[batch, vocab]`), each row its own chunk's alone bit for bit
+    /// (`crate::batched`).
     fn chunk(
         &self,
         tokens: Tensor<B, 2, Int>,
@@ -354,8 +672,40 @@ pub trait FixedShapeDecoder<B: Backend> {
         cache: &Self::Cache,
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>);
 
+    /// The model's embedding table when it is kept on the host ([`crate::host_embed`]): a
+    /// [`TracedGenerator`] then uploads each step's and chunk's rows and calls
+    /// [`Self::step_rows`] and [`Self::chunk_rows`], which a model returning it implements.
+    fn host_embedding(&self) -> Option<&crate::host_embed::HostEmbedding> {
+        None
+    }
+
+    /// [`Self::chunk`] from the chunk's embedded rows (`[1, c, hidden]`, F32).
+    fn chunk_rows(
+        &self,
+        _rows: Tensor<B, 3>,
+        _start: Tensor<B, 1, Int>,
+        _last: Tensor<B, 1, Int>,
+        _len: usize,
+        _cache: &Self::Cache,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        unimplemented!("chunk_rows is for a model with a host_embedding")
+    }
+
+    /// [`Self::step`] from the token's embedded row (`[1, 1, hidden]`, F32).
+    fn step_rows(
+        &self,
+        _row: Tensor<B, 3>,
+        _position: Tensor<B, 1, Int>,
+        _len: usize,
+        _cache: &Self::Cache,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        unimplemented!("step_rows is for a model with a host_embedding")
+    }
+
     /// One token (`[1, 1]`) at `position` (`[1]`, below `len`), attending only to the cache's
-    /// first `len` positions: its logits `[1, vocab]` and the new state. A step's cost should
+    /// first `len` positions: its logits `[1, vocab]` and the new state. Over a batched cache
+    /// ([`Self::new_batched_cache`]), a token of each sequence (`[batch, 1]`), each sequence's
+    /// logits (`[batch, vocab]`). A step's cost should
     /// follow `len`, not the cache's length (`FixedCache::step_write_within`); for a position
     /// below `len`, the logits must not depend on `len`.
     fn step(
@@ -365,6 +715,86 @@ pub trait FixedShapeDecoder<B: Backend> {
         len: usize,
         cache: &Self::Cache,
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>);
+
+    /// The width of the rows the host computes for each token besides its id, if the decoder
+    /// takes any (ADR 0007: Qwen4's n-gram rows). Its steps and chunks then take them
+    /// ([`Self::step_with`], [`Self::chunk_with`]), and a traced one has them as one more input,
+    /// `[1, c, width]` F32, which each replay uploads.
+    fn host_rows(&self) -> usize {
+        0
+    }
+
+    /// The host's rows of `tokens`, which follow `history` in their sequence: `tokens.len()` rows
+    /// of [`Self::host_rows`] values, row-major.
+    fn host_input(&self, history: &[i32], tokens: &[i32]) -> Vec<f32> {
+        let _ = (history, tokens);
+        unreachable!("{} takes no host rows", std::any::type_name::<Self>())
+    }
+
+    /// [`Self::chunk`] with the host's rows of its tokens (`[1, c, width]`, padding rows
+    /// anything), for a decoder that takes them ([`Self::host_rows`]).
+    fn chunk_with(
+        &self,
+        tokens: Tensor<B, 2, Int>,
+        start: Tensor<B, 1, Int>,
+        last: Tensor<B, 1, Int>,
+        rows: Option<Tensor<B, 3>>,
+        len: usize,
+        cache: &Self::Cache,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        assert!(
+            rows.is_none(),
+            "{} takes no host rows",
+            std::any::type_name::<Self>()
+        );
+        self.chunk(tokens, start, last, len, cache)
+    }
+
+    /// [`Self::step`] with the host's row of its token (`[1, 1, width]`).
+    fn step_with(
+        &self,
+        token: Tensor<B, 2, Int>,
+        position: Tensor<B, 1, Int>,
+        rows: Option<Tensor<B, 3>>,
+        len: usize,
+        cache: &Self::Cache,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        assert!(
+            rows.is_none(),
+            "{} takes no host rows",
+            std::any::type_name::<Self>()
+        );
+        self.step(token, position, len, cache)
+    }
+}
+
+/// The host's rows of `tokens` after `history` for `model`, `c` rows (those past the tokens
+/// zero), or nothing for a decoder that takes none.
+fn host_rows<B: Backend, M: FixedShapeDecoder<B> + ?Sized>(
+    model: &M,
+    history: &[i32],
+    tokens: &[i32],
+    c: usize,
+) -> Option<Vec<f32>> {
+    let width = model.host_rows();
+    (width > 0).then(|| {
+        let mut rows = model.host_input(history, tokens);
+        assert_eq!(rows.len(), tokens.len() * width, "a row of {width} a token");
+        rows.resize(c * width, 0.0);
+        rows
+    })
+}
+
+/// [`host_rows`] as a tensor `[1, c, width]` on `device`.
+fn host_tensor<B: Backend, M: FixedShapeDecoder<B> + ?Sized>(
+    model: &M,
+    history: &[i32],
+    tokens: &[i32],
+    c: usize,
+    device: &B::Device,
+) -> Option<Tensor<B, 3>> {
+    host_rows(model, history, tokens, c)
+        .map(|rows| Tensor::from_data(TensorData::new(rows, [1, c, model.host_rows()]), device))
 }
 
 /// Why a generation was refused or failed.
@@ -432,6 +862,28 @@ pub fn schedule(len: usize, buckets: &[usize]) -> Vec<Chunk> {
     out
 }
 
+/// The largest chunk [`Shapes::for_cache`] feeds a prompt in, where the cache and its scores
+/// allow ([`score_cap`]), from [`LONG_CACHE`] positions. Measured on the 1.7B (2026-11-19, card
+/// 0, the performance contract): buckets to 1,024 against `64,128,256` at 2,048 positions took
+/// 9.0 / 11.5 / 14.1% off 512 / 1,024 / 2,000-token prompts and left 128 and 256 within noise
+/// (ABBA); 2,048 rows were not measured.
+pub const LARGEST_DEFAULT_CHUNK: usize = 1024;
+
+/// The shortest cache whose default chunks go past 256 rows. Below it a longer chunk's trace cost
+/// a 256-token prompt more than 0.5% (the 1.7B, ABBA by process: +0.9% with a 512 bucket at 512
+/// positions, +1.1% at 1,024, from the programs the extra trace makes the others restore) for
+/// 11-13% off 496-1,000-token prompts; a caller with long prompts passes its chunks.
+pub const LONG_CACHE: usize = 2048;
+
+/// The largest chunk a cache of `max_len` positions should take for its attention scores: a
+/// chunk's attention holds its scores, `[rows, max_len]`, several times over (the composition's
+/// softmax), so the largest chunk shrinks as the cache grows to keep that GDDR the same: 512 rows
+/// at 8,192 positions, 128 at 32,768, never under 64. `step224` builds the 1.7B at 32,768
+/// positions so.
+pub fn score_cap(max_len: usize) -> usize {
+    (512 * 8192 / max_len.max(1)).max(64)
+}
+
 /// The shapes a generation's steps come in: the cache's length, the chunk sizes a prompt is fed
 /// in ([`schedule`]), the lengths a decode step attends to (a step at `position` attends to the
 /// smallest length above it), and the lengths a chunk attends to (a chunk attends to the smallest
@@ -460,11 +912,45 @@ impl Shapes {
         }
     }
 
+    /// [`Self::new`] with the default chunks for a cache of `max_len` positions: powers of two
+    /// from 64 up to the largest that divides the cache (as [`schedule`] needs) and is no more
+    /// than 256 rows (from [`LONG_CACHE`] positions, [`LARGEST_DEFAULT_CHUNK`]), [`score_cap`] and
+    /// half the cache. A cache under 128 positions is one chunk; one that 64 does not divide is
+    /// refused by name when a generator is built.
+    ///
+    /// Half the cache, measured on the 1.7B (2026-11-19, card 0, ABBA by process): a chunk the
+    /// cache's length beside the others cost 128- and 1,000-token prompts 1.7% and 2.0% at 1,024
+    /// positions, where half the cache did not. The defaults are for decoders whose chunk is a few
+    /// products whatever its rows; a decoder with a recurrence stepped a row at a time (Qwen3.5's
+    /// DeltaNets) traces ops in proportion to a chunk's rows, and chooses its own.
+    pub fn for_cache(max_len: usize) -> Self {
+        let largest = if max_len < LONG_CACHE {
+            256
+        } else {
+            LARGEST_DEFAULT_CHUNK
+        };
+        let cap = largest.min(score_cap(max_len)).min((max_len / 2).max(64));
+        let sizes: Vec<usize> = std::iter::successors(Some(64usize), |c| c.checked_mul(2))
+            .take_while(|&c| c <= cap)
+            .collect();
+        let chunks = match sizes.iter().rev().find(|&&c| max_len % c == 0) {
+            Some(&largest) => sizes.into_iter().take_while(|&c| c <= largest).collect(),
+            None if max_len < 64 => vec![max_len],
+            None => vec![64],
+        };
+        Self::new(max_len, &chunks)
+    }
+
     /// The same, with decode steps attending to `steps` positions (the cache's length is added).
     pub fn with_steps(mut self, steps: &[usize]) -> Self {
         self.steps = steps.to_vec();
         self.steps.push(self.max_len);
         self
+    }
+
+    /// One decode trace, for the whole cache. The chunk traces are unchanged.
+    pub fn one_decode(self) -> Self {
+        self.with_steps(&[])
     }
 
     /// The same, with chunks attending to `prefixes` positions (the cache's length is added):
@@ -542,7 +1028,7 @@ impl Shapes {
 
     /// The `(c, len)` pairs a [`TracedGenerator`] captures: each chunk size with each length that
     /// holds it.
-    fn chunk_keys(&self) -> Vec<(usize, usize)> {
+    pub(crate) fn chunk_keys(&self) -> Vec<(usize, usize)> {
         self.chunks
             .iter()
             .flat_map(|&c| {
@@ -566,7 +1052,11 @@ impl Shapes {
 
 /// Positions a generation of `steps` tokens after `prompt` writes: the prompt's, and one for each
 /// fed-back token.
-fn check_request(prompt: &[i32], steps: usize, max_len: usize) -> Result<(), GenerateError> {
+pub(crate) fn check_request(
+    prompt: &[i32],
+    steps: usize,
+    max_len: usize,
+) -> Result<(), GenerateError> {
     if prompt.is_empty() || steps == 0 {
         return Err(GenerateError::Refused(format!(
             "a prompt of {} tokens and {steps} steps",
@@ -584,12 +1074,12 @@ fn ids<B: Backend>(tokens: &[i32], device: &B::Device) -> Tensor<B, 2, Int> {
     Tensor::from_data(TensorData::new(tokens.to_vec(), [1, tokens.len()]), device)
 }
 
-fn index<B: Backend>(i: usize, device: &B::Device) -> Tensor<B, 1, Int> {
+pub(crate) fn index<B: Backend>(i: usize, device: &B::Device) -> Tensor<B, 1, Int> {
     Tensor::from_data(TensorData::new(vec![i as i32], [1]), device)
 }
 
 /// A chunk's tokens, padded with id 0.
-fn padded(prompt: &[i32], chunk: Chunk) -> Vec<i32> {
+pub(crate) fn padded(prompt: &[i32], chunk: Chunk) -> Vec<i32> {
     let mut t = prompt[chunk.start..chunk.start + chunk.n].to_vec();
     t.resize(chunk.c, 0);
     t
@@ -609,38 +1099,45 @@ pub fn generate_fixed<B: Backend, M: FixedShapeDecoder<B>>(
     check_request(prompt, steps, shapes.max_len)?;
     let mut cache = model.new_cache(shapes.max_len, device);
     let mut out = Generation::new(steps);
+    let mut history = prompt.to_vec();
     out.step_with(|| {
         let mut logits = None;
         for chunk in schedule(prompt.len(), &shapes.chunks) {
-            let (l, state) = model.chunk(
+            let fed = &prompt[chunk.start..chunk.start + chunk.n];
+            let rows = host_tensor(model, &prompt[..chunk.start], fed, chunk.c, device);
+            let (l, state) = model.chunk_with(
                 ids(&padded(prompt, chunk), device),
                 index(chunk.start, device),
                 index(chunk.n - 1, device),
+                rows,
                 shapes.chunk_len(chunk),
                 &cache,
             );
             cache.set_state(state);
             logits = Some(l);
         }
-        Ok::<_, GenerateError>(read(logits.expect("a chunk")))
+        try_read(logits.expect("a chunk"))
     })?;
     out.decode(steps, |token, step| {
         let position = prompt.len() + step;
-        let (l, state) = model.step(
+        let rows = host_tensor(model, &history, &[token], 1, device);
+        history.push(token);
+        let (l, state) = model.step_with(
             ids(&[token], device),
             index(position, device),
+            rows,
             shapes.step_len(position),
             &cache,
         );
         cache.set_state(state);
-        Ok::<_, GenerateError>(read(l))
+        try_read(l)
     })?;
     Ok(out)
 }
 
 /// Which trace of a [`TracedGenerator`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Key {
+pub(crate) enum Key {
     /// The one-token step attending to this many positions.
     Step(usize),
     /// A chunk of `c` tokens attending to `len` positions.
@@ -675,27 +1172,157 @@ impl TracedBackend for Tt {
     }
 }
 
-fn float<B: TracedBackend, const D: usize>(t: Tensor<B, D>) -> TtTensor {
+pub(crate) fn float<B: TracedBackend, const D: usize>(t: Tensor<B, D>) -> TtTensor {
     match t.into_primitive() {
         TensorPrimitive::Float(t) => B::float_native(t),
         TensorPrimitive::QFloat(_) => unreachable!("a quantised tensor is not a step's output"),
     }
 }
 
+/// A float trace input made on `B`, resident, as the device tensor the trace reads.
+pub(crate) fn float_input<B: TracedBackend, const D: usize>(t: &Tensor<B, D>) -> TtTensor {
+    let t = float(t.clone());
+    t.ensure_resident();
+    t
+}
+
 /// A trace input made on `B`, resident, as the device tensor the trace reads.
-fn input<B: TracedBackend, const D: usize>(t: &Tensor<B, D, Int>) -> TtTensor {
+pub(crate) fn input<B: TracedBackend, const D: usize>(t: &Tensor<B, D, Int>) -> TtTensor {
     let t = B::int_native(t.clone().into_primitive());
     t.ensure_resident();
     t
 }
 
+/// `TT_BUILD_TIMES=1`: how long a generator's warm-up run or capture of one key took, and how
+/// many times the capture ran the model (a residency plan runs it two or three times).
+/// [`Progress::TraceStage`] for `key`: started (`since: None`) or finished, timed from `since`.
+fn stage(key: &str, stage: Stage, since: Option<Instant>) {
+    report(Progress::TraceStage {
+        key: key.into(),
+        stage,
+        secs: since.map(|t| t.elapsed().as_secs_f64()),
+    });
+}
+
+pub(crate) fn build_time(what: std::fmt::Arguments, since: Instant, runs: usize) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("TT_BUILD_TIMES").as_deref() == Ok("1")) {
+        eprintln!(
+            "tt-models build: {what}: {:.1} s, {runs} run(s)",
+            since.elapsed().as_secs_f64()
+        );
+    }
+}
+
+/// `capture` run with a chunk's traces reusing their own intermediates' GDDR
+/// (`burn_tt::set_capture_reuse`, `docs/plans/long-context.md` 1.G; `TT_CHUNK_REUSE=0` turns it
+/// off): a long chunk's scores are held a layer at a time, not every layer's, and their L1
+/// residency plans are made over the reused slots (G2), as the steps' are. An engine without it
+/// (a mesh) captures as before, unless `TT_CHUNK_REUSE=1` asked for it.
+pub(crate) fn with_chunk_reuse<T>(
+    device: &TtDevice,
+    capture: impl FnOnce() -> Result<T, GenerateError>,
+) -> Result<T, GenerateError> {
+    let reuse = std::env::var("TT_CHUNK_REUSE").ok();
+    let was = match reuse.as_deref() {
+        Some("0") => None,
+        asked => match burn_tt::set_capture_reuse(*device, true) {
+            Ok(was) => Some(was),
+            Err(TtError::Unsupported { .. }) if asked != Some("1") => None,
+            Err(e) => return Err(e.into()),
+        },
+    };
+    let captured = capture();
+    if let Some(was) = was {
+        burn_tt::set_capture_reuse(*device, was)?;
+    }
+    captured
+}
+
 /// A chunk's three inputs: its tokens, its first position and its last row.
-fn chunk_inputs(tokens: Vec<u32>, chunk: Chunk) -> Vec<InputPayload> {
+pub(crate) fn chunk_inputs(tokens: Vec<u32>, chunk: Chunk) -> Vec<InputPayload> {
+    fed_chunk_inputs(InputPayload::Bits(tokens), chunk)
+}
+
+/// A chunk's three inputs: its tokens ([`feed_payload`]), its first position and its last row.
+fn fed_chunk_inputs(tokens: InputPayload, chunk: Chunk) -> Vec<InputPayload> {
     vec![
-        InputPayload::Bits(tokens),
+        tokens,
         InputPayload::Bits(vec![chunk.start as u32]),
         InputPayload::Bits(vec![chunk.n as u32 - 1]),
     ]
+}
+
+/// A step's or chunk's first input: its token ids, or their embedding rows when the model keeps
+/// its table on the host ([`FixedShapeDecoder::host_embedding`]).
+enum Feed<B: Backend> {
+    Ids(Tensor<B, 2, Int>),
+    Rows(Tensor<B, 3>),
+}
+
+impl<B: TracedBackend> Feed<B> {
+    /// `c` placeholder tokens (id 0, or zero rows), as a capture or a warm-up runs them.
+    fn zeros<M: FixedShapeDecoder<B>>(model: &M, c: usize, device: &TtDevice) -> Self {
+        match model.host_embedding() {
+            None => Feed::Ids(ids(&vec![0; c], device)),
+            Some(t) => Feed::Rows(Tensor::zeros([1, c, t.hidden()], (device, DType::F32))),
+        }
+    }
+
+    /// The device tensor a trace reads this input from, resident.
+    fn input(&self) -> TtTensor {
+        match self {
+            Feed::Ids(t) => input(t),
+            Feed::Rows(t) => {
+                let t = float(t.clone());
+                t.ensure_resident();
+                t
+            }
+        }
+    }
+
+    fn step<M: FixedShapeDecoder<B>>(
+        &self,
+        model: &M,
+        position: Tensor<B, 1, Int>,
+        rows: Option<Tensor<B, 3>>,
+        len: usize,
+        cache: &M::Cache,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        match self {
+            Feed::Ids(t) => model.step_with(t.clone(), position, rows, len, cache),
+            Feed::Rows(r) => {
+                assert!(rows.is_none(), "a host embedding and host rows together");
+                model.step_rows(r.clone(), position, len, cache)
+            }
+        }
+    }
+
+    fn chunk<M: FixedShapeDecoder<B>>(
+        &self,
+        model: &M,
+        start: Tensor<B, 1, Int>,
+        last: Tensor<B, 1, Int>,
+        rows: Option<Tensor<B, 3>>,
+        len: usize,
+        cache: &M::Cache,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        match self {
+            Feed::Ids(t) => model.chunk_with(t.clone(), start, last, rows, len, cache),
+            Feed::Rows(r) => {
+                assert!(rows.is_none(), "a host embedding and host rows together");
+                model.chunk_rows(r.clone(), start, last, len, cache)
+            }
+        }
+    }
+}
+
+/// What a replay writes into a [`Feed`]: the ids, or the host table's rows of them.
+fn feed_payload<B: Backend, M: FixedShapeDecoder<B>>(model: &M, tokens: Vec<u32>) -> InputPayload {
+    match model.host_embedding() {
+        None => InputPayload::Bits(tokens),
+        Some(t) => InputPayload::F32(t.rows(&tokens)),
+    }
 }
 
 fn token(out: Vec<OutputPayload>) -> Result<i32, GenerateError> {
@@ -740,7 +1367,22 @@ pub struct TracedGenerator<'m, M: FixedShapeDecoder<B>, B: TracedBackend = Tt> {
     sampler: Sampler,
     /// The numeric contract every trace was captured under ([`Self::numerics`]).
     numerics: burn_tt::Numerics,
+    /// The sampled choice captured after each trace ([`choose_with`]), by the trace and the cut-offs
+    /// its sampler applies ([`cut_offs`]): reading the logits the trace leaves in its output, its
+    /// inputs the noise and the parameters, its output the token. Captured at a trace's first
+    /// sampled pick; `None` where the capture was refused, whose picks stay eager.
+    samplers: std::cell::RefCell<SamplerTraces>,
+    /// Whether sampled picks replay their captured choices ([`Self::set_sampler_capture`]).
+    sampler_capture: std::cell::Cell<bool>,
+    /// The sequence's tokens fed so far, for a decoder that takes host rows
+    /// ([`FixedShapeDecoder::host_rows`]): what each one's rows are computed after.
+    history: std::sync::Mutex<Vec<i32>>,
 }
+
+/// [`TracedGenerator`]'s sampler traces, by the trace whose logits they read (its address, fixed for
+/// the generator's life) and the cut-offs.
+type SamplerTraces =
+    std::collections::HashMap<(usize, bool, bool), Option<burn_tt::TracedInference>>;
 
 impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
     /// Capture `model`'s step at each length and a chunk of each size `shapes` names, over one
@@ -770,6 +1412,21 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         device: &TtDevice,
     ) -> Result<Self, GenerateError> {
         Self::build(model, shapes, device, true, Sampler::Greedy)
+    }
+
+    /// Sampled picks replay their captured choices (`true`, the default), or run them eagerly:
+    /// for gates that compare the two on one generator. Dev-facing.
+    #[doc(hidden)]
+    pub fn set_sampler_capture(&self, on: bool) {
+        self.sampler_capture.set(on);
+    }
+
+    /// The sampled choices captured after the traces so far, and those whose capture was refused
+    /// (their picks eager): a gate's evidence that a sampled generation replayed its choices.
+    pub fn sampler_traces(&self) -> (usize, usize) {
+        let s = self.samplers.borrow();
+        let captured = s.values().filter(|t| t.is_some()).count();
+        (captured, s.len() - captured)
     }
 
     /// The numeric contract the traces were captured under (ADR 0006): the model's
@@ -820,22 +1477,42 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             }
             // An eager step of each length and chunk of each size first, so what the model keeps
             // between calls (a weight transposed once for its product, a zero row) is in place
-            // before the captures, which then read it rather than make it.
+            // before the captures, which then read it rather than make it. A shape the card
+            // refuses is returned by name, so a caller can choose a shorter cache.
             for &len in &shapes.steps {
-                let (l, state) = model.step(ids(&[0], device), index(0, device), len, cache);
+                let t0 = Instant::now();
+                let key = format!("Step({len})");
+                stage(&key, Stage::WarmUp, None);
+                let feed = Feed::<B>::zeros(model, 1, device);
+                let rows = host_tensor(model, &[], &[0], 1, device);
+                let (l, state) = feed.step(model, index(0, device), rows, len, cache);
                 cache.set_state(state);
-                let _ = read(l);
+                try_read(l).map_err(|e| {
+                    GenerateError::Refused(format!("the step attending to {len} positions: {e}"))
+                })?;
+                build_time(format_args!("warm-up Step({len})"), t0, 1);
+                stage(&key, Stage::WarmUp, Some(t0));
             }
             for (c, len) in shapes.chunk_keys() {
-                let (l, state) = model.chunk(
-                    ids(&vec![0; c], device),
-                    index(0, device),
-                    index(0, device),
-                    len,
-                    cache,
-                );
+                let t0 = Instant::now();
+                let key = format!("Chunk {{ c: {c}, len: {len} }}");
+                stage(&key, Stage::WarmUp, None);
+                let feed = Feed::<B>::zeros(model, c, device);
+                let rows = host_tensor(model, &[], &[0], c, device);
+                let (l, state) =
+                    feed.chunk(model, index(0, device), index(0, device), rows, len, cache);
                 cache.set_state(state);
-                let _ = read(l);
+                try_read(l).map_err(|e| {
+                    GenerateError::Refused(format!(
+                        "the chunk of {c} tokens attending to {len} positions: {e}"
+                    ))
+                })?;
+                build_time(
+                    format_args!("warm-up Chunk {{ c: {c}, len: {len} }}"),
+                    t0,
+                    1,
+                );
+                stage(&key, Stage::WarmUp, Some(t0));
             }
         }
         let mut sets = Vec::with_capacity(caches.len());
@@ -863,31 +1540,10 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         // ([`Self::decode_token`]): its sort's programs, all held by a capture, would not fit the
         // program cache beside a model's traces.
         let cache = &caches[0];
-        for &len in &shapes.steps {
-            let token = ids::<B>(&[0], device);
-            let position = index::<B>(0, device);
-            let (tp, pp) = (input(&token), input(&position));
-            // The step may be captured twice (a residency plan, then the plan applied: `burn_tt::
-            // set_residency`), each run over the same inputs.
-            sets[0].capture(Key::Step(len), &[&tp, &pp], || {
-                let (y, state) = model.step(token.clone(), position.clone(), len, cache);
-                let next = greedy(y.clone());
-                (
-                    vec![float(y), B::int_native(next.into_primitive())],
-                    state.into_iter().map(float).collect(),
-                )
-            })?;
-        }
-
-        let prefill = caches.len() - 1;
-        let cache = &caches[prefill];
-        // A chunk's traces reuse their own intermediates' GDDR (`burn_tt::set_capture_reuse`,
-        // `docs/plans/long-context.md` 1.G; `TT_CHUNK_REUSE=0` turns it off): a long chunk's scores
-        // are held a layer at a time, not every layer's, and their L1 residency plans are made over
-        // the reused slots (G2), as the steps' are.
-        // An engine without it (a mesh) captures as before, unless `TT_CHUNK_REUSE=1` asked for it.
-        let reuse = std::env::var("TT_CHUNK_REUSE").ok();
-        let was = match reuse.as_deref() {
+        // The steps reuse their own intermediates' GDDR as the chunks do (`TT_STEP_REUSE=0` turns
+        // it off): a step holds about one layer's intermediates, not every layer's (the 27B's
+        // step 2.0 GB -> 0.1 GB; the same logits bit for bit, decode as fast).
+        let step_reuse = match std::env::var("TT_STEP_REUSE").ok().as_deref() {
             Some("0") => None,
             asked => match burn_tt::set_capture_reuse(*device, true) {
                 Ok(was) => Some(was),
@@ -895,11 +1551,56 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
                 Err(e) => return Err(e.into()),
             },
         };
-        let captured = Self::capture_chunks(model, &shapes, &mut sets[prefill], cache, device);
-        if let Some(was) = was {
+        // Every trace this build captures, for the progress reports.
+        let traces = shapes.steps.len() + shapes.chunk_keys().len();
+        let captured = std::cell::Cell::new(0);
+        for &len in &shapes.steps {
+            let token = Feed::<B>::zeros(model, 1, device);
+            let position = index::<B>(0, device);
+            let rows = host_tensor(model, &[], &[0], 1, device);
+            let (tp, pp) = (token.input(), input(&position));
+            let rp = rows.as_ref().map(float_input);
+            let mut inputs = vec![&tp, &pp];
+            inputs.extend(rp.as_ref());
+            // The step may be captured twice (a residency plan, then the plan applied: `burn_tt::
+            // set_residency`), each run over the same inputs.
+            let (t0, runs) = (Instant::now(), std::cell::Cell::new(0));
+            let pass = std::cell::Cell::new(t0);
+            let key = format!("Step({len})");
+            sets[0].capture(Key::Step(len), &inputs, || {
+                // The end of the run before (its host work included) is the start of this one.
+                if runs.get() > 0 {
+                    stage(&key, Stage::Capture(runs.get()), Some(pass.get()));
+                }
+                runs.set(runs.get() + 1);
+                pass.set(Instant::now());
+                stage(&key, Stage::Capture(runs.get()), None);
+                let (y, state) = token.step(model, position.clone(), rows.clone(), len, cache);
+                let next = greedy(y.clone());
+                (
+                    vec![float(y), B::int_native(next.into_primitive())],
+                    state.into_iter().map(float).collect(),
+                )
+            })?;
+            build_time(format_args!("capture Step({len})"), t0, runs.get());
+            stage(&key, Stage::Capture(runs.get()), Some(pass.get()));
+            captured.set(captured.get() + 1);
+            report(Progress::Trace {
+                done: captured.get(),
+                total: traces,
+                key: format!("Step({len})"),
+            });
+        }
+
+        if let Some(was) = step_reuse {
             burn_tt::set_capture_reuse(*device, was)?;
         }
-        captured?;
+        let prefill = caches.len() - 1;
+        let cache = &caches[prefill];
+        let at = (captured.get(), traces);
+        with_chunk_reuse(device, || {
+            Self::capture_chunks(model, &shapes, &mut sets[prefill], cache, device, at)
+        })?;
         Ok(Self {
             model,
             shapes,
@@ -908,6 +1609,9 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             prefill,
             sampler,
             numerics,
+            samplers: Default::default(),
+            sampler_capture: std::cell::Cell::new(true),
+            history: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -918,21 +1622,44 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         set: &mut SharedStateTraces<Key>,
         cache: &M::Cache,
         device: &TtDevice,
+        (mut done, total): (usize, usize),
     ) -> Result<(), GenerateError> {
         for (c, len) in shapes.chunk_keys() {
-            let tokens = ids::<B>(&vec![0; c], device);
+            let tokens = Feed::<B>::zeros(model, c, device);
             let start = index::<B>(0, device);
             let last = index::<B>(0, device);
-            let (tp, sp, lp) = (input(&tokens), input(&start), input(&last));
-            set.capture(Key::Chunk { c, len }, &[&tp, &sp, &lp], || {
+            let rows = host_tensor(model, &[], &[0], c, device);
+            let (tp, sp, lp) = (tokens.input(), input(&start), input(&last));
+            let rp = rows.as_ref().map(float_input);
+            let mut inputs = vec![&tp, &sp, &lp];
+            inputs.extend(rp.as_ref());
+            let (t0, runs) = (Instant::now(), std::cell::Cell::new(0));
+            let pass = std::cell::Cell::new(t0);
+            let key = format!("Chunk {{ c: {c}, len: {len} }}");
+            set.capture(Key::Chunk { c, len }, &inputs, || {
+                // The end of the run before (its host work included) is the start of this one.
+                if runs.get() > 0 {
+                    stage(&key, Stage::Capture(runs.get()), Some(pass.get()));
+                }
+                runs.set(runs.get() + 1);
+                pass.set(Instant::now());
+                stage(&key, Stage::Capture(runs.get()), None);
                 let (y, state) =
-                    model.chunk(tokens.clone(), start.clone(), last.clone(), len, cache);
+                    tokens.chunk(model, start.clone(), last.clone(), rows.clone(), len, cache);
                 let next = greedy(y.clone());
                 (
                     vec![float(y), B::int_native(next.into_primitive())],
                     state.into_iter().map(float).collect(),
                 )
             })?;
+            build_time(
+                format_args!("capture Chunk {{ c: {c}, len: {len} }}"),
+                t0,
+                runs.get(),
+            );
+            stage(&key, Stage::Capture(runs.get()), Some(pass.get()));
+            done += 1;
+            report(Progress::Trace { done, total, key });
         }
         Ok(())
     }
@@ -953,6 +1680,12 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
     /// The cache the traces share (the step's, for [`Self::with_private_prefill`]).
     pub fn cache(&self) -> &M::Cache {
         &self.caches[0]
+    }
+
+    /// The state the chunks write, on the card: after [`Self::prefill`], the prompt's cache
+    /// (what `crate::batched::TracedBatch` copies into a sequence's slot).
+    pub fn prefill_state(&self) -> &[TtTensor] {
+        self.sets[self.prefill].state()
     }
 
     /// What the traces cost each unit: the program-cache bytes they hold together (the bound on
@@ -995,13 +1728,52 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         let mut out = None;
         for chunk in schedule(prompt.len(), &self.shapes.chunks) {
             let trace = self.chunk_trace(chunk);
-            let tokens = padded(prompt, chunk)
-                .into_iter()
-                .map(|t| t as u32)
-                .collect();
-            out = Some(trace.run_outputs(chunk_inputs(tokens, chunk), &[0])?);
+            out = Some(trace.run_outputs(self.chunk_payloads(prompt, chunk), &[0])?);
         }
+        *self.history.lock().unwrap() = prompt.to_vec();
         logits(out.expect("a chunk").outputs)
+    }
+
+    /// A chunk's inputs: its tokens, first position and last row, and the host's rows of its
+    /// tokens where the model takes them.
+    fn chunk_payloads(&self, prompt: &[i32], chunk: Chunk) -> Vec<InputPayload> {
+        let tokens = padded(prompt, chunk)
+            .into_iter()
+            .map(|t| t as u32)
+            .collect();
+        let mut inputs = fed_chunk_inputs(feed_payload(self.model, tokens), chunk);
+        let fed = &prompt[chunk.start..chunk.start + chunk.n];
+        inputs.extend(
+            host_rows(self.model, &prompt[..chunk.start], fed, chunk.c).map(InputPayload::F32),
+        );
+        inputs
+    }
+
+    /// A step's inputs: its token and position, and the host's row of the token where the model
+    /// takes them, computed after the sequence's tokens before `position`, which it then joins.
+    fn step_payloads(
+        &self,
+        token: i32,
+        position: usize,
+    ) -> Result<Vec<InputPayload>, GenerateError> {
+        let mut inputs = vec![
+            feed_payload(self.model, vec![token as u32]),
+            InputPayload::Bits(vec![position as u32]),
+        ];
+        if self.model.host_rows() > 0 {
+            let mut history = self.history.lock().unwrap();
+            if history.len() < position {
+                return Err(GenerateError::Refused(format!(
+                    "a step at position {position} after {} tokens: the host's rows need every \
+                     earlier token",
+                    history.len()
+                )));
+            }
+            history.truncate(position);
+            inputs.extend(host_rows(self.model, &history, &[token], 1).map(InputPayload::F32));
+            history.push(token);
+        }
+        Ok(inputs)
     }
 
     /// The trace of `chunk`'s size attending to the length [`Shapes::chunk_len`] chooses for it.
@@ -1014,22 +1786,68 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
 
     /// Replay `trace` with `inputs` and choose its next token on the card: greedy, its own
     /// token output; a sampler, [`choose`] run on the card over its logits where it left them,
-    /// with the draw `u`. Only the token is read back.
+    /// with the draw `u`. Only the token is read back. Every trace outputs both its logits and
+    /// its greedy token, so any `sampler` chooses from any trace.
     fn pick(
         &self,
         trace: &burn_tt::TracedInference,
         inputs: Vec<InputPayload>,
-        u: f32,
+        sampler: &Sampler,
+        draws: &mut Draws,
     ) -> Result<i32, GenerateError> {
-        if !self.sampler.draws() {
+        if !sampler.draws() {
             return token(trace.run_outputs(inputs, &[1])?.outputs);
         }
         trace.run_outputs(inputs, &[])?;
-        let logits =
-            Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(trace.output_tensor(0)?));
-        let device = logits.device();
-        let u = Tensor::<TtBackend, 2>::from_data(TensorData::new(vec![u], [1, 1]), &device);
-        let next = choose(logits, &self.sampler, Some(u));
+        // On two cards a column-parallel head leaves its logits split by columns: the captured
+        // choice holds their join, each of its replays joining this replay's columns.
+        let logits = trace.output_tensor(0)?;
+        let x = Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(logits));
+        let vocab = x.dims()[1];
+        let (k, p) = cut_offs(sampler, vocab);
+        let key = (trace as *const burn_tt::TracedInference as usize, k, p);
+        let (noise, layout) = gumbel_values(draws, vocab, sampler);
+        let values = SamplerInputs::<TtBackend>::values(sampler, vocab);
+        // A replay of the choice captured after this trace: the noise and the parameters written,
+        // the token read back, no host work an op.
+        let capture = self.sampler_capture.get();
+        if let Some(Some(chosen)) = self.samplers.borrow().get(&key).filter(|_| capture) {
+            let mut payloads = vec![InputPayload::F32(noise)];
+            payloads.extend(values.iter().map(|&v| InputPayload::F32(vec![v])));
+            return token(chosen.run_outputs(payloads, &[0])?.outputs);
+        }
+        let device = x.device();
+        let g = Tensor::<TtBackend, 2>::from_data(TensorData::new(noise, layout), &device);
+        let params = SamplerInputs::<TtBackend>::of(sampler, vocab, &device);
+        let tried = self.samplers.borrow().contains_key(&key);
+        if capture && !tried {
+            // The first sampled pick after this trace: the choice captured (its run is this
+            // pick), its inputs the noise and the parameters; refused, it stays eager.
+            let native = |t: &Tensor<TtBackend, 2>| match t.clone().into_primitive() {
+                TensorPrimitive::Float(t) => t,
+                TensorPrimitive::QFloat(_) => unreachable!("the sampler's inputs are F32"),
+            };
+            let mut held = vec![native(&g), native(&params.inv_temperature)];
+            held.extend(params.top_k.iter().map(native));
+            held.extend(params.top_p.iter().map(native));
+            let refs: Vec<&burn_tt::TtTensor> = held.iter().collect();
+            let captured = burn_tt::TracedInference::capture(&refs, || {
+                vec![choose_with(x.clone(), &params, g.clone()).into_primitive()]
+            });
+            match captured {
+                Ok((chosen, out)) => {
+                    self.samplers.borrow_mut().insert(key, Some(chosen));
+                    return token(out);
+                }
+                Err(e) => {
+                    if std::env::var_os("TT_MODELS_TRACE").is_some() {
+                        eprintln!("the sampled choice stays eager: its capture was refused: {e}");
+                    }
+                    self.samplers.borrow_mut().insert(key, None);
+                }
+            }
+        }
+        let next = choose_with(x, &params, g);
         Ok(next
             .into_data()
             .to_vec::<i32>()
@@ -1037,21 +1855,36 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
     }
 
     /// Feed `prompt` from position 0 and return the token the sampler chooses after its last,
-    /// on the card (`u` its draw): only the token is read back.
-    pub fn prefill_token(&self, prompt: &[i32], u: f32) -> Result<i32, GenerateError> {
+    /// on the card (a sampler's noise read from `draws`): only the token is read back.
+    pub fn prefill_token(&self, prompt: &[i32], draws: &mut Draws) -> Result<i32, GenerateError> {
+        self.prefill_token_with(prompt, &self.sampler, draws)
+    }
+
+    /// [`Self::prefill_token`] choosing by `sampler` rather than the generator's own: a request's
+    /// sampling (a server's per-request temperature, top-k, top-p), its choice captured after the
+    /// trace at its first sampled pick ([`Self::set_sampler_capture`]).
+    pub fn prefill_token_with(
+        &self,
+        prompt: &[i32],
+        sampler: &Sampler,
+        draws: &mut Draws,
+    ) -> Result<i32, GenerateError> {
+        check_sampler(sampler)?;
         check_request(prompt, 1, self.shapes.max_len)?;
         let chunks = schedule(prompt.len(), &self.shapes.chunks);
         let last = chunks.len() - 1;
+        *self.history.lock().unwrap() = prompt.to_vec();
         for (i, chunk) in chunks.into_iter().enumerate() {
+            report(Progress::Prefill {
+                done: i,
+                total: last + 1,
+            });
             let trace = self.chunk_trace(chunk);
-            let tokens = padded(prompt, chunk)
-                .into_iter()
-                .map(|t| t as u32)
-                .collect();
+            let inputs = self.chunk_payloads(prompt, chunk);
             if i == last {
-                return self.pick(trace, chunk_inputs(tokens, chunk), u);
+                return self.pick(trace, inputs, sampler, draws);
             }
-            trace.run_outputs(chunk_inputs(tokens, chunk), &[])?;
+            trace.run_outputs(inputs, &[])?;
         }
         unreachable!("a prompt has a chunk")
     }
@@ -1063,8 +1896,21 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         &self,
         token_in: i32,
         position: usize,
-        u: f32,
+        draws: &mut Draws,
     ) -> Result<i32, GenerateError> {
+        self.decode_token_with(token_in, position, &self.sampler, draws)
+    }
+
+    /// [`Self::decode_token`] choosing by `sampler` rather than the generator's own
+    /// ([`Self::prefill_token_with`]).
+    pub fn decode_token_with(
+        &self,
+        token_in: i32,
+        position: usize,
+        sampler: &Sampler,
+        draws: &mut Draws,
+    ) -> Result<i32, GenerateError> {
+        check_sampler(sampler)?;
         if position >= self.shapes.max_len {
             return Err(GenerateError::Capacity {
                 needed: position + 1,
@@ -1075,11 +1921,8 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         let trace = self.sets[0]
             .get(Key::Step(len))
             .ok_or_else(|| GenerateError::Refused(format!("no step attending to {len}")))?;
-        let fixed = vec![
-            InputPayload::Bits(vec![token_in as u32]),
-            InputPayload::Bits(vec![position as u32]),
-        ];
-        self.pick(trace, fixed, u)
+        let fixed = self.step_payloads(token_in, position)?;
+        self.pick(trace, fixed, sampler, draws)
     }
 
     /// `steps` tokens after `prompt`, each chosen on the card by the generator's sampler, only
@@ -1095,14 +1938,21 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
             tokens: Vec::with_capacity(steps),
         };
         let t0 = Instant::now();
-        let mut next = self.prefill_token(prompt, draws.draw())?;
+        let mut next = self.prefill_token(prompt, &mut draws)?;
         out.times.push(t0.elapsed());
         out.tokens.push(next);
+        let token = |done, token| Progress::Token {
+            done,
+            total: steps,
+            token,
+        };
+        report(token(1, next));
         for step in 1..steps {
             let t0 = Instant::now();
-            next = self.decode_token(next, prompt.len() + step - 1, draws.draw())?;
+            next = self.decode_token(next, prompt.len() + step - 1, &mut draws)?;
             out.times.push(t0.elapsed());
             out.tokens.push(next);
+            report(token(step + 1, next));
         }
         Ok(out)
     }
@@ -1132,10 +1982,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         let trace = self.sets[0]
             .get(Key::Step(len))
             .ok_or_else(|| GenerateError::Refused(format!("no step attending to {len}")))?;
-        let fixed = vec![
-            InputPayload::Bits(vec![token as u32]),
-            InputPayload::Bits(vec![position as u32]),
-        ];
+        let fixed = self.step_payloads(token, position)?;
         logits(trace.run_outputs(fixed, &[0])?.outputs)
     }
 
@@ -1168,6 +2015,212 @@ mod tests {
         assert_eq!(schedule(300, &[64, 256]), [c(0, 256, 256), c(256, 44, 64)]);
     }
 
+    /// Every cache a generator is built for gets default chunks it accepts, under the scores'
+    /// cap; one 64 does not divide is refused by name.
+    #[test]
+    fn the_default_chunks_fit_every_cache() {
+        let mut caches: Vec<usize> = std::iter::successors(Some(64usize), |l| Some(l * 2))
+            .take_while(|&l| l <= 32_768)
+            .collect();
+        caches.extend([16, 48, 192, 320, 1_000 * 64, 4_032]);
+        for max_len in caches {
+            let shapes = Shapes::for_cache(max_len).checked().unwrap();
+            let largest = *shapes.chunks.last().unwrap();
+            assert!(
+                largest
+                    <= score_cap(max_len)
+                        .min(if max_len < LONG_CACHE {
+                            256
+                        } else {
+                            LARGEST_DEFAULT_CHUNK
+                        })
+                        .min(max_len / 2)
+                        .max(max_len.min(64))
+            );
+            assert_eq!(max_len % largest, 0, "{max_len}");
+            assert!(
+                shapes.chunks[0] == 64 || shapes.chunks == [max_len],
+                "{max_len}"
+            );
+        }
+        let pow2 = |hi: usize| -> Vec<usize> {
+            std::iter::successors(Some(64usize), |c| Some(c * 2))
+                .take_while(|&c| c <= hi)
+                .collect()
+        };
+        // The measured defaults (2026-11-19): 256 rows under 2,048 positions, then half the
+        // cache, 1,024 rows, the scores' cap.
+        assert_eq!(Shapes::for_cache(512).chunks, pow2(256));
+        assert_eq!(Shapes::for_cache(1024).chunks, pow2(256));
+        assert_eq!(Shapes::for_cache(2048).chunks, pow2(1024));
+        assert_eq!(Shapes::for_cache(4096).chunks, pow2(1024));
+        assert_eq!(Shapes::for_cache(8192).chunks, pow2(512));
+        assert_eq!(Shapes::for_cache(16_384).chunks, pow2(256));
+        assert_eq!(Shapes::for_cache(128).chunks, [64]);
+        assert_eq!(Shapes::for_cache(64).chunks, [64]);
+        assert_eq!(Shapes::for_cache(320).chunks, [64]);
+        assert_eq!(Shapes::for_cache(32_768).chunks, [64, 128]);
+        assert_eq!(Shapes::for_cache(16).chunks, [16]);
+        assert!(matches!(
+            Shapes::for_cache(100).checked(),
+            Err(GenerateError::Refused(_))
+        ));
+        assert_eq!([8192, 32_768, 1 << 20].map(score_cap), [512, 128, 64]);
+    }
+
+    /// `choose` on burn-flex against the contract in f64 (`Sampler::Sample`): top-k with ties,
+    /// the nucleus, then the largest of logit over temperature plus noise among what is kept;
+    /// draws the contract leaves ambiguous (two scores within 1e-4, an edge within the cut-offs'
+    /// resolution or within 1e-5 of `p`) left out. The card's side is `step212_device_sampling`.
+    #[test]
+    fn a_sampled_choice_is_the_contract_s_on_burn_flex() {
+        use burn_flex::{Flex, FlexDevice};
+        fn oracle(
+            x: &[f32],
+            k: Option<usize>,
+            p: Option<f32>,
+            t: f32,
+            g: &[f32],
+            w: f64,
+            dp: f64,
+        ) -> (usize, f64) {
+            let y: Vec<f64> = x.iter().map(|&v| v as f64 / t as f64).collect();
+            let mut kept: Vec<usize> = (0..y.len()).collect();
+            if let Some(k) = k.filter(|&k| k < y.len()) {
+                let mut s = y.clone();
+                s.sort_by(|a, b| b.total_cmp(a));
+                kept.retain(|&i| y[i] >= s[k - 1] - w);
+            }
+            if let Some(p) = p.filter(|&p| p < 1.0) {
+                let top = kept.iter().map(|&i| y[i]).fold(f64::MIN, f64::max);
+                let z: f64 = kept.iter().map(|&i| (y[i] - top).exp()).sum();
+                let mut order = kept.clone();
+                order.sort_by(|&a, &b| y[b].total_cmp(&y[a]));
+                let (mut mass, mut edge) = (0.0, top);
+                for &i in &order {
+                    edge = y[i];
+                    mass += (y[i] - top).exp() / z;
+                    if mass >= p as f64 + dp {
+                        break;
+                    }
+                }
+                kept.retain(|&i| y[i] >= edge - w);
+            }
+            let mut best = (kept[0], f64::MIN, f64::MIN);
+            for &i in &kept {
+                let v = y[i] + g[i] as f64;
+                if v > best.1 {
+                    best = (i, v, best.1);
+                } else if v > best.2 {
+                    best.2 = v;
+                }
+            }
+            (best.0, best.1 - best.2)
+        }
+        let (mut compared, mut chosen) = (0, std::collections::BTreeSet::new());
+        for (n, seed) in [(50usize, 1u64), (3000, 2), (5_000, 4), (49_152, 3)] {
+            let mut s = seed;
+            let x: Vec<f32> = (0..n)
+                .map(|_| {
+                    s = s
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    ((s >> 40) as f32 / (1u64 << 24) as f32) * 12.0 - 6.0
+                })
+                .collect();
+            let mut draws = Draws::new(seed);
+            for _ in 0..8 {
+                let g = draws.gumbel(n);
+                for (t, k, p) in [
+                    (1.0, None, None),
+                    (0.7, Some(5), None),
+                    (1.0, Some(40), Some(0.9)),
+                    (1.3, None, Some(0.5)),
+                ] {
+                    let sampler = Sampler::Sample {
+                        temperature: t,
+                        top_k: k,
+                        top_p: p,
+                        seed: 0,
+                    };
+                    let res = CUT_RESOLUTION as f64 * 2.0;
+                    let (want, gap) = oracle(&x, k, p, t, &g, 0.0, 0.0);
+                    if gap < 1e-4
+                        || [(res, 0.0), (0.0, -1e-5), (0.0, 1e-5)]
+                            .iter()
+                            .any(|&(w, dp)| oracle(&x, k, p, t, &g, w, dp).0 != want)
+                    {
+                        continue;
+                    }
+                    let lt = Tensor::<Flex, 2>::from_data(
+                        TensorData::new(x.clone(), [1, n]),
+                        &FlexDevice,
+                    );
+                    let [r, w] = sample_layout(n, &sampler);
+                    let mut laid = g.clone();
+                    laid.resize(r * w, 0.0);
+                    let gt =
+                        Tensor::<Flex, 2>::from_data(TensorData::new(laid, [r, w]), &FlexDevice);
+                    let got = choose(lt, &sampler, Some(gt))
+                        .into_data()
+                        .convert::<i32>()
+                        .to_vec::<i32>()
+                        .unwrap()[0];
+                    assert_eq!(got as usize, want, "[1, {n}] {sampler:?}");
+                    compared += 1;
+                    chosen.insert(got);
+                }
+            }
+        }
+        assert!(compared > 70, "{compared} compared");
+        // The noise reaches the choice: different draws choose different tokens.
+        assert!(chosen.len() > 20, "{} tokens chosen", chosen.len());
+    }
+
+    /// The draws made over the host's cores are the stream's, one at a time, and the stream goes
+    /// on from where they end.
+    #[test]
+    fn gumbel_draws_in_parallel_are_the_stream_s() {
+        for n in [1usize, 7, 5_000, 200_058] {
+            let (mut a, mut b) = (Draws::new(42), Draws::new(42));
+            let got = a.gumbel(n);
+            let want: Vec<f32> = (0..n)
+                .map(|_| {
+                    let u = (b.next_bits() as f64 + 0.5) / (1u64 << 24) as f64;
+                    (-(-u.ln()).ln()) as f32
+                })
+                .collect();
+            assert_eq!(got, want, "{n}");
+            assert_eq!(a.draw(), b.draw(), "{n}: the stream after");
+        }
+    }
+
+    #[test]
+    fn samplers_that_choose_nothing_are_refused_by_name() {
+        let sample = |temperature: f32, top_k: Option<usize>, top_p: Option<f32>| Sampler::Sample {
+            temperature,
+            top_k,
+            top_p,
+            seed: 0,
+        };
+        assert!(check_sampler(&Sampler::Greedy).is_ok());
+        assert!(check_sampler(&sample(0.7, Some(50), Some(0.9))).is_ok());
+        assert!(check_sampler(&sample(1.0, Some(200_000), Some(1.0))).is_ok());
+        for (bad, why) in [
+            (sample(0.0, None, None), "temperature"),
+            (sample(-1.0, None, None), "temperature"),
+            (sample(f32::NAN, None, None), "temperature"),
+            (sample(f32::INFINITY, None, None), "temperature"),
+            (sample(1.0, Some(0), None), "top_k"),
+            (sample(1.0, None, Some(0.0)), "top_p"),
+            (sample(1.0, None, Some(1.5)), "top_p"),
+            (sample(1.0, None, Some(f32::NAN)), "top_p"),
+        ] {
+            let e = check_sampler(&bad).unwrap_err().to_string();
+            assert!(e.contains(why), "{bad:?}: {e}");
+        }
+    }
+
     #[test]
     fn requests_that_do_not_fit_are_refused_by_name() {
         assert!(matches!(
@@ -1193,6 +2246,7 @@ mod tests {
         assert_eq!(Shapes::new(8, &[8, 4, 8]).checked().unwrap().chunks, [4, 8]);
         let shapes = Shapes::new(512, &[64]);
         assert_eq!(shapes.steps, [64, 128, 256, 512]);
+        assert_eq!(shapes.clone().one_decode().steps, [512]);
         assert_eq!(
             [0, 63, 64, 300, 511].map(|p| shapes.step_len(p)),
             [64, 64, 128, 512, 512]

@@ -17,8 +17,8 @@
 
 use std::collections::VecDeque;
 
+use tensix_isa::noc::{Noc0, NocCoord};
 use tt_device::{Device, Transport, TransportError, Window};
-use tt_isa::noc::{Noc0, NocCoord};
 
 use crate::link::{Dest, Dir, Link, LinkError, Mover, Source};
 use crate::matmul::{self, Fidelity, SrcRoute, MATMUL_OUT, MATMUL_STAGE};
@@ -69,10 +69,21 @@ impl std::error::Error for ShardError {}
 /// chip, in its relay tile; and where returning pieces land on chip 0.
 pub const RELAY_AT: u32 = 0x2_0000;
 
+/// How a fabric chip holds its device. `Empty` is only the instant
+/// `enable_resident` moves the device into a resident session; a chip is
+/// otherwise a bare device or the session that owns it.
+// A resident `Session` is much larger than a bare `Device`, but the enum is
+// still smaller than the `Option<Device>` + `Option<Session>` it replaced.
+#[allow(clippy::large_enum_variant)]
+enum Owner<T: Transport> {
+    Empty,
+    Device(Device<T>),
+    Session(crate::session::Session<T>),
+}
+
 /// One chip of a fabric.
 pub struct Chip<T: Transport> {
-    dev: Option<Device<T>>,
-    session: Option<crate::session::Session<T>>,
+    owner: Owner<T>,
     window: Window,
     /// Where this chip computes.
     pub compute: NocCoord<Noc0>,
@@ -93,8 +104,7 @@ impl<T: Transport> Chip<T> {
         );
         let window = dev.alloc_window(tt_device::tlb::WindowKind::TwoMib)?;
         Ok(Chip {
-            dev: Some(dev),
-            session: None,
+            owner: Owner::Device(dev),
             window,
             compute,
             relay,
@@ -106,15 +116,23 @@ impl<T: Transport> Chip<T> {
     }
 
     fn parts(&mut self) -> (&mut Device<T>, &Window) {
-        let dev = match &mut self.session {
-            Some(session) => session.device(),
-            None => self.dev.as_mut().expect("chip owns its device"),
+        let dev = match &mut self.owner {
+            Owner::Session(session) => session.device(),
+            Owner::Device(dev) => dev,
+            Owner::Empty => panic!("chip owns its device"),
         };
         (dev, &self.window)
     }
 
     pub fn session(&mut self) -> &mut crate::session::Session<T> {
-        self.session.as_mut().expect("resident fabric initialized")
+        match &mut self.owner {
+            Owner::Session(session) => session,
+            _ => panic!("resident fabric initialized"),
+        }
+    }
+
+    fn is_resident(&self) -> bool {
+        matches!(&self.owner, Owner::Session(_))
     }
 }
 
@@ -213,8 +231,11 @@ impl<T: Transport> Fabric<T> {
             return Err(ShardError::Unreachable(0));
         }
         for chip in &mut self.chips {
-            if chip.session.is_none() {
-                let dev = chip.dev.take().expect("chip device");
+            if !chip.is_resident() {
+                let dev = match std::mem::replace(&mut chip.owner, Owner::Empty) {
+                    Owner::Device(dev) => dev,
+                    _ => panic!("chip device"),
+                };
                 let mut session = crate::session::Session::open(
                     dev,
                     self.images,
@@ -225,7 +246,7 @@ impl<T: Transport> Fabric<T> {
                 session
                     .enable_dram(b, nc)
                     .map_err(|e| ShardError::Shape(e.to_string()))?;
-                chip.session = Some(session);
+                chip.owner = Owner::Session(session);
             }
         }
         Ok(())
@@ -273,7 +294,8 @@ impl<T: Transport> Fabric<T> {
             let [rt, ct] = t.grid();
             // Coalesce consecutive slots on the same source/destination
             // channels, up to one Ethernet packet's payload capacity.
-            let mut ranges: Vec<(tt_isa::dram::DramRange, tt_isa::dram::DramRange)> = Vec::new();
+            let mut ranges: Vec<(tensix_isa::dram::DramRange, tensix_isa::dram::DramRange)> =
+                Vec::new();
             for r in 0..rt {
                 for c in 0..ct {
                     let (src, dst) = (t.tile(r, c), out.tile(r, c));
@@ -282,7 +304,7 @@ impl<T: Transport> Fabric<T> {
                             && b.channel() == dst.channel()
                             && a.offset() + a.len() == src.offset()
                             && b.offset() + b.len() == dst.offset()
-                            && a.len() + src.len() <= u64::from(tt_isa::eth::mover::MAX_LEN)
+                            && a.len() + src.len() <= u64::from(tensix_isa::eth::mover::MAX_LEN)
                     }) {
                         *a = a
                             .channel()
@@ -321,7 +343,7 @@ impl<T: Transport> Fabric<T> {
     pub(crate) fn run_hops(
         &mut self,
         route: &[usize],
-        ranges: &[(tt_isa::dram::DramRange, tt_isa::dram::DramRange)],
+        ranges: &[(tensix_isa::dram::DramRange, tensix_isa::dram::DramRange)],
     ) -> Result<(), ShardError> {
         for &(source, destination) in ranges {
             for hop in 0..route.len() - 1 {
@@ -494,7 +516,7 @@ impl<T: Transport> Fabric<T> {
         let route = self.routes[chip]
             .clone()
             .ok_or(ShardError::Unreachable(chip))?;
-        let max = tt_isa::eth::mover::MAX_LEN as usize;
+        let max = tensix_isa::eth::mover::MAX_LEN as usize;
         for (i, piece) in data.chunks(max).enumerate() {
             let at = addr + (i * max) as u32;
             let len = piece.len() as u32;
@@ -538,7 +560,7 @@ impl<T: Transport> Fabric<T> {
             .clone()
             .ok_or(ShardError::Unreachable(chip))?;
         route.reverse();
-        let max = tt_isa::eth::mover::MAX_LEN as usize;
+        let max = tensix_isa::eth::mover::MAX_LEN as usize;
         let mut out = vec![0u8; len];
         for off in (0..len).step_by(max) {
             let n = max.min(len - off) as u32;
@@ -626,7 +648,7 @@ impl<T: Transport> Fabric<T> {
         fidelity: Fidelity,
         budget: u64,
     ) -> Result<Vec<f32>, ShardError> {
-        if self.chips.iter().any(|chip| chip.session.is_some()) {
+        if self.chips.iter().any(|chip| chip.is_resident()) {
             return Err(ShardError::Shape(
                 "resident fabric: use matmul_resident; legacy kernels would reset resident state"
                     .into(),
@@ -671,7 +693,7 @@ impl<T: Transport> Fabric<T> {
         mean: bool,
         budget: u64,
     ) -> Result<f32, ShardError> {
-        if self.chips.iter().any(|chip| chip.session.is_some()) {
+        if self.chips.iter().any(|chip| chip.is_resident()) {
             return Err(ShardError::Shape("resident fabric: use session reductions; legacy kernels would reset resident state".into()));
         }
         use crate::sfpu::reduce::Axis;
@@ -706,7 +728,7 @@ impl<T: Transport> Fabric<T> {
         use crate::sfpu::ops::{kind_sfpu, program};
         use crate::sfpu::reduce::{math_programs, plan_layout, roles, Axis, ReduceOp};
         use crate::sfpu::{Format, LReg, LoopPolicy, Program};
-        use tt_isa::dm::{TILE_DATA, TILE_SLOT};
+        use tensix_isa::dm::{TILE_DATA, TILE_SLOT};
 
         let [rt, ct] = [rows.div_ceil(32), cols.div_ceil(32)];
         let (outputs, per, last, dims) = match axis {
@@ -800,7 +822,7 @@ impl<T: Transport> Drop for Fabric<T> {
             let l = h.mover.link();
             for (chip, tile) in [(h.ends.0, l.a), (h.ends.1, l.b)] {
                 let c = &mut self.chips[chip];
-                if c.dev.is_some() || c.session.is_some() {
+                if !matches!(&c.owner, Owner::Empty) {
                     let (dev, window) = c.parts();
                     let _ = dev.park_e1(window, tile);
                 }

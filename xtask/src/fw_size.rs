@@ -21,16 +21,9 @@ use crate::util::workspace_root;
 
 const TARGET: &str = "riscv32im-unknown-none-elf";
 
-/// The feature sets a shipped image is built in: the read modes, and each with
-/// the profile mode's stamping. `profile,encoded-guard` is the largest B image.
-const SETS: &[(&str, &str)] = &[
-    ("safe", ""),
-    ("fast-reads", "fast-reads"),
-    ("encoded-guard", "encoded-guard"),
-    ("profile", "profile"),
-    ("profile+fast-reads", "profile,fast-reads"),
-    ("profile+encoded-guard", "profile,encoded-guard"),
-];
+/// The feature sets a shipped image is built in: the plain image, and with the profile mode's
+/// stamping, which is the larger.
+const SETS: &[(&str, &str)] = &[("safe", ""), ("profile", "profile")];
 
 /// The images loaded together on a Tensix tile in ordinary runs.
 const IMAGES: &[&str] = &["dm_b", "dm_nc", "role_t0", "role_t1", "role_t2"];
@@ -65,8 +58,7 @@ usage: cargo xtask fw-size [--set <name>]... [--symbols] [--top <n>]
   image's bytes, its slot and the room left; then the B mover's hot-path
   functions (address and size) in the safe build.
 
-  --set <name>   only these sets (safe, fast-reads, encoded-guard, profile,
-                 profile+fast-reads, profile+encoded-guard); repeatable
+  --set <name>   only these sets (safe, profile); repeatable
   --symbols      also list the largest functions of dm_b and of role_t1
   --top <n>      how many functions --symbols lists (default 30)";
 
@@ -277,7 +269,7 @@ fn functions(nm: &Path, elf: &Path) -> Result<Vec<Func>, String> {
 }
 
 /// The last path segment of a demangled name, generics and closures aside:
-/// `tt_isa::dm::record::gather_by_column` -> `gather_by_column`.
+/// `tensix_isa::dm::record::gather_by_column` -> `gather_by_column`.
 fn last_segment(name: &str) -> &str {
     let name = name
         .split('<')
@@ -337,12 +329,12 @@ mod tests {
     #[test]
     fn last_segment_drops_paths_and_generics() {
         assert_eq!(
-            last_segment("tt_isa::dm::record::gather_by_column"),
+            last_segment("tensix_isa::dm::record::gather_by_column"),
             "gather_by_column"
         );
         assert_eq!(last_segment("dm_b::run_record"), "run_record");
         assert_eq!(
-            last_segment("tt_isa::dm::record::expand_for::<true, false, dm_b::run_record::{closure#2}>::{closure#0}"),
+            last_segment("tensix_isa::dm::record::expand_for::<true, false, dm_b::run_record::{closure#2}>::{closure#0}"),
             "expand_for"
         );
     }

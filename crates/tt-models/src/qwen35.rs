@@ -32,7 +32,7 @@
 //! Text only: the checkpoint's vision tower (`model.visual.*`) and its multi-token-prediction head
 //! (`mtp.*`) are left in the file, by name ([`Qwen35::pretrained`]).
 
-use burn::module::{Module, ModuleMapper, Param};
+use burn::module::{Module, ModuleMapper, ModuleVisitor, Param};
 use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig};
 use burn::tensor::activation::{sigmoid, silu};
 use burn::tensor::backend::Backend;
@@ -40,11 +40,13 @@ use burn::tensor::module::attention;
 use burn::tensor::ops::AttentionModuleOptions;
 use burn::tensor::{Bool, DType, Distribution, Int, Tensor, TensorData};
 
+use crate::delta_rule;
 use crate::generate::{eager, EagerDecoder, FixedShapeCache, FixedShapeDecoder, Generation};
+use crate::host_embed::HostEmbedding;
 use crate::kv_cache::{CacheLayout, FixedCache, FixedWrite};
 use crate::llama::{project, repeat_kv, Precision};
 use crate::load::{load_safetensors_shards, weights_files, Layout, LoadError, Loaded};
-use crate::rope::Rope;
+use crate::rope::{Rope, Yarn};
 
 /// The shape of a Qwen3.5 text model.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,6 +60,9 @@ pub struct Qwen35Config {
     pub head_dim: usize,
     pub rotary_dim: usize,
     pub rope_theta: f64,
+    /// YaRN context extension of the rotation, `None` for the trained context
+    /// (`rope_parameters.rope_type: "yarn"`).
+    pub yarn: Option<Yarn>,
     /// Gated DeltaNet: key heads and their width, value heads and theirs, and the convolution's
     /// width in tokens.
     pub linear_k_heads: usize,
@@ -75,6 +80,16 @@ pub struct Qwen35Config {
     pub eps: f64,
     /// The output projection is the embedding table (`tie_word_embeddings`).
     pub tied_head: bool,
+    /// The DeltaNet output norm's gate: `silu(z)` in Qwen3.5, `sigmoid(z)` in Qwen4
+    /// (`output_gate_type`).
+    pub output_gate: GateActivation,
+}
+
+/// The activation of the DeltaNet output norm's gate ([`GatedNorm`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateActivation {
+    Silu,
+    Sigmoid,
 }
 
 /// Qwen3.5-4B (`Qwen/Qwen3.5-4B`, text): 32 layers of width 2560, every fourth full attention
@@ -89,6 +104,7 @@ pub const QWEN3_5_4B: Qwen35Config = Qwen35Config {
     head_dim: 256,
     rotary_dim: 64,
     rope_theta: 10_000_000.0,
+    yarn: None,
     linear_k_heads: 16,
     linear_k_dim: 128,
     linear_v_heads: 32,
@@ -100,6 +116,7 @@ pub const QWEN3_5_4B: Qwen35Config = Qwen35Config {
     layers: 32,
     eps: 1e-6,
     tied_head: true,
+    output_gate: GateActivation::Silu,
 };
 
 /// MOSS-Image-Base's text encoder (`text_encoder/` of `OpenMOSS-Team/MOSS-Image-Base`, Qwen3.5-9B's
@@ -120,6 +137,36 @@ impl Qwen35Config {
         Self { layers, ..self }
     }
 
+    /// The same architecture with its rotation extended by YaRN.
+    pub fn with_yarn(self, yarn: Yarn) -> Self {
+        Self {
+            yarn: Some(yarn),
+            ..self
+        }
+    }
+
+    /// The rotary tables of positions `start..start + t`: the plain rotation, or YaRN's
+    /// frequencies with its attention factor on both tables.
+    fn rope<B: Backend>(
+        &self,
+        start: usize,
+        t: usize,
+        dtype: DType,
+        device: &B::Device,
+    ) -> Rope<B> {
+        match self.yarn {
+            None => Rope::new(start, t, self.rotary_dim, self.rope_theta, dtype, device),
+            Some(y) => Rope::scaled(
+                start,
+                t,
+                &y.frequencies(self.rotary_dim, self.rope_theta),
+                y.attention_factor(),
+                dtype,
+                device,
+            ),
+        }
+    }
+
     /// Whether layer `index` is full attention (else a Gated DeltaNet).
     pub fn is_full(&self, index: usize) -> bool {
         (index + 1) % self.full_every == 0
@@ -135,11 +182,11 @@ impl Qwen35Config {
     }
 
     /// The convolution's channels: queries, keys and values.
-    fn conv_dim(&self) -> usize {
+    pub(crate) fn conv_dim(&self) -> usize {
         2 * self.key_dim() + self.value_dim()
     }
 
-    fn check(&self) {
+    pub(crate) fn check(&self) {
         assert!(self.layers >= 1 && self.full_every >= 1, "{self:?}");
         assert!(
             self.heads % self.kv_heads == 0,
@@ -163,7 +210,7 @@ impl Qwen35Config {
     }
 }
 
-fn linear<B: Backend>(inp: usize, out: usize, device: &B::Device) -> Linear<B> {
+pub(crate) fn linear<B: Backend>(inp: usize, out: usize, device: &B::Device) -> Linear<B> {
     LinearConfig::new(inp, out).with_bias(false).init(device)
 }
 
@@ -221,18 +268,31 @@ impl<B: Backend> CenteredNorm<B> {
     }
 }
 
-/// The DeltaNet's output norm: `rms(x) weight silu(z)`, the RMS in F32, the scale in `x`'s dtype.
+/// The DeltaNet's output norm: `rms(x) weight act(z)`, the RMS in F32, the scale in `x`'s dtype;
+/// `act` is [`Qwen35Config::output_gate`].
 #[derive(Module, Debug)]
 pub struct GatedNorm<B: Backend> {
     weight: Param<Tensor<B, 1>>,
     eps: f64,
+    /// The gate is `sigmoid(z)` ([`GateActivation::Sigmoid`]) rather than `silu(z)`.
+    sigmoid_gate: bool,
 }
 
 impl<B: Backend> GatedNorm<B> {
-    fn new(width: usize, eps: f64, device: &B::Device) -> Self {
+    fn new(width: usize, eps: f64, gate: GateActivation, device: &B::Device) -> Self {
         Self {
             weight: Param::from_tensor(Tensor::ones([width], device)),
             eps,
+            sigmoid_gate: gate == GateActivation::Sigmoid,
+        }
+    }
+
+    fn gate(&self, z: Tensor<B, 4>) -> Tensor<B, 4> {
+        let z = z.cast(DType::F32);
+        if self.sigmoid_gate {
+            sigmoid(z)
+        } else {
+            silu(z)
         }
     }
 
@@ -240,14 +300,14 @@ impl<B: Backend> GatedNorm<B> {
         let dtype = x.dtype();
         let weight = self.weight.val();
         // On the card: the scaled norm as one op (`burn_tt::rms_norm`), then the gate as
-        // `silu(z) * normed`, the chain `Tt`'s fuser runs as one op.
+        // `act(z) * normed`, the chain `Tt`'s fuser runs as one op.
         if dtype == DType::F32 && weight.dtype() == DType::F32 {
             if let Some(normed) = burn_tt::rms_norm(&x, &weight, self.eps) {
-                return silu(z.cast(DType::F32)) * normed;
+                return self.gate(z) * normed;
             }
         }
         let normed = rms(x, self.eps).cast(dtype) * weight.cast(dtype).unsqueeze::<4>();
-        (normed.cast(DType::F32) * silu(z.cast(DType::F32))).cast(dtype)
+        (normed.cast(DType::F32) * self.gate(z)).cast(dtype)
     }
 }
 
@@ -350,7 +410,7 @@ impl<B: Backend> State<B> {
 }
 
 impl<B: Backend> GatedAttention<B> {
-    fn new(cfg: &Qwen35Config, device: &B::Device) -> Self {
+    pub(crate) fn new(cfg: &Qwen35Config, device: &B::Device) -> Self {
         let (h, q, kv) = (
             cfg.hidden,
             cfg.heads * cfg.head_dim,
@@ -381,6 +441,13 @@ impl<B: Backend> GatedAttention<B> {
         }
     }
 
+    /// The q/k norms' `1 + weight` made once, and `q|k|v` as one product ([`Qwen35::prepared`]).
+    pub(crate) fn prepare(&mut self) {
+        self.q_norm.shift();
+        self.k_norm.shift();
+        self.fuse();
+    }
+
     fn fuse(&mut self) {
         if let (Some(q), Some(k), Some(v)) =
             (self.q_proj.take(), self.k_proj.take(), self.v_proj.take())
@@ -403,7 +470,7 @@ impl<B: Backend> GatedAttention<B> {
 
     /// The mixer's output `[1, t, hidden]` for the normed `x`, the step's keys and values written
     /// into `k`/`v` at `start..start + t`.
-    fn forward(
+    pub(crate) fn forward(
         &self,
         cfg: &Qwen35Config,
         x: Tensor<B, 3>,
@@ -465,7 +532,7 @@ impl<B: Backend> GatedAttention<B> {
     /// token) sets, with each group of query heads folded into the rows, as
     /// `crate::llama::Layer::forward` does. The output and the layer's new keys and values.
     #[allow(clippy::too_many_arguments)]
-    fn forward_fixed(
+    pub(crate) fn forward_fixed(
         &self,
         cfg: &Qwen35Config,
         x: Tensor<B, 3>,
@@ -546,7 +613,7 @@ fn l2norm<B: Backend, const D: usize>(x: Tensor<B, D>) -> Tensor<B, D> {
 }
 
 impl<B: Backend> GatedDeltaNet<B> {
-    fn new(cfg: &Qwen35Config, device: &B::Device) -> Self {
+    pub(crate) fn new(cfg: &Qwen35Config, device: &B::Device) -> Self {
         let (h, vh) = (cfg.hidden, cfg.linear_v_heads);
         Self {
             in_proj_qkv: Some(linear(h, cfg.conv_dim(), device)),
@@ -574,7 +641,7 @@ impl<B: Backend> GatedDeltaNet<B> {
                 device,
             )),
             dt_bias: Param::from_tensor(Tensor::ones([vh], device)),
-            norm: GatedNorm::new(cfg.linear_v_dim, cfg.eps, device),
+            norm: GatedNorm::new(cfg.linear_v_dim, cfg.eps, cfg.output_gate, device),
             out_proj: linear(cfg.value_dim(), h, device),
         }
     }
@@ -671,7 +738,7 @@ impl<B: Backend> GatedDeltaNet<B> {
     }
 
     /// The constants a step would otherwise make again ([`Qwen35::prepared`]).
-    fn prepare(&mut self, cfg: &Qwen35Config) {
+    pub(crate) fn prepare(&mut self, cfg: &Qwen35Config) {
         if let (Some(qkv), Some(z), Some(b), Some(a)) = (
             self.in_proj_qkv.take(),
             self.in_proj_z.take(),
@@ -701,13 +768,17 @@ impl<B: Backend> GatedDeltaNet<B> {
     /// A chunk's padding rows (`padding`) leave `conv` and `s` as the prompt's last row left them:
     /// their decay is 1 and their write strength 0, so the recurrence carries the state through
     /// them unchanged, and the convolution keeps the inputs that end at the prompt's last token.
-    fn forward(
+    /// `chunked` (positions `0, 1, …` on the device) computes a chunk of tokens by
+    /// [`delta_rule::chunked`] instead of token by token ([`delta_rule::by_token`]): the
+    /// performance contract's choice ([`Qwen35::chunked_delta`]).
+    pub(crate) fn forward(
         &self,
         cfg: &Qwen35Config,
         x: Tensor<B, 3>,
         conv: &mut Tensor<B, 3>,
         s: &mut Tensor<B, 4>,
         padding: Option<&Padding<B>>,
+        chunked: Option<&Tensor<B, 1, Int>>,
     ) -> Tensor<B, 3> {
         let [n, t, _] = x.dims();
         let stream = x.dtype();
@@ -732,6 +803,15 @@ impl<B: Backend> GatedDeltaNet<B> {
         // The decay, in log space, `[1, t, v_heads]`: `-(exp(A_log) softplus)`, the negation on
         // the rate (the same bits).
         let g = neg_rate * softplus(a + bias);
+        // The chunked rule's log decay, `[1, v_heads, t, 1]`, a padding row's 0.
+        let log_decay = || {
+            let g = match padding {
+                None => g.clone(),
+                Some(p) => g.clone().mask_fill(p.rows.clone(), 0.0),
+            };
+            g.swap_dims(1, 2).unsqueeze_dim::<4>(3)
+        };
+        let log_decay = (t > 1 && chunked.is_some()).then(log_decay);
         // Per token and head, `[1, t, v_heads]`: the decay factor and the write strength, a
         // padding row's 1 and 0 (exact: `s 1 = s`, and the update it adds is zeros).
         let (decay, beta) = match padding {
@@ -776,35 +856,32 @@ impl<B: Backend> GatedDeltaNet<B> {
         // Each token's decay as a column of the state's `[v_heads k_dim, v_dim]` matrix, `[1, t,
         // v_heads, k_dim]`: the card multiplies the state by a column where it lies, where a
         // scalar a head would first be expanded to the state's whole size.
-        let decay = decay.unsqueeze_dim::<4>(3).expand([n, t, vh, kd]);
         let beta = beta.swap_dims(1, 2).unsqueeze_dim::<4>(3);
-
-        let mut outs = Vec::with_capacity(t);
-        for i in 0..t {
-            let row =
-                |x: &Tensor<B, 4>, width: usize| x.clone().slice([0..n, 0..vh, i..i + 1, 0..width]);
-            let (q_i, k_i, v_i) = (row(&q, kd), row(&k, kd), row(&v, vd));
-            let decay_i = decay
-                .clone()
-                .slice([0..n, i..i + 1, 0..vh, 0..kd])
-                .reshape([n, vh, kd, 1]);
-            let state = s.clone() * decay_i;
-            // What the state already predicts for this key, and the correction written for it
-            // (the key as a column: `k^T`, the same values).
-            let predicted = k_i.clone().matmul(state.clone());
-            let delta = (v_i - predicted) * row(&beta, 1);
-            let state = state + k_i.reshape([n, vh, kd, 1]).matmul(delta);
-            outs.push(q_i.matmul(state.clone()));
-            *s = state;
-        }
-        let out = Tensor::cat(outs, 2).swap_dims(1, 2).cast(stream);
+        let out = match (log_decay, chunked) {
+            (Some(g), Some(positions)) => delta_rule::chunked(q, k, v, g, beta, s, positions),
+            _ => {
+                let decay = decay.unsqueeze_dim::<4>(3).expand([n, t, vh, kd]);
+                delta_rule::by_token(q, k, v, decay, beta, s)
+            }
+        };
+        let out = out.swap_dims(1, 2).cast(stream);
         let out = self.norm.forward(out, z).reshape([n, t, value_dim]);
         project(out, &self.out_proj)
     }
 }
 
 impl<B: Backend> Mlp<B> {
-    fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+    /// A SwiGLU MLP of inner width `ff`.
+    pub(crate) fn new(hidden: usize, ff: usize, device: &B::Device) -> Self {
+        Self {
+            gate_proj: Some(linear(hidden, ff, device)),
+            up_proj: Some(linear(hidden, ff, device)),
+            down_proj: linear(ff, hidden, device),
+            gate_up: None,
+        }
+    }
+
+    pub(crate) fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
         let (gate, up) = match (&self.gate_up, &self.gate_proj, &self.up_proj) {
             (Some(gate_up), _, _) => {
                 let y = project(x, gate_up);
@@ -819,7 +896,7 @@ impl<B: Backend> Mlp<B> {
     }
 
     /// `gate|up` as one product.
-    fn fuse(&mut self) {
+    pub(crate) fn fuse(&mut self) {
         if let (Some(gate), Some(up)) = (self.gate_proj.take(), self.up_proj.take()) {
             self.gate_up = Some(concat(&[gate, up]));
         }
@@ -847,12 +924,17 @@ fn concat<B: Backend>(parts: &[Linear<B>]) -> Linear<B> {
         })
         .collect();
     let width: usize = datas.iter().map(|(_, c)| c).sum();
-    let mut out = Vec::with_capacity(rows * width);
-    for r in 0..rows {
+    // Row by row in parallel: each output row is the parts' rows side by side. A 27B layer's
+    // `gate|up` is 5120 rows of 2 x 17408 floats; one thread took seconds for it.
+    use rayon::prelude::*;
+    let mut out = vec![0f32; rows * width];
+    out.par_chunks_mut(width).enumerate().for_each(|(r, row)| {
+        let mut at = 0;
         for (v, cols) in &datas {
-            out.extend_from_slice(&v[r * cols..(r + 1) * cols]);
+            row[at..at + cols].copy_from_slice(&v[r * cols..(r + 1) * cols]);
+            at += cols;
         }
-    }
+    });
     drop(datas);
     let whole = Tensor::<B, 2>::from_data(TensorData::new(out, [rows, width]), &device);
     Linear {
@@ -875,6 +957,19 @@ fn split_columns<B: Backend, const N: usize>(y: Tensor<B, 3>, at: [usize; N]) ->
 }
 
 impl<B: Backend> Layer<B> {
+    /// [`Qwen35::prepared`] for this layer alone: the same arithmetic, one layer at a time.
+    fn prepare(&mut self, cfg: &Qwen35Config) {
+        self.input_layernorm.shift();
+        self.post_attention_layernorm.shift();
+        if let Some(attn) = &mut self.self_attn {
+            attn.prepare();
+        }
+        if let Some(net) = &mut self.linear_attn {
+            net.prepare(cfg);
+        }
+        self.mlp.fuse();
+    }
+
     fn new(cfg: &Qwen35Config, index: usize, device: &B::Device) -> Self {
         let full = cfg.is_full(index);
         Self {
@@ -882,12 +977,7 @@ impl<B: Backend> Layer<B> {
             linear_attn: (!full).then(|| GatedDeltaNet::new(cfg, device)),
             self_attn: full.then(|| GatedAttention::new(cfg, device)),
             post_attention_layernorm: CenteredNorm::new(cfg.hidden, cfg.eps, device),
-            mlp: Mlp {
-                gate_proj: Some(linear(cfg.hidden, cfg.ff, device)),
-                up_proj: Some(linear(cfg.hidden, cfg.ff, device)),
-                down_proj: linear(cfg.ff, cfg.hidden, device),
-                gate_up: None,
-            },
+            mlp: Mlp::new(cfg.hidden, cfg.ff, device),
         }
     }
 
@@ -898,11 +988,12 @@ impl<B: Backend> Layer<B> {
         rope: &Rope<B>,
         start: usize,
         state: &mut LayerState<B>,
+        chunked: Option<&Tensor<B, 1, Int>>,
     ) -> Tensor<B, 3> {
         let h = self.input_layernorm.forward(x.clone());
         let mixed = match (state, &self.linear_attn, &self.self_attn) {
             (LayerState::Recurrent { conv, s }, Some(net), None) => {
-                net.forward(cfg, h, conv, s, None)
+                net.forward(cfg, h, conv, s, None, chunked)
             }
             (LayerState::Attention { k, v }, None, Some(attn)) => {
                 attn.forward(cfg, h, rope, start, k, v)
@@ -931,7 +1022,14 @@ impl<B: Backend> Layer<B> {
                 let [_, _, past, c] = a.dims();
                 let mut conv = a.reshape([1, past, c]);
                 let mut s = b;
-                let y = net.forward(cfg, h, &mut conv, &mut s, at.padding.as_ref());
+                let y = net.forward(
+                    cfg,
+                    h,
+                    &mut conv,
+                    &mut s,
+                    at.padding.as_ref(),
+                    at.chunked.as_ref(),
+                );
                 (y, [conv.reshape([1, 1, past, c]), s])
             }
             (None, Some(attn)) => {
@@ -949,7 +1047,7 @@ impl<B: Backend> Layer<B> {
 
 /// A padded chunk's rows past the prompt, for a DeltaNet ([`GatedDeltaNet::forward`]).
 #[derive(Clone, Debug)]
-struct Padding<B: Backend> {
+pub(crate) struct Padding<B: Backend> {
     /// `[1, c, v_heads]`: set on the rows past the prompt's last.
     rows: Tensor<B, 3, Bool>,
     /// The `conv_kernel - 1` rows of `[carried inputs, chunk]` that end at the prompt's last token.
@@ -958,18 +1056,21 @@ struct Padding<B: Backend> {
 
 /// What every layer of a fixed-shape step shares: where an attention layer writes and what it
 /// attends to, the rotary rows of the step's positions, and a chunk's padding.
-struct FixedAt<B: Backend> {
+pub(crate) struct FixedAt<B: Backend> {
+    /// The cache's positions when the DeltaNets run a chunk at a time ([`Qwen35::chunked_delta`]).
+    pub(crate) chunked: Option<Tensor<B, 1, Int>>,
     /// Where the keys and values go, and that write's mask with each row repeated for the query
     /// heads folded into it (`None` for a model without attention layers).
-    attend: Option<(FixedWrite<B>, Tensor<B, 4, Bool>)>,
-    rope: Rope<B>,
-    padding: Option<Padding<B>>,
+    pub(crate) attend: Option<(FixedWrite<B>, Tensor<B, 4, Bool>)>,
+    pub(crate) rope: Rope<B>,
+    pub(crate) padding: Option<Padding<B>>,
 }
 
 /// The Qwen3.5 text model.
 #[derive(Module, Debug)]
 pub struct Qwen35<B: Backend> {
-    embed_tokens: Embedding<B>,
+    /// The embedding table, `None` when it is kept on the host (`host`).
+    embed_tokens: Option<Embedding<B>>,
     layers: Vec<Layer<B>>,
     norm: CenteredNorm<B>,
     /// The output projection, absent when it is the embedding table ([`Qwen35Config::tied_head`]).
@@ -986,10 +1087,69 @@ pub struct Qwen35<B: Backend> {
     /// The full-attention layers' KV cache dtype where it is not the stream's: BF16 under the
     /// performance contract ([`Qwen35::for_inference`], as `Llama`'s). Not a parameter.
     kv: Option<DType>,
+    /// The embedding table in host memory ([`crate::quant::WeightOptions::host_embedding`]):
+    /// `embed_tokens` is then `None`. Not a parameter.
+    host: Option<std::sync::Arc<HostEmbedding>>,
+    /// The KV cache stored block-float ([`crate::quant::WeightOptions::kv_block_float`]): what
+    /// [`FixedShapeDecoder::new_cache`] does to a new cache's keys and values. Not a parameter.
+    kv_store: Option<KvStore>,
+}
+
+/// How a new KV cache's keys and values are stored when the model keeps them block-float: the
+/// backend's storage conversion, made where the backend is known to have one
+/// (`burn_tt::storage::StorageBackend`) and kept without the backend in its type, so the model's
+/// module derive passes over it.
+#[derive(Clone)]
+struct KvStore {
+    format: burn_tt::storage::BfpFormat,
+    store: std::sync::Arc<StoreFn>,
+}
+
+/// A tensor in, the same tensor stored in the format out, the backend erased.
+type StoreFn = dyn Fn(Box<dyn std::any::Any>) -> Box<dyn std::any::Any> + Send + Sync;
+
+impl std::fmt::Debug for KvStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "KvStore({:?})", self.format)
+    }
+}
+
+impl KvStore {
+    fn of<B: burn_tt::storage::StorageBackend>(format: burn_tt::storage::BfpFormat) -> Self {
+        use burn_tt::storage::{StorageFormat, TensorStorageExt};
+        let storage = match format {
+            burn_tt::storage::BfpFormat::Bfp8 => StorageFormat::Bfp8,
+            burn_tt::storage::BfpFormat::Bfp4 => StorageFormat::Bfp4,
+            burn_tt::storage::BfpFormat::Bfp2 => StorageFormat::Bfp2,
+        };
+        Self {
+            format,
+            store: std::sync::Arc::new(move |t: Box<dyn std::any::Any>| {
+                let t = *t
+                    .downcast::<Tensor<B, 4>>()
+                    .expect("a cache tensor of the model's backend");
+                // Interleaved, as the row scatter that writes it takes it.
+                Box::new(t.with_row_storage(storage)) as Box<dyn std::any::Any>
+            }),
+        }
+    }
+
+    fn store<B: Backend>(&self, t: Tensor<B, 4>) -> Tensor<B, 4> {
+        *(self.store)(Box::new(t))
+            .downcast::<Tensor<B, 4>>()
+            .expect("a cache tensor of the model's backend")
+    }
+}
+
+/// Whether a checkpoint name is the text model's embedding table.
+pub fn is_embed_table(name: &str) -> bool {
+    name.trim_start_matches("model.")
+        .trim_start_matches("language_model.")
+        == "embed_tokens.weight"
 }
 
 /// Widens every float parameter to F32.
-struct ToF32;
+pub(crate) struct ToF32;
 
 impl<B: Backend> ModuleMapper<B> for ToF32 {
     fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
@@ -1008,7 +1168,7 @@ impl<B: Backend> Qwen35<B> {
     pub fn new(config: &Qwen35Config, device: &B::Device) -> Self {
         config.check();
         Self {
-            embed_tokens: EmbeddingConfig::new(config.vocab, config.hidden).init(device),
+            embed_tokens: Some(EmbeddingConfig::new(config.vocab, config.hidden).init(device)),
             layers: (0..config.layers)
                 .map(|i| Layer::new(config, i, device))
                 .collect(),
@@ -1018,6 +1178,8 @@ impl<B: Backend> Qwen35<B> {
             numerics: None,
             stream: None,
             kv: None,
+            kv_store: None,
+            host: None,
         }
     }
 
@@ -1025,14 +1187,47 @@ impl<B: Backend> Qwen35<B> {
         &self.config
     }
 
+    /// The model with its embedding table in host memory: `table` (the device table's values)
+    /// replaces it, and GDDR keeps nothing of it. Refused for a tied head, whose
+    /// product reads the table on the card.
+    pub fn with_host_embedding(mut self, table: HostEmbedding) -> Result<Self, LoadError> {
+        let cfg = &self.config;
+        if cfg.tied_head {
+            return Err(LoadError::Mismatch(vec![
+                "host embedding: the head is the table, so the table stays on the card".into(),
+            ]));
+        }
+        if (table.vocab(), table.hidden()) != (cfg.vocab, cfg.hidden) {
+            return Err(LoadError::Mismatch(vec![format!(
+                "host embedding: a table of {}x{} for a model of {}x{}",
+                table.vocab(),
+                table.hidden(),
+                cfg.vocab,
+                cfg.hidden
+            )]));
+        }
+        self.embed_tokens = None;
+        self.host = Some(std::sync::Arc::new(table));
+        Ok(self)
+    }
+
     /// The embedding table, `[vocab, hidden]` (also the output head when it is tied).
+    /// Panics for a model whose table is on the host ([`Self::with_host_embedding`]).
     pub fn embed_table(&self) -> Tensor<B, 2> {
-        self.embed_tokens.weight.val()
+        self.device_table().weight.val()
+    }
+
+    fn device_table(&self) -> &Embedding<B> {
+        self.embed_tokens
+            .as_ref()
+            .expect("the embedding table is on the host")
     }
 
     /// The device the parameters are on.
     pub fn device(&self) -> B::Device {
-        self.embed_tokens.weight.val().device()
+        // The final norm's: the table may be on the host, and reading a lazy table's device
+        // would make it.
+        self.norm.weight.val().device()
     }
 
     /// A pretrained Qwen3.5 checkpoint in `files` of `vendor/weights/<weights>/` whose text shape
@@ -1111,17 +1306,7 @@ impl<B: Backend> Qwen35<B> {
     pub fn prepared(mut self) -> Self {
         let cfg = self.config;
         for layer in &mut self.layers {
-            layer.input_layernorm.shift();
-            layer.post_attention_layernorm.shift();
-            if let Some(attn) = &mut layer.self_attn {
-                attn.q_norm.shift();
-                attn.k_norm.shift();
-                attn.fuse();
-            }
-            if let Some(net) = &mut layer.linear_attn {
-                net.prepare(&cfg);
-            }
-            layer.mlp.fuse();
+            layer.prepare(&cfg);
         }
         self.norm.shift();
         self
@@ -1145,19 +1330,52 @@ impl<B: Backend> Qwen35<B> {
 
     /// The embedding rows of `tokens` `[1, t]`, as `[1, t, hidden]`, in the stream's dtype: a BF16
     /// table's rows widened (exactly) to an F32 stream ([`Qwen35::for_inference`]).
+    /// With the table on the host the ids are read back first (eager use only: a traced step
+    /// takes the rows as its input, [`FixedShapeDecoder::step_rows`]).
     pub fn embed(&self, tokens: Tensor<B, 2, Int>) -> Tensor<B, 3> {
-        let rows = self.embed_tokens.forward(tokens);
+        let rows = match &self.host {
+            None => self.device_table().forward(tokens),
+            Some(table) => {
+                let device = tokens.device();
+                let ids: Vec<u32> = tokens
+                    .into_data()
+                    .convert::<i64>()
+                    .iter::<i64>()
+                    .map(|t| t as u32)
+                    .collect();
+                let t = ids.len();
+                Tensor::from_data(
+                    TensorData::new(table.rows(&ids), [1, t, table.hidden()]),
+                    &device,
+                )
+            }
+        };
+        self.in_stream(rows)
+    }
+
+    /// `rows` in the stream's dtype (an exact widening from a BF16 table's).
+    fn in_stream(&self, rows: Tensor<B, 3>) -> Tensor<B, 3> {
         match self.stream {
             Some(stream) if rows.dtype() != stream => rows.cast(stream),
             _ => rows,
         }
     }
 
+    /// Whether the DeltaNets compute a chunk of tokens at once ([`delta_rule::chunked`]): under
+    /// the performance contract. The reference contract keeps the token-by-token recurrence, bit
+    /// for bit, so a prompt fed at once and in chunks agree exactly there.
+    fn chunked_delta(&self) -> bool {
+        self.numerics == Some(burn_tt::Numerics::Performance)
+    }
+
     /// The residual stream's dtype: the embedding table's, unless [`Qwen35::for_inference`] stored
     /// the table in another.
     fn stream_dtype(&self) -> DType {
-        self.stream
-            .unwrap_or_else(|| self.embed_tokens.weight.val().dtype())
+        self.stream.unwrap_or_else(|| match &self.embed_tokens {
+            Some(table) => table.weight.val().dtype(),
+            // The host table's rows are F32.
+            None => DType::F32,
+        })
     }
 
     /// The full-attention layers' KV cache dtype: [`Qwen35::for_inference`]'s choice, else the
@@ -1211,9 +1429,11 @@ impl<B: Backend> Qwen35<B> {
             x = x.cast(dtype);
         }
         let cfg = &self.config;
-        let rope = Rope::new(start, t, cfg.rotary_dim, cfg.rope_theta, dtype, &x.device());
+        let rope = cfg.rope(start, t, dtype, &x.device());
+        let chunked =
+            (self.chunked_delta() && t > 1).then(|| Tensor::arange(0..t as i64, &x.device()));
         for (layer, s) in self.layers.iter().zip(state.layers.iter_mut()) {
-            x = layer.forward(cfg, x, &rope, start, s);
+            x = layer.forward(cfg, x, &rope, start, s, chunked.as_ref());
         }
         state.len += t;
         self.norm.forward(x)
@@ -1251,7 +1471,7 @@ impl<B: Backend> Qwen35<B> {
                 // A BF16 table under an F32 stream ([`Qwen35::for_inference`]: the table stored
                 // once, for its lookup and this head) is multiplied as its values are, with an F32
                 // result, one product reading it where it lies (`burn_tt::matmul_wide`).
-                let table = self.embed_tokens.weight.val();
+                let table = self.embed_table();
                 if last.dtype() == DType::F32 && table.dtype() == DType::BF16 {
                     let t = table.transpose();
                     return burn_tt::matmul_wide(&last, &t)
@@ -1264,6 +1484,30 @@ impl<B: Backend> Qwen35<B> {
 }
 
 impl<B: burn_tt::storage::StorageBackend> Qwen35<B> {
+    /// The KV cache the contract keeps: under the performance contract BF16, F32 with
+    /// [`WeightOptions::f32_kv_cache`], or block-float with [`WeightOptions::kv_block_float`]
+    /// (keys and values F32 as they are made, stored block-float as they are written).
+    ///
+    /// [`WeightOptions::f32_kv_cache`]: crate::quant::WeightOptions::f32_kv_cache
+    /// [`WeightOptions::kv_block_float`]: crate::quant::WeightOptions::kv_block_float
+    fn set_kv(&mut self, numerics: burn_tt::Numerics, options: crate::quant::WeightOptions) {
+        let performance = numerics == burn_tt::Numerics::Performance;
+        self.kv_store = None;
+        match options.kv_block_float.filter(|_| performance) {
+            Some(format) => {
+                self.kv = Some(DType::F32);
+                self.kv_store = Some(KvStore::of::<B>(format));
+            }
+            None if performance && !options.f32_kv_cache => self.kv = Some(DType::BF16),
+            None => {}
+        }
+    }
+
+    /// The block-float format the KV cache is stored in, if any.
+    pub fn kv_block_float(&self) -> Option<burn_tt::storage::BfpFormat> {
+        self.kv_store.as_ref().map(|s| s.format)
+    }
+
     /// The model as inference runs it under the numeric contract `numerics` (ADR 0006): every
     /// matrix in the contract's format ([`crate::quant::Plan::for_numerics`]: BF16 under the
     /// reference contract, BFP8 under the performance one, BFP4 `gate|up` with
@@ -1287,10 +1531,8 @@ impl<B: burn_tt::storage::StorageBackend> Qwen35<B> {
         model.numerics = Some(numerics);
         model.stream = Some(stream);
         // The performance contract's KV cache is BF16, as `Llama`'s
-        // ([`crate::quant::WeightOptions::f32_kv_cache`] opts out).
-        if numerics == burn_tt::Numerics::Performance && !options.f32_kv_cache {
-            model.kv = Some(DType::BF16);
-        }
+        // ([`crate::quant::WeightOptions::f32_kv_cache`] opts out), or block-float.
+        model.set_kv(numerics, options);
         model
     }
 
@@ -1306,6 +1548,754 @@ impl<B: burn_tt::storage::StorageBackend> Qwen35<B> {
             &crate::quant::Native,
         )
     }
+
+    /// [`Qwen35::pretrained`] in F32, then [`Qwen35::prepared`] and [`Qwen35::for_inference`]
+    /// under `numerics` and `options`, done **one layer at a time**: a layer is read, widened,
+    /// prepared and stored in its format before the next is read. The whole-model path holds every
+    /// layer in F32 at once (a 27B checkpoint is 54 GB already in BF16), this one holds one beside
+    /// the stored layers; the result is the same, bit for bit (`streamed_load`). `paths` are the
+    /// checkpoint's shards, anywhere on disk.
+    pub fn streamed(
+        config: &Qwen35Config,
+        paths: &[std::path::PathBuf],
+        numerics: burn_tt::Numerics,
+        options: crate::quant::WeightOptions,
+        device: &B::Device,
+    ) -> Result<(Self, Loaded), LoadError> {
+        let plan = crate::quant::Plan::for_numerics(numerics, options);
+        Self::streamed_with_plan(config, paths, numerics, options, &plan, device)
+    }
+
+    /// [`Qwen35::streamed`] with the weight formats of `plan` in place of the contract's, e.g. a
+    /// per-layer plan (`layers.0.` rules) that keeps the most sensitive layers wider.
+    pub fn streamed_with_plan(
+        config: &Qwen35Config,
+        paths: &[std::path::PathBuf],
+        numerics: burn_tt::Numerics,
+        options: crate::quant::WeightOptions,
+        plan: &crate::quant::Plan,
+        device: &B::Device,
+    ) -> Result<(Self, Loaded), LoadError> {
+        let cfg = *config;
+        let mut model = Self::new(config, device);
+        let layers = std::mem::take(&mut model.layers);
+        let host = options.host_embedding;
+        if host {
+            // Before the first pass, so the device table is never loaded.
+            model =
+                model.with_host_embedding(HostEmbedding::from_shards(paths, &is_embed_table)?)?;
+        }
+
+        // First the embedding table, the final norm and the head; the decoder layers, the vision
+        // tower and the MTP head are skipped here.
+        let top = load_safetensors_shards(
+            &mut model,
+            paths,
+            &Layout {
+                // With the table on the host the module has no `embed_tokens`, so the file's is
+                // left unused and listed as ignored.
+                remaps: &[(r"^(model\.)?language_model\.", "")],
+                pytorch: true,
+                ignore: &|name| {
+                    name.contains("layers.")
+                        || name.contains("visual.")
+                        || name.starts_with("mtp.")
+                        || (host && is_embed_table(name))
+                },
+            },
+        )?;
+        let mut model = model.map(&mut ToF32);
+        model.norm.shift();
+        let mut model = crate::quant::apply(model, plan, &crate::quant::Native);
+        let mut applied = top.applied;
+
+        // Then each layer as a module of its own: its prefix is cut so its tensors reach the
+        // layer's paths, and everything else in the files is ignored. The renames match the full
+        // name, so they run before the cut.
+        const ROOTS: [&str; 5] = [
+            "input_layernorm.",
+            "post_attention_layernorm.",
+            "linear_attn.",
+            "self_attn.",
+            "mlp.",
+        ];
+        use crate::generate::build_time;
+        use std::time::Instant;
+        // Each layer from the shards that hold it (one or two of a large checkpoint's), not all.
+        let shards = crate::load::ShardNames::read(paths)?;
+        let own = |i: usize, n: &str| {
+            n.trim_start_matches("model.")
+                .trim_start_matches("language_model.")
+                .starts_with(&format!("layers.{i}."))
+        };
+        let read = |i: usize, mut layer: Layer<B>| -> Result<(Layer<B>, usize), LoadError> {
+            let prefix = format!(r"^(model\.)?language_model\.layers\.{i}\.");
+            let layer_paths = shards.holding(|n| own(i, n));
+            let t0 = Instant::now();
+            let applied = load_safetensors_shards(
+                &mut layer,
+                &layer_paths,
+                &Layout {
+                    remaps: &[
+                        (r"\.linear_attn\.A_log$", ".linear_attn.a_log"),
+                        (r"\.linear_attn\.conv1d\.weight$", ".linear_attn.conv1d"),
+                        (prefix.as_str(), ""),
+                    ],
+                    pytorch: true,
+                    ignore: &|name| !ROOTS.iter().any(|r| name.starts_with(r)),
+                },
+            )?
+            .applied;
+            build_time(format_args!("layer {i}: read"), t0, 1);
+            Ok((layer, applied))
+        };
+        // Reading the next layer overlaps preparing and quantizing this one: a reader thread
+        // stays one layer ahead (the channel holds one), so the host holds at most two layers in
+        // F32 at a time. The layers arrive in order; the first error ends both sides.
+        let mut last = Instant::now();
+        std::thread::scope(|scope| -> Result<(), LoadError> {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let read = &read;
+            scope.spawn(move || {
+                for (i, layer) in layers.into_iter().enumerate() {
+                    let out = read(i, layer);
+                    let failed = out.is_err();
+                    if tx.send((i, out)).is_err() || failed {
+                        break;
+                    }
+                }
+            });
+            for (i, out) in rx {
+                let (layer, n) = out?;
+                applied += n;
+                let t0 = Instant::now();
+                let mut layer = layer.map(&mut ToF32);
+                build_time(format_args!("layer {i}: to F32"), t0, 1);
+                let t0 = Instant::now();
+                layer.prepare(&cfg);
+                build_time(format_args!("layer {i}: prepare"), t0, 1);
+                let t0 = Instant::now();
+                // The plan sees the whole model's names (`layers.{i}.…`), as in `for_inference`.
+                let at = format!("layers.{i}");
+                let layer = crate::quant::apply_at(layer, &at, plan, &crate::quant::Native);
+                build_time(format_args!("layer {i}: quantize"), t0, 1);
+                model.layers.push(layer);
+                // The time since the last layer was done: with the overlap, what a layer costs.
+                crate::progress::report(crate::progress::Progress::Layer {
+                    done: i + 1,
+                    total: cfg.layers,
+                    name: format!("layers.{i}"),
+                    kind: if cfg.is_full(i) {
+                        "Attention"
+                    } else {
+                        "DeltaNet"
+                    },
+                    bytes: shards.bytes(|n| own(i, n)),
+                    secs: last.elapsed().as_secs_f64(),
+                });
+                last = Instant::now();
+            }
+            Ok(())
+        })?;
+        if model.layers.len() != cfg.layers {
+            return Err(LoadError::Store(format!(
+                "the reader stopped after {} of {} layers",
+                model.layers.len(),
+                cfg.layers
+            )));
+        }
+
+        // As `for_inference` sets them for a model loaded in F32.
+        model.numerics = Some(numerics);
+        model.stream = Some(DType::F32);
+        model.set_kv(numerics, options);
+        // The first pass lists the layers it skipped; those the layer passes loaded are not ignored.
+        let loaded_later = |name: &str| {
+            let name = name
+                .trim_start_matches("model.")
+                .trim_start_matches("language_model.");
+            name.strip_prefix("layers.")
+                .and_then(|rest| rest.split('.').next()?.parse::<usize>().ok())
+                .is_some_and(|i| i < cfg.layers)
+        };
+        let ignored = top
+            .ignored
+            .into_iter()
+            .filter(|n| !loaded_later(n))
+            .collect();
+        Ok((model, Loaded { applied, ignored }))
+    }
+}
+
+impl Qwen35<burn_tt::Tt> {
+    /// [`Qwen35::streamed`] with a GDDR-image cache at `cache`. A file whose checksum matches
+    /// this checkpoint, plan and card layout is uploaded unchanged. Anything else is packed on
+    /// the card and written there for the next start.
+    pub fn streamed_cached(
+        config: &Qwen35Config,
+        paths: &[std::path::PathBuf],
+        numerics: burn_tt::Numerics,
+        options: crate::quant::WeightOptions,
+        cache: &std::path::Path,
+        device: &burn_tt::TtDevice,
+    ) -> Result<(Self, Loaded), LoadError> {
+        let plan = crate::quant::Plan::for_numerics(numerics, options);
+        Self::streamed_cached_with_plan(config, paths, numerics, options, &plan, cache, device)
+    }
+
+    /// [`Qwen35::streamed_cached`] with the weight formats of `plan` (as
+    /// [`Qwen35::streamed_with_plan`]): the cache's header covers the plan's key, its name first
+    /// when it has one, so a cache made under another plan is a miss and is rebuilt.
+    pub fn streamed_cached_with_plan(
+        config: &Qwen35Config,
+        paths: &[std::path::PathBuf],
+        numerics: burn_tt::Numerics,
+        options: crate::quant::WeightOptions,
+        plan: &crate::quant::Plan,
+        cache: &std::path::Path,
+        device: &burn_tt::TtDevice,
+    ) -> Result<(Self, Loaded), LoadError> {
+        let (channels, columns) = burn_tt::weight_layout(*device)
+            .map_err(|e| LoadError::Store(format!("weight cache: the card's layout: {e}")))?;
+        let identity = crate::weight_cache::Identity {
+            model: crate::weight_cache::model_identity(paths).map_err(LoadError::Store)?,
+            plan: plan.cache_key(),
+            layout: layout_stamp(config, options, channels, columns),
+        };
+        use crate::progress::{report, CacheStage, Progress};
+        let started = std::time::Instant::now();
+        let miss = |why: String| {
+            report(Progress::Cache {
+                stage: CacheStage::Miss(why),
+                done: 0,
+                total: 0,
+                records: 0,
+                secs: 0.0,
+            })
+        };
+        match crate::weight_cache::Reader::open(cache, &identity).map_err(LoadError::Store)? {
+            Some(reader) => {
+                match Self::from_cache(config, paths, numerics, options, reader, device) {
+                    Ok(loaded) => {
+                        eprintln!(
+                            "weight cache: hit {} in {:.1} s",
+                            cache.display(),
+                            started.elapsed().as_secs_f64()
+                        );
+                        return Ok(loaded);
+                    }
+                    Err(CacheLoad::Corrupt(why)) => {
+                        eprintln!("weight cache: {why}; packing again");
+                        miss(why);
+                        let _ = std::fs::remove_file(cache);
+                    }
+                    Err(CacheLoad::Fail(e)) => return Err(e),
+                }
+            }
+            None if cache.exists() => {
+                miss("made for another checkpoint, plan or format version".into())
+            }
+            None => miss("no file yet".into()),
+        }
+        let (model, loaded) =
+            Self::streamed_with_plan(config, paths, numerics, options, plan, device)?;
+        let started = std::time::Instant::now();
+        let mut writer =
+            crate::weight_cache::Writer::create(cache, &identity).map_err(LoadError::Store)?;
+        let records = model.write_cache(&mut writer)?;
+        writer.finish().map_err(LoadError::Store)?;
+        let bytes = std::fs::metadata(cache).map(|m| m.len()).unwrap_or(0);
+        report(Progress::Cache {
+            stage: CacheStage::Done { wrote: true },
+            done: bytes,
+            total: bytes,
+            records,
+            secs: started.elapsed().as_secs_f64(),
+        });
+        eprintln!(
+            "weight cache: wrote {} ({:.1} GB) in {:.1} s",
+            cache.display(),
+            bytes as f64 / 1e9,
+            started.elapsed().as_secs_f64()
+        );
+        Ok((model, loaded))
+    }
+
+    fn from_cache(
+        config: &Qwen35Config,
+        paths: &[std::path::PathBuf],
+        numerics: burn_tt::Numerics,
+        options: crate::quant::WeightOptions,
+        reader: crate::weight_cache::Reader,
+        device: &burn_tt::TtDevice,
+    ) -> Result<(Self, Loaded), CacheLoad> {
+        let mut reader = reader;
+        use crate::weight_cache::Record;
+        use std::collections::HashMap;
+        let mut images = HashMap::<String, Tensor<burn_tt::Tt, 2>>::new();
+        let mut values = HashMap::<String, (u8, Vec<usize>, Vec<f32>)>::new();
+        use crate::progress::{report, CacheStage, Progress};
+        let started = std::time::Instant::now();
+        let mut n = 0;
+        // A reader thread reads and hashes record i+1 while record i is uploaded. Two records
+        // in flight bound the memory to the two largest matrices plus the one being uploaded.
+        let outcome = std::thread::scope(|scope| -> Result<(), CacheLoad> {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(Record, u64, u64), String>>(2);
+            scope.spawn(move || loop {
+                let next = reader.next_record();
+                let (done, total) = reader.progress();
+                let item = match next {
+                    Ok(Some(r)) => Ok((r, done, total)),
+                    Ok(None) => break,
+                    Err(e) => Err(e),
+                };
+                let failed = item.is_err();
+                if tx.send(item).is_err() || failed {
+                    break;
+                }
+            });
+            for item in rx {
+                let (record, done, total) = item.map_err(CacheLoad::Corrupt)?;
+                n += 1;
+                match record {
+                    Record::Image {
+                        name,
+                        format,
+                        layout,
+                        rows,
+                        cols,
+                        slot_bytes,
+                        channels,
+                    } => {
+                        let tensor = burn_tt::storage::tensor_from_bfp_parts(
+                            device,
+                            rows as usize,
+                            cols as usize,
+                            format,
+                            layout,
+                            slot_bytes,
+                            channels,
+                        )
+                        .map_err(|e| CacheLoad::Corrupt(format!("{name}: {e}")))?;
+                        images.insert(name, tensor);
+                    }
+                    Record::Values {
+                        name,
+                        dtype,
+                        dims,
+                        values: data,
+                    } => {
+                        values.insert(
+                            name,
+                            (dtype, dims.into_iter().map(|d| d as usize).collect(), data),
+                        );
+                    }
+                }
+                report(Progress::Cache {
+                    stage: CacheStage::Read,
+                    done,
+                    total,
+                    records: n,
+                    secs: started.elapsed().as_secs_f64(),
+                });
+            }
+            Ok(())
+        });
+        outcome?;
+        report(Progress::Cache {
+            stage: CacheStage::Done { wrote: false },
+            done: 0,
+            total: 0,
+            records: n,
+            secs: started.elapsed().as_secs_f64(),
+        });
+        let mut model = Self::shell(config, device);
+        if options.host_embedding {
+            model = model
+                .with_host_embedding(
+                    HostEmbedding::from_shards(paths, &is_embed_table).map_err(CacheLoad::Fail)?,
+                )
+                .map_err(CacheLoad::Fail)?;
+        } else if let Some(weight) =
+            take_matrix(&mut images, &mut values, "embed_tokens.weight", device)?
+        {
+            model.embed_tokens = Some(Embedding {
+                weight: Param::from_tensor(weight),
+            });
+        }
+        for i in 0..config.layers {
+            model.layers.push(layer_from_cache(
+                config,
+                i,
+                device,
+                &mut images,
+                &mut values,
+            )?);
+        }
+        model.norm = centered(&mut values, "norm.weight", config.eps, device)?;
+        if !config.tied_head {
+            let weight = take_matrix(&mut images, &mut values, "lm_head.weight", device)?
+                .ok_or_else(|| {
+                    CacheLoad::Fail(LoadError::Store("lm_head.weight missing".into()))
+                })?;
+            model.lm_head = Some(Linear {
+                weight: Param::from_tensor(weight),
+                bias: None,
+            });
+        }
+        if !images.is_empty() || !values.is_empty() {
+            return Err(CacheLoad::Fail(LoadError::Store(format!(
+                "weight cache: unused {}",
+                images
+                    .keys()
+                    .chain(values.keys())
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))));
+        }
+        model.numerics = Some(numerics);
+        model.stream = Some(DType::F32);
+        model.set_kv(numerics, options);
+        Ok((
+            model,
+            Loaded {
+                applied: n,
+                ignored: Vec::new(),
+            },
+        ))
+    }
+
+    /// Every parameter into `writer`; the number of records.
+    fn write_cache(&self, writer: &mut crate::weight_cache::Writer) -> Result<usize, LoadError> {
+        let mut visitor = CacheWriter {
+            writer,
+            error: None,
+            path: Vec::new(),
+            records: 0,
+            started: std::time::Instant::now(),
+        };
+        self.visit(&mut visitor);
+        let records = visitor.records;
+        visitor.error.map_or(Ok(records), Err)
+    }
+
+    /// The architecture with no weights allocated. A cache hit fills it from the file.
+    fn shell(config: &Qwen35Config, device: &burn_tt::TtDevice) -> Self {
+        config.check();
+        Self {
+            embed_tokens: None,
+            layers: Vec::new(),
+            norm: CenteredNorm::new(config.hidden, config.eps, device),
+            lm_head: None,
+            config: *config,
+            numerics: None,
+            stream: None,
+            kv: None,
+            kv_store: None,
+            host: None,
+        }
+    }
+}
+
+enum CacheLoad {
+    /// The file does not hash, or a record is not a weight image. The caller packs again.
+    Corrupt(String),
+    Fail(LoadError),
+}
+
+fn layout_stamp(
+    config: &Qwen35Config,
+    options: crate::quant::WeightOptions,
+    channels: usize,
+    columns: bool,
+) -> String {
+    format!(
+        "channels={channels} columns={} layers={} hidden={} ff={} vocab={} heads={} kv={} \
+         head={} rotary={} rope={} yarn={} lk={} lkd={} lv={} lvd={} conv={} full={} eps={} \
+         tied={} host={} mlp4={}",
+        u8::from(columns),
+        config.layers,
+        config.hidden,
+        config.ff,
+        config.vocab,
+        config.heads,
+        config.kv_heads,
+        config.head_dim,
+        config.rotary_dim,
+        config.rope_theta,
+        config.yarn.map(|y| y.factor).unwrap_or(0.0),
+        config.linear_k_heads,
+        config.linear_k_dim,
+        config.linear_v_heads,
+        config.linear_v_dim,
+        config.conv_kernel,
+        config.full_every,
+        config.eps,
+        u8::from(config.tied_head),
+        u8::from(options.host_embedding),
+        u8::from(options.mlp_bfp4),
+    )
+}
+
+struct CacheWriter<'a> {
+    writer: &'a mut crate::weight_cache::Writer,
+    error: Option<LoadError>,
+    path: Vec<String>,
+    records: usize,
+    started: std::time::Instant,
+}
+
+impl ModuleVisitor<burn_tt::Tt> for CacheWriter<'_> {
+    fn enter_module(&mut self, name: &str, _container: &str) {
+        self.path.push(name.to_string());
+    }
+    fn exit_module(&mut self, _name: &str, _container: &str) {
+        self.path.pop();
+    }
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<burn_tt::Tt, D>>) {
+        if self.error.is_some() {
+            return;
+        }
+        let name = self.path.join(".");
+        let tensor = param.val();
+        let record = match burn_tt::storage::bfp_image_parts(&tensor) {
+            Err(e) => {
+                self.error = Some(LoadError::Store(format!("{name}: {e}")));
+                return;
+            }
+            Ok(Some(image)) => crate::weight_cache::Record::Image {
+                name,
+                format: image.format,
+                layout: image.layout,
+                rows: image.rows,
+                cols: image.cols,
+                slot_bytes: image.slot_bytes,
+                channels: image.channels,
+            },
+            Ok(None) => {
+                let dtype = match tensor.dtype() {
+                    DType::F32 => 0,
+                    DType::BF16 => 1,
+                    DType::F16 => 2,
+                    other => {
+                        self.error = Some(LoadError::Store(format!(
+                            "{name}: {other:?} is not a cached dtype"
+                        )));
+                        return;
+                    }
+                };
+                let dims = tensor.dims().into_iter().map(|d| d as u32).collect();
+                let values = tensor
+                    .into_data()
+                    .convert::<f32>()
+                    .into_vec::<f32>()
+                    .expect("a float parameter");
+                crate::weight_cache::Record::Values {
+                    name,
+                    dtype,
+                    dims,
+                    values,
+                }
+            }
+        };
+        if let Err(e) = self.writer.push(&record) {
+            self.error = Some(LoadError::Store(e));
+            return;
+        }
+        self.records += 1;
+        crate::progress::report(crate::progress::Progress::Cache {
+            stage: crate::progress::CacheStage::Write,
+            done: self.writer.written(),
+            total: 0,
+            records: self.records,
+            secs: self.started.elapsed().as_secs_f64(),
+        });
+    }
+}
+
+/// A cached parameter's dtype code, dims and logical floats ([`crate::weight_cache::Record::Values`]).
+type CachedValues = (u8, Vec<usize>, Vec<f32>);
+
+fn take_values(
+    values: &mut std::collections::HashMap<String, CachedValues>,
+    name: &str,
+) -> Result<Option<CachedValues>, CacheLoad> {
+    Ok(values.remove(name))
+}
+
+fn tensor_from_values<const D: usize>(
+    dtype: u8,
+    dims: Vec<usize>,
+    data: Vec<f32>,
+    device: &burn_tt::TtDevice,
+) -> Result<Tensor<burn_tt::Tt, D>, CacheLoad> {
+    if dims.len() != D {
+        return Err(CacheLoad::Fail(LoadError::Store(format!(
+            "rank {} where {D} was expected",
+            dims.len()
+        ))));
+    }
+    let mut shape = [0; D];
+    shape.copy_from_slice(&dims);
+    let tensor = Tensor::from_data(TensorData::new(data, shape), device);
+    Ok(match dtype {
+        0 => tensor,
+        1 => tensor.cast(DType::BF16),
+        2 => tensor.cast(DType::F16),
+        _ => return Err(CacheLoad::Fail(LoadError::Store(format!("dtype {dtype}")))),
+    })
+}
+
+fn take_matrix(
+    images: &mut std::collections::HashMap<String, Tensor<burn_tt::Tt, 2>>,
+    values: &mut std::collections::HashMap<String, (u8, Vec<usize>, Vec<f32>)>,
+    name: &str,
+    device: &burn_tt::TtDevice,
+) -> Result<Option<Tensor<burn_tt::Tt, 2>>, CacheLoad> {
+    if let Some(tensor) = images.remove(name) {
+        return Ok(Some(tensor));
+    }
+    let Some((dtype, dims, data)) = take_values(values, name)? else {
+        return Ok(None);
+    };
+    tensor_from_values(dtype, dims, data, device).map(Some)
+}
+
+fn require_matrix(
+    images: &mut std::collections::HashMap<String, Tensor<burn_tt::Tt, 2>>,
+    values: &mut std::collections::HashMap<String, (u8, Vec<usize>, Vec<f32>)>,
+    name: &str,
+    device: &burn_tt::TtDevice,
+) -> Result<Tensor<burn_tt::Tt, 2>, CacheLoad> {
+    take_matrix(images, values, name, device)?
+        .ok_or_else(|| CacheLoad::Fail(LoadError::Store(format!("weight cache: {name} missing"))))
+}
+
+fn vector(
+    values: &mut std::collections::HashMap<String, (u8, Vec<usize>, Vec<f32>)>,
+    name: &str,
+    device: &burn_tt::TtDevice,
+) -> Result<Tensor<burn_tt::Tt, 1>, CacheLoad> {
+    let (dtype, dims, data) = take_values(values, name)?.ok_or_else(|| {
+        CacheLoad::Fail(LoadError::Store(format!("weight cache: {name} missing")))
+    })?;
+    tensor_from_values(dtype, dims, data, device)
+}
+
+fn centered(
+    values: &mut std::collections::HashMap<String, (u8, Vec<usize>, Vec<f32>)>,
+    name: &str,
+    eps: f64,
+    device: &burn_tt::TtDevice,
+) -> Result<CenteredNorm<burn_tt::Tt>, CacheLoad> {
+    Ok(CenteredNorm {
+        weight: Param::from_tensor(vector(values, name, device)?),
+        eps,
+        shifted: true,
+    })
+}
+
+fn linear_of(weight: Tensor<burn_tt::Tt, 2>) -> Linear<burn_tt::Tt> {
+    Linear {
+        weight: Param::from_tensor(weight),
+        bias: None,
+    }
+}
+
+fn layer_from_cache(
+    config: &Qwen35Config,
+    index: usize,
+    device: &burn_tt::TtDevice,
+    images: &mut std::collections::HashMap<String, Tensor<burn_tt::Tt, 2>>,
+    values: &mut std::collections::HashMap<String, (u8, Vec<usize>, Vec<f32>)>,
+) -> Result<Layer<burn_tt::Tt>, CacheLoad> {
+    let p = |suffix: &str| format!("layers.{index}.{suffix}");
+    let matrix = |images: &mut _, values: &mut _, suffix: &str| {
+        require_matrix(images, values, &p(suffix), device)
+    };
+    let optional = |images: &mut _, values: &mut _, suffix: &str| {
+        take_matrix(images, values, &p(suffix), device)
+    };
+    let norm = |values: &mut _, suffix: &str| centered(values, &p(suffix), config.eps, device);
+    let full = config.is_full(index);
+    let self_attn = if full {
+        Some(GatedAttention {
+            q_proj: optional(images, values, "self_attn.q_proj.weight")?.map(linear_of),
+            k_proj: optional(images, values, "self_attn.k_proj.weight")?.map(linear_of),
+            v_proj: optional(images, values, "self_attn.v_proj.weight")?.map(linear_of),
+            qkv: optional(images, values, "self_attn.qkv.weight")?.map(linear_of),
+            o_proj: linear_of(matrix(images, values, "self_attn.o_proj.weight")?),
+            q_norm: norm(values, "self_attn.q_norm.weight")?,
+            k_norm: norm(values, "self_attn.k_norm.weight")?,
+        })
+    } else {
+        None
+    };
+    let linear_attn = if full {
+        None
+    } else {
+        let conv = {
+            let (dtype, dims, data) =
+                take_values(values, &p("linear_attn.conv1d"))?.ok_or_else(|| {
+                    CacheLoad::Fail(LoadError::Store(format!(
+                        "weight cache: {} missing",
+                        p("linear_attn.conv1d")
+                    )))
+                })?;
+            tensor_from_values::<3>(dtype, dims, data, device)?
+        };
+        let taps = match take_values(values, &p("linear_attn.taps"))? {
+            Some((dtype, dims, data)) => Some(tensor_from_values::<3>(dtype, dims, data, device)?),
+            None => None,
+        };
+        let one = |values: &mut std::collections::HashMap<String, (u8, Vec<usize>, Vec<f32>)>,
+                   suffix: &str|
+         -> Result<Option<Tensor<burn_tt::Tt, 1>>, CacheLoad> {
+            match take_values(values, &p(suffix))? {
+                Some((dtype, dims, data)) => {
+                    Ok(Some(tensor_from_values::<1>(dtype, dims, data, device)?))
+                }
+                None => Ok(None),
+            }
+        };
+        let neg_rate = one(values, "linear_attn.neg_rate")?;
+        let q_scale = one(values, "linear_attn.q_scale")?;
+        let k_scale = one(values, "linear_attn.k_scale")?;
+        Some(GatedDeltaNet {
+            in_proj_qkv: optional(images, values, "linear_attn.in_proj_qkv.weight")?.map(linear_of),
+            in_proj_z: optional(images, values, "linear_attn.in_proj_z.weight")?.map(linear_of),
+            in_proj_b: optional(images, values, "linear_attn.in_proj_b.weight")?.map(linear_of),
+            in_proj_a: optional(images, values, "linear_attn.in_proj_a.weight")?.map(linear_of),
+            in_proj: optional(images, values, "linear_attn.in_proj.weight")?.map(linear_of),
+            conv1d: Param::from_tensor(conv),
+            taps: taps.map(Param::from_tensor),
+            a_log: Param::from_tensor(vector(values, &p("linear_attn.a_log"), device)?),
+            dt_bias: Param::from_tensor(vector(values, &p("linear_attn.dt_bias"), device)?),
+            neg_rate: neg_rate.map(Param::from_tensor),
+            q_scale: q_scale.map(Param::from_tensor),
+            k_scale: k_scale.map(Param::from_tensor),
+            norm: GatedNorm {
+                weight: Param::from_tensor(vector(values, &p("linear_attn.norm.weight"), device)?),
+                eps: config.eps,
+                sigmoid_gate: config.output_gate == GateActivation::Sigmoid,
+            },
+            out_proj: linear_of(matrix(images, values, "linear_attn.out_proj.weight")?),
+        })
+    };
+    let layer = Layer {
+        input_layernorm: norm(values, "input_layernorm.weight")?,
+        self_attn,
+        linear_attn,
+        post_attention_layernorm: norm(values, "post_attention_layernorm.weight")?,
+        mlp: Mlp {
+            gate_proj: optional(images, values, "mlp.gate_proj.weight")?.map(linear_of),
+            up_proj: optional(images, values, "mlp.up_proj.weight")?.map(linear_of),
+            down_proj: linear_of(matrix(images, values, "mlp.down_proj.weight")?),
+            gate_up: optional(images, values, "mlp.gate_up.weight")?.map(linear_of),
+        },
+    };
+    Ok(layer)
 }
 
 impl<B: Backend> EagerDecoder<B> for Qwen35<B> {
@@ -1362,6 +2352,128 @@ pub struct HybridCache<B: Backend> {
 }
 
 impl<B: Backend> HybridCache<B> {
+    /// An empty cache for `max_len` positions of a model shaped as `cfg`, its DeltaNets'
+    /// convolution inputs in `convs`' dtypes (one a DeltaNet, in layer order): keys and values in
+    /// `kv` (laid out as [`CacheLayout::for_heads`] says), the rotary table in `dtype`, the
+    /// recurrent states in F32. With `whole`, the keys and values are kept whole on every card of
+    /// a tensor-parallel device ([`FixedCache::zeros_whole_in`]: a model whose attention such a
+    /// device runs replicated), else placed by heads ([`FixedCache::zeros_in`]).
+    pub(crate) fn new(
+        cfg: &Qwen35Config,
+        convs: impl Iterator<Item = DType>,
+        max_len: usize,
+        dtype: DType,
+        (kv, whole): (DType, bool),
+        device: &B::Device,
+    ) -> Self {
+        let full = (0..cfg.layers).filter(|&i| cfg.is_full(i)).count();
+        assert!(max_len >= cfg.conv_kernel, "a cache of {max_len} positions");
+        let layout = CacheLayout::for_heads(cfg.kv_heads, cfg.head_dim);
+        let kv = (full > 0).then(|| match whole {
+            true => FixedCache::zeros_whole_in(full, layout, max_len, kv, device),
+            false => FixedCache::zeros_in(full, layout, max_len, kv, device),
+        });
+        let recurrent = convs
+            .flat_map(|conv| {
+                [
+                    Tensor::zeros([1, 1, cfg.conv_kernel - 1, cfg.conv_dim()], (device, conv)),
+                    Tensor::zeros(
+                        [1, cfg.linear_v_heads, cfg.linear_k_dim, cfg.linear_v_dim],
+                        (device, DType::F32),
+                    ),
+                ]
+            })
+            .collect();
+        HybridCache {
+            kv,
+            recurrent,
+            rope: cfg.rope(0, max_len, dtype, device),
+            positions: Tensor::arange(0..max_len as i64, device),
+            max_len,
+        }
+    }
+
+    /// What every layer of a fixed-shape pass of `t` rows at `at`, attending to the first `len`
+    /// positions, shares ([`FixedAt`]): where an attention layer writes and what it attends to,
+    /// the rotary rows, and a chunk's padding. And the DeltaNets' states it starts from: zeros for
+    /// a chunk from position 0, whatever the cache held.
+    pub(crate) fn fixed_at(
+        &self,
+        cfg: &Qwen35Config,
+        at: &At<B>,
+        t: usize,
+        len: usize,
+    ) -> (FixedAt<B>, Vec<Tensor<B, 4>>) {
+        let rows = || self.positions.clone().narrow(0, 0, t);
+        // Each token's position, where its keys and values go, and what each query attends to.
+        let (own, write) = match at {
+            At::Step(position) => (
+                position.clone(),
+                self.kv
+                    .as_ref()
+                    .map(|kv| kv.step_write_within(position.clone(), len)),
+            ),
+            At::Chunk { start, .. } => match &self.kv {
+                Some(kv) => {
+                    let (write, own) = kv.chunk_write_within(start.clone(), t, len);
+                    (own, Some(write))
+                }
+                None => (start.clone().expand([t]) + rows(), None),
+            },
+        };
+        let groups = cfg.heads / cfg.kv_heads;
+        let attend = write.map(|write| {
+            let later = write.later();
+            let mask = if groups == 1 || t == 1 {
+                later
+            } else {
+                later.repeat_dim(2, groups)
+            };
+            (write, mask)
+        });
+        // A padding row's rotary row is clamped into the table (its keys land past the prompt and
+        // are overwritten before anything reads them).
+        let rope = self.rope.at(own.clamp_max(self.max_len as i64 - 1));
+
+        let mut recurrent = self.recurrent.clone();
+        let padding = match at {
+            At::Step(_) => None,
+            At::Chunk { start, last, mask } => {
+                // A prompt's first chunk starts from zeros, whatever the state held.
+                let fresh = start.clone().equal_elem(0).reshape([1, 1, 1, 1]);
+                for s in &mut recurrent {
+                    let shape = s.dims();
+                    *s = s.clone().mask_fill(fresh.clone().expand(shape), 0.0);
+                }
+                mask.then(|| {
+                    let vh = cfg.linear_v_heads;
+                    let past = cfg.conv_kernel - 1;
+                    Padding {
+                        rows: rows()
+                            .greater(last.clone().expand([t]))
+                            .reshape([1, t, 1])
+                            .expand([1, t, vh]),
+                        conv_rows: self.positions.clone().narrow(0, 0, past)
+                            + last.clone().add_scalar(1).expand([past]),
+                    }
+                })
+            }
+        };
+        let at_all = FixedAt {
+            chunked: None,
+            attend,
+            rope,
+            padding,
+        };
+
+        (at_all, recurrent)
+    }
+
+    /// `0..max_len`, as indices.
+    pub(crate) fn positions(&self) -> &Tensor<B, 1, Int> {
+        &self.positions
+    }
+
     pub fn kv(&self) -> Option<&FixedCache<B>> {
         self.kv.as_ref()
     }
@@ -1407,7 +2519,7 @@ impl<B: Backend> FixedShapeCache<B> for HybridCache<B> {
 }
 
 /// Where a fixed-shape pass's tokens are.
-enum At<B: Backend> {
+pub(crate) enum At<B: Backend> {
     /// One token at this position (`[1]`).
     Step(Tensor<B, 1, Int>),
     /// A chunk from `start` (`[1]`) whose prompt ends at row `last` (`[1]`); with `mask` false, its
@@ -1437,42 +2549,12 @@ impl<B: Backend> Qwen35<B> {
         kv: DType,
         device: &B::Device,
     ) -> HybridCache<B> {
-        let cfg = &self.config;
-        let full = (0..cfg.layers).filter(|&i| cfg.is_full(i)).count();
-        assert!(max_len >= cfg.conv_kernel, "a cache of {max_len} positions");
-        let kv = (full > 0).then(|| {
-            FixedCache::zeros_in(
-                full,
-                CacheLayout::for_heads(cfg.kv_heads, cfg.head_dim),
-                max_len,
-                kv,
-                device,
-            )
-        });
-        let recurrent = self
+        let convs = self
             .layers
             .iter()
             .filter_map(|layer| layer.linear_attn.as_ref())
-            .flat_map(|net| {
-                [
-                    Tensor::zeros(
-                        [1, 1, cfg.conv_kernel - 1, cfg.conv_dim()],
-                        (device, net.conv1d.val().dtype()),
-                    ),
-                    Tensor::zeros(
-                        [1, cfg.linear_v_heads, cfg.linear_k_dim, cfg.linear_v_dim],
-                        (device, DType::F32),
-                    ),
-                ]
-            })
-            .collect();
-        HybridCache {
-            kv,
-            recurrent,
-            rope: Rope::table(max_len, cfg.rotary_dim, cfg.rope_theta, dtype, device),
-            positions: Tensor::arange(0..max_len as i64, device),
-            max_len,
-        }
+            .map(|net| net.conv1d.val().dtype());
+        HybridCache::new(&self.config, convs, max_len, dtype, (kv, false), device)
     }
 
     /// One fixed-shape pass over `cache`: the embedded `x` (`[1, t, hidden]`) at `at`, attending
@@ -1496,67 +2578,8 @@ impl<B: Backend> Qwen35<B> {
         if x.dtype() != dtype {
             x = x.cast(dtype);
         }
-        let rows = || cache.positions.clone().narrow(0, 0, t);
-        // Each token's position, where its keys and values go, and what each query attends to.
-        let (own, write) = match &at {
-            At::Step(position) => (
-                position.clone(),
-                cache
-                    .kv
-                    .as_ref()
-                    .map(|kv| kv.step_write_within(position.clone(), len)),
-            ),
-            At::Chunk { start, .. } => match &cache.kv {
-                Some(kv) => {
-                    let (write, own) = kv.chunk_write_within(start.clone(), t, len);
-                    (own, Some(write))
-                }
-                None => (start.clone().expand([t]) + rows(), None),
-            },
-        };
-        let groups = cfg.heads / cfg.kv_heads;
-        let attend = write.map(|write| {
-            let later = write.later();
-            let mask = if groups == 1 || t == 1 {
-                later
-            } else {
-                later.repeat_dim(2, groups)
-            };
-            (write, mask)
-        });
-        // A padding row's rotary row is clamped into the table (its keys land past the prompt and
-        // are overwritten before anything reads them).
-        let rope = cache.rope.at(own.clamp_max(max_len as i64 - 1));
-
-        let mut recurrent = cache.recurrent.clone();
-        let padding = match &at {
-            At::Step(_) => None,
-            At::Chunk { start, last, mask } => {
-                // A prompt's first chunk starts from zeros, whatever the state held.
-                let fresh = start.clone().equal_elem(0).reshape([1, 1, 1, 1]);
-                for s in &mut recurrent {
-                    let shape = s.dims();
-                    *s = s.clone().mask_fill(fresh.clone().expand(shape), 0.0);
-                }
-                mask.then(|| {
-                    let vh = cfg.linear_v_heads;
-                    let past = cfg.conv_kernel - 1;
-                    Padding {
-                        rows: rows()
-                            .greater(last.clone().expand([t]))
-                            .reshape([1, t, 1])
-                            .expand([1, t, vh]),
-                        conv_rows: cache.positions.clone().narrow(0, 0, past)
-                            + last.clone().add_scalar(1).expand([past]),
-                    }
-                })
-            }
-        };
-        let at_all = FixedAt {
-            attend,
-            rope,
-            padding,
-        };
+        let (mut at_all, recurrent) = cache.fixed_at(cfg, &at, t, len);
+        at_all.chunked = self.chunked_delta().then(|| cache.positions.clone());
 
         let kv = cache.kv.as_ref().map_or_else(Vec::new, |kv| kv.state());
         let (mut kv_new, mut rec_new) = (Vec::with_capacity(kv.len()), Vec::new());
@@ -1616,7 +2639,11 @@ impl<B: Backend> FixedShapeDecoder<B> for Qwen35<B> {
     /// A cache whose keys and values are in the contract's dtype ([`Qwen35::kv_dtype`]), its
     /// rotary table in the stream's.
     fn new_cache(&self, max_len: usize, device: &B::Device) -> HybridCache<B> {
-        self.hybrid_cache_as(max_len, self.stream_dtype(), self.kv_dtype(), device)
+        let mut cache = self.hybrid_cache_as(max_len, self.stream_dtype(), self.kv_dtype(), device);
+        if let Some(store) = &self.kv_store {
+            cache.kv = cache.kv.map(|kv| kv.map_state(|t| store.store(t)));
+        }
+        cache
     }
 
     fn chunk(
@@ -1638,6 +2665,42 @@ impl<B: Backend> FixedShapeDecoder<B> for Qwen35<B> {
         cache: &HybridCache<B>,
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
         let x = self.embed(token);
+        self.fixed(x, At::Step(position), len, cache)
+    }
+
+    fn host_embedding(&self) -> Option<&HostEmbedding> {
+        self.host.as_deref()
+    }
+
+    fn chunk_rows(
+        &self,
+        rows: Tensor<B, 3>,
+        start: Tensor<B, 1, Int>,
+        last: Tensor<B, 1, Int>,
+        len: usize,
+        cache: &HybridCache<B>,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        let x = self.in_stream(rows);
+        self.fixed(
+            x,
+            At::Chunk {
+                start,
+                last,
+                mask: true,
+            },
+            len,
+            cache,
+        )
+    }
+
+    fn step_rows(
+        &self,
+        row: Tensor<B, 3>,
+        position: Tensor<B, 1, Int>,
+        len: usize,
+        cache: &HybridCache<B>,
+    ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
+        let x = self.in_stream(row);
         self.fixed(x, At::Step(position), len, cache)
     }
 }
@@ -1700,6 +2763,7 @@ mod tests {
         head_dim: 8,
         rotary_dim: 4,
         rope_theta: 10_000.0,
+        yarn: None,
         linear_k_heads: 2,
         linear_k_dim: 8,
         linear_v_heads: 4,
@@ -1711,7 +2775,45 @@ mod tests {
         layers: 4,
         eps: 1e-6,
         tied_head: true,
+        output_gate: GateActivation::Silu,
     };
+
+    #[test]
+    fn a_prepared_layer_stores_the_fused_matrices() {
+        let model = Qwen35::<Flex>::new(&TINY, &FlexDevice)
+            .map(&mut ToF32)
+            .prepared();
+        struct Names {
+            path: Vec<String>,
+            names: Vec<String>,
+        }
+        impl ModuleVisitor<Flex> for Names {
+            fn enter_module(&mut self, name: &str, _: &str) {
+                self.path.push(name.to_string());
+            }
+            fn exit_module(&mut self, _: &str, _: &str) {
+                self.path.pop();
+            }
+            fn visit_float<const D: usize>(&mut self, _: &Param<Tensor<Flex, D>>) {
+                self.names.push(self.path.join("."));
+            }
+        }
+        let mut names = Names {
+            path: Vec::new(),
+            names: Vec::new(),
+        };
+        model.visit(&mut names);
+        let has = |n: &str| names.names.iter().any(|p| p == n);
+        assert!(
+            has("layers.0.linear_attn.in_proj.weight"),
+            "{:?}",
+            names.names
+        );
+        assert!(has("layers.0.mlp.gate_up.weight"), "{:?}", names.names);
+        assert!(has("layers.1.self_attn.qkv.weight"), "{:?}", names.names);
+        assert!(names.names.iter().all(|p| !p.contains("gate_proj")));
+        assert!(names.names.iter().all(|p| !p.contains("in_proj_qkv")));
+    }
 
     fn logits(model: &Qwen35<Flex>, state: &mut State<Flex>, ids: &[i32]) -> Vec<f32> {
         model
@@ -1719,6 +2821,45 @@ mod tests {
             .into_data()
             .to_vec::<f32>()
             .unwrap()
+    }
+
+    /// Layer by layer ([`Qwen35::streamed_with_plan`]'s order) a plan with per-layer rules gives
+    /// the whole model's formats: `quant::apply_at` shows each layer its `layers.{i}` path. The
+    /// control applies the layers without it; the per-layer rules then miss and the logits move.
+    #[test]
+    fn a_per_layer_plan_applied_one_layer_at_a_time_is_the_whole_model_s() {
+        use crate::quant::{apply, apply_at, Emulated, Format, Plan};
+        let plan = Plan::new()
+            .rule("layers.1.mlp.", Format::Bfp4)
+            .rule("layers.3.", Format::Bfp2)
+            .rule("", Format::Bfp8);
+        let base = Qwen35::<Flex>::new(&TINY, &FlexDevice).map(&mut ToF32);
+        let per_layer = |at: bool| {
+            let mut model = base.clone();
+            let layers = std::mem::take(&mut model.layers);
+            let mut model = apply(model, &plan, &Emulated);
+            for (i, layer) in layers.into_iter().enumerate() {
+                let path = if at {
+                    format!("layers.{i}")
+                } else {
+                    String::new()
+                };
+                model.layers.push(apply_at(layer, &path, &plan, &Emulated));
+            }
+            model
+        };
+        let prompt = [3, 17, 42, 5, 9];
+        let run = |model: &Qwen35<Flex>| {
+            logits(
+                model,
+                &mut model.state(prompt.len(), DType::F32, &FlexDevice),
+                &prompt,
+            )
+        };
+        let whole = run(&apply(base.clone(), &plan, &Emulated));
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&run(&per_layer(true))), bits(&whole));
+        assert_ne!(bits(&run(&per_layer(false))), bits(&whole), "control");
     }
 
     /// The state a prompt leaves (every DeltaNet's convolution inputs and recurrence, every
@@ -1812,6 +2953,113 @@ mod tests {
                 assert!(prefill < 1e-4 && decode > 1e-3, "{prefill} {decode}");
             }
         }
+    }
+
+    /// With YaRN the traced path's rotary table (`HybridCache`) and the growing state's
+    /// (`Qwen35::hidden`) are the same tables: the fixed cache steps as the growing state does,
+    /// and the logits are not the plain rotation's (the extension reaches the attention).
+    #[test]
+    fn yarn_reaches_both_paths_alike() {
+        use crate::generate::{generate_fixed, Shapes};
+        // Initialised before the clone (a lazy parameter's clone would draw its own values).
+        let plain = Qwen35::<Flex>::new(&TINY, &FlexDevice).map(&mut ToF32);
+        let mut yarn = plain.clone();
+        yarn.config = TINY.with_yarn(Yarn::new(4.0, 8));
+        let prompt = [3, 17, 40, 9, 22];
+        let growing = yarn.generate(&prompt, 4, Precision::F32, &FlexDevice);
+        let fixed =
+            generate_fixed(&yarn, &prompt, 4, &Shapes::new(16, &[4, 8]), &FlexDevice).unwrap();
+        let w = worst(&growing.logits, &fixed.logits);
+        assert!(w < 1e-4, "{w}");
+        assert_eq!(growing.tokens, fixed.tokens);
+        let unscaled = plain.generate(&prompt, 4, Precision::F32, &FlexDevice);
+        let d = worst(&growing.logits, &unscaled.logits);
+        assert!(d > 1e-3, "YaRN left the logits as they were: {d}");
+    }
+
+    /// The chunked delta rule (the performance contract's) predicts what the token-by-token
+    /// recurrence does, to rounding: eagerly (a prompt at once) and through the fixed-shape
+    /// chunks with padding.
+    #[test]
+    fn the_chunked_delta_rule_predicts_what_the_recurrence_does() {
+        use crate::generate::{generate_fixed, Shapes};
+        // Initialised before the clone (a lazy parameter's clone would draw its own values).
+        let by_token = Qwen35::<Flex>::new(&TINY, &FlexDevice).map(&mut ToF32);
+        let mut chunked = by_token.clone();
+        chunked.numerics = Some(burn_tt::Numerics::Performance);
+        let shapes = Shapes::new(16, &[4, 8]);
+        for len in [3, 9] {
+            let prompt: Vec<i32> = (0..len).map(|i| (5 + 11 * i * i) % 64).collect();
+            let want = by_token.generate(&prompt, 4, Precision::F32, &FlexDevice);
+            let got = chunked.generate(&prompt, 4, Precision::F32, &FlexDevice);
+            let w = worst(&got.logits, &want.logits);
+            assert!(w < 1e-4, "eager, prompt {len}: {w}");
+            assert_eq!(got.tokens, want.tokens, "eager, prompt {len}");
+            let fixed = generate_fixed(&chunked, &prompt, 4, &shapes, &FlexDevice).unwrap();
+            let w = worst(&fixed.logits, &want.logits);
+            eprintln!("prompt {len}: fixed chunked against the recurrence {w:e}");
+            assert!(w < 1e-4, "fixed, prompt {len}: {w}");
+            assert_eq!(fixed.tokens, want.tokens, "fixed, prompt {len}");
+        }
+    }
+
+    /// A model whose table is on the host gives the device lookup's logits bit for bit, a chunk
+    /// and a step after it (`chunk_rows`, `step_rows` against `chunk`, `step`).
+    #[test]
+    fn host_rows_are_the_device_lookups() {
+        let cfg = Qwen35Config {
+            tied_head: false,
+            ..TINY
+        };
+        // Initialised before the clone (a lazy parameter's clone would draw its own values).
+        let model = Qwen35::<Flex>::new(&cfg, &FlexDevice).map(&mut ToF32);
+        let table = model.embed_table();
+        let values = table.into_data().to_vec::<f32>().unwrap();
+        let dir = std::env::temp_dir().join(format!("qwen35-host-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("embed.safetensors");
+        crate::host_embed::write_table(
+            &path,
+            "embed_tokens.weight",
+            &values,
+            cfg.vocab,
+            cfg.hidden,
+        )
+        .unwrap();
+        let host = model
+            .clone()
+            .with_host_embedding(HostEmbedding::from_shards(&[path], &is_embed_table).unwrap())
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let int = |v: i32| Tensor::<Flex, 1, Int>::from_data([v], &FlexDevice);
+        let prompt = [5, 60, 2, 33];
+        let rows = |ids: &[u32]| {
+            let t = host.host.as_ref().unwrap();
+            Tensor::<Flex, 3>::from_data(
+                TensorData::new(t.rows(ids), [1, ids.len(), cfg.hidden]),
+                &FlexDevice,
+            )
+        };
+        let values = |t: Tensor<Flex, 2>| t.into_data().to_vec::<f32>().unwrap();
+        let mut a = model.new_cache(16, &FlexDevice);
+        let mut b = host.new_cache(16, &FlexDevice);
+        let (la, sa) = model.chunk(super::ids(&prompt, &FlexDevice), int(0), int(3), 8, &a);
+        let ids: Vec<u32> = prompt.iter().map(|&t| t as u32).collect();
+        let (lb, sb) = host.chunk_rows(rows(&ids), int(0), int(3), 8, &b);
+        assert_eq!(values(la), values(lb), "chunk");
+        a.set_state(sa);
+        b.set_state(sb);
+        let (la, _) = model.step(super::ids(&[17], &FlexDevice), int(4), 8, &a);
+        let (lb, _) = host.step_rows(rows(&[17]), int(4), 8, &b);
+        assert_eq!(values(la), values(lb), "step");
+        // The eager path reads the ids back and looks them up on the host.
+        let x = model.embed(super::ids(&prompt, &FlexDevice));
+        let y = host.embed(super::ids(&prompt, &FlexDevice));
+        assert_eq!(
+            x.into_data().to_vec::<f32>().unwrap(),
+            y.into_data().to_vec::<f32>().unwrap()
+        );
     }
 
     /// A chunk from position 0 starts from zeros whatever the cache held: a prompt fed after

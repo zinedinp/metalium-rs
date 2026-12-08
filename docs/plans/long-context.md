@@ -1,4 +1,4 @@
-# Long context: traces that build at any length, prefill on long prompts, flash-decode past the fit limit
+# Long context: traces that build at any length, prefill on long prompts, flash-decode past the fit limit, the fit limit lifted
 
 Status (2026-10-24): **Part 1's gates pass: the 1.7B at its native 8,192 positions agrees with burn-flex (a
 7,992-token prompt), and synthetic GQA models generate at 32,768, traced equal to eager. D2 and D3 done: a 1.7B prefill
@@ -9,6 +9,11 @@ prefill of 7,992 tokens takes 12.28 / 10.00 s at chunks of 64 / 512 (was 15.24 /
 softmax"). Since (2026-10-26, 1.H): a column operand read once a run and the softmax's statistics computed in the passes that
 make their input: 7,992 tokens in **10.92 / 8.42 s** at chunks of 64 / 512. Roadmap Track 1, "Long context".
 SmolLM2-1.7B's native context is 8,192.
+
+Since (2026-11-24): **Part 3 proposed**, lifting `attention_rows`' 1,344-position cap bit for bit (58% of a head's L1
+at the cap is score and mask tiles that a decode head fills one row of), and **Part 2 to be revisited** under the
+performance contract, with batch 32's Step(512) attention at 11.6 ms of a 29 ms step as new evidence (roadmap, Long
+context).
 
 **Where it stopped:**
 - **8,192 positions work.** The 1.7B builds and decodes at 8,192 positions (card 0, `1792793709`): 17.0 ms a step after
@@ -167,7 +172,10 @@ Part 2's unsplit baseline and fallback.
     was refused ("a list's programs do not fit", 82 KB free once evictable programs go, 4.7 KB needed). They now
     evict as the kernels' programs do (`place_programs`); a replay restores them as it does its programs. Still
     open: placement is first fit without compaction, so programs a capture protects can leave a run too small for
-    a program that fits the bytes (seen with `step226`'s cache cut to the larger trace exactly).
+    a program that fits the bytes (seen with `step226`'s cache cut to the larger trace exactly). **2026-11-19:** a
+    capture now begins by clearing what no live trace holds (`Session::begin_capture`), so it no longer inherits a
+    dropped trace's addresses; packing a capture's programs (`Packed`) lost live
+    ([log](../learnings/performance-log.md#w2-a-captures-programs-in-the-program-cache-the-capture-clear-kept-packing-killed-2026-11-19-card-0)).
   - Measured (card 0, `1792808294` -> `1792809099` -> `1792809505`,
     [log](../learnings/performance-log.md#a-long-prompts-prefill-chunks-attend-to-a-prefix-the-gqa-mask-read-as-a-block-2026-10-24-card-0)):
     a 1.7B chunk of 64 at 8,192 positions 293 -> 187 ms with D3 (the gather was 36%), then each chunk at its prefix:
@@ -280,6 +288,26 @@ Part 2's unsplit baseline and fallback.
       alone could split a row over units: exact in any order, once signed zeros and NaN payloads are shown to agree);
     - attention's `pv` is now the largest part of a chunk of 512 (77 of 286 ms before this work).
 
+## Attention in blocks of keys (opt-in)
+
+`burn_tt::set_attention_block(Some(n))` (or `TT_ATTENTION_BLOCK`) applies to a masked `attention` longer than `n`
+positions. It runs one block of `n` keys at a time:
+
+1. `s = q k_j^T`, then the scale and the mask (masked scores are `-1e30`);
+2. the row maximum `m_j`, then `p = SUB_EXP(s, m_j)` and its row sum `l_j`;
+3. `o_j = p v_j`;
+4. combined with what came before: `M = max(m, m_j)`, `o = o e^(m-M) + o_j e^(m_j-M)`, and `l` the same way.
+
+The result is `o / l`. Each block of K and V is a view that the batched product reads where it lies, BF16 or block
+float.
+
+- **Gain:** a prefill chunk holds the scores of one block, not a row over the whole cache. At chunk 256 that is
+  107 MB at blocks of 2,048 instead of 1.7 GB at 32K positions or 27 GB at 512K.
+- **Accuracy** (`step279_blocked_attention`), measured against an exact f64 attention:
+  - blocks: 2.6e-3 (F32 cache) and 0.98e-3 (BFP8 cache);
+  - row softmax: 3.1e-3 and 1.28e-3.
+- **Traces:** a Qwen3.5 is traced equal to eager, bit for bit.
+
 ## Part 2: flash-decode past the fit limit
 
 - **A run** is one L1-resident block of a head's positions, today's job without the `DIV`: `qk`, the scale and mask,
@@ -318,6 +346,57 @@ Part 2's unsplit baseline and fallback.
   run dropped, `w_i = 1`, the unsplit order; specials (a run or a row masked, NaN keys masked and not, scores of +-300
   across runs); routing and residency; eager and a residency capture choose the same `s` and bits.
 
+## Part 3: the fused decode attention's length cap, lifted bit for bit (2026-11-24, proposed)
+
+**Why it stops at 1,344.** `attention_rows` (`tt-kernels/src/attention.rs`) holds a head's whole working set in the
+data arena at once, and `fits_as` refuses a length whose slots (`plan_slots`, `bytes_needed`) do not fit. One head at
+head_dim 64 with BF16 keys and values, 42 position tiles:
+
+| buffer | tiles | slot | bytes | holds |
+|---|--:|---|--:|---|
+| keys | 84 | BF16, 2,112 B | 177 KB | the data |
+| values | 84 | BF16 | 177 KB | the data |
+| scores, `s` and `t` | 84 | FP32, 4,160 B | 349 KB | `m` rows of 32 (1 for a multi-head decode) |
+| mask | 42 | FP32 | 175 KB | 1 row of 32 |
+| `q`, maximum, sum, output | 6 | FP32 | 25 KB | |
+| **total** | | | **904 KB** | the eager arena is 896 KiB (917,504 B); 43 tiles need 925 KB |
+
+A capture's arena is ~800 KiB (cut at the residency region), so by the same sum ~37 tiles (1,184 positions) fit there
+(not measured). Past the cap burn-tt runs the composition (`burn_tt::attention_wide`): `q k^T` writes the scores to
+GDDR, the softmax runs as separate ops, `P V` reads them back. That is the 1.7B's 2K and 8K steps (18.89 / 38.67 ms
+at batch 1, the scoreboard).
+
+**What holds the cap, in order of size:**
+1. **The scores and the mask, 58%, almost all padding.** They are whole FP32 tiles because the products and the SFPU
+   programs work on tiles; a decode head fills `m` rows of 32 (`m` = 1 multi-head, the group size under GQA). The real
+   score row at 1,344 positions is 5.4 KB.
+2. **Everything resident at once.** The first block gathers `q`, every key, the mask and every value; then seven blocks
+   run. An exact softmax needs the whole score row before its maximum and sum, not every key and value at once.
+3. **Two score buffers:** `SUB_EXP` writes `t` and `DIV` reads it.
+
+**The proposal.** Keep the softmax exact and its order (the reference contract's bits, ADR 0005):
+- **keys streamed** through `qk` in blocks, each block's score tiles written as now; the scores depend only on their
+  own keys, so this is the same products in the same order;
+- **the score row compact:** score tiles past the first block packed down to their `m` live rows before the next block
+  lands, or the row-limited programs (`sfpu::ops::code_for_rows`, `reduce::math_programs_rows`) run over a layout of
+  several position blocks a tile. The row maximum is order-free; the row sum is not, so its fold order must stay the
+  composition's (`sfpu::reduce::continuation_roles` carries an unfolded accumulator across chunks);
+- **values streamed** into `pv` in blocks, the `Dst` chain continued across blocks in the composition's K order
+  (`matmul::matmul_items_reloading`). Whether that is bit for bit at every block edge is the first thing to gate;
+- **one mask row**, cycled as a job of several heads already does.
+
+The state a head then holds is ~4 bytes a position in the compact row plus one block of keys or values: 32 KB at 8K, so
+the cap moves from L1 to the list and program limits. A larger block per unit also means fewer runs a head for Part 2.
+
+- [ ] **P0** (shared with Part 2's P0): profile the composition at 2,048 and 8,192 positions at batch 1, by op, to
+  give both parts a measured ceiling; predict this part's step at 2K and 8K before code.
+- [ ] **P1** the compact score layout against the reduce and element-wise programs, on ttsim, bit for bit the
+  composition, with a negative control (a block's rows packed to the wrong place);
+- [ ] **P2** streamed keys and values, the `pv` chain continued across blocks, gated as `step209`'s cases are, at 1,344
+  and past it (2K, 8K), specials included (a block wholly masked, NaN and infinite masked positions);
+- [ ] **P3** card 0: `step209`, `step273`, `step188` at 8,192, `step12_mnist`; benches at 512 (unchanged within 0.5%),
+  2K and 8K.
+
 ## End to end
 
 - `step224` extended: traced against `generate_fixed` bit for bit at 8192 and 32768 (a prompt of `max_len - 200`, and
@@ -329,5 +408,6 @@ Part 2's unsplit baseline and fallback.
 
 ## Not in this plan
 
-A BF16 cache read without `attention/widen`; `max_position_embeddings` and RoPE scaling in `LlamaConfig`; runs of
-several blocks past the limit; Qwen3-class architectures (Gated DeltaNet, MoE, 262K caches).
+`max_position_embeddings` and RoPE scaling in `LlamaConfig`; Qwen3-class architectures (Gated DeltaNet, MoE, 262K
+caches). (A BF16 cache read without widening was done 2026-11-12, roadmap W1; a head's blocks streamed past the limit
+is now Part 3.)

@@ -527,41 +527,73 @@ fn crate_source(root: &Path, krate: &str) -> Result<PathBuf, String> {
         .to_path_buf())
 }
 
+/// Which comment/token a byte of the trait source is being read inside.
+/// String contents are deliberately dropped — only the quotes are kept — so
+/// braces in a default body cannot confuse `matching_body`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LexState {
+    Normal,
+    LineComment,
+    BlockComment,
+    String,
+}
+
 fn strip_comments(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let b = s.as_bytes();
     let mut i = 0;
+    let mut state = LexState::Normal;
     while i < b.len() {
-        if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-        } else if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                i += 1;
-            }
-            i += 2;
-        } else if b[i] == b'"' {
-            // String literals in default bodies may hold braces.
-            out.push('"');
-            i += 1;
-            while i < b.len() && b[i] != b'"' {
-                if b[i] == b'\\' {
+        match state {
+            LexState::Normal => {
+                if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
+                    state = LexState::LineComment;
+                } else if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                    i += 2;
+                    state = LexState::BlockComment;
+                } else if b[i] == b'"' {
+                    out.push('"');
+                    i += 1;
+                    state = LexState::String;
+                } else if b[i] == b'\'' && b.get(i + 2) == Some(&b'\'') {
+                    // A char literal such as '{'.
+                    out.push_str("' '");
+                    i += 3;
+                } else {
+                    out.push(b[i] as char);
                     i += 1;
                 }
-                i += 1;
             }
-            out.push('"');
-            i += 1;
-        } else if b[i] == b'\'' && b.get(i + 2) == Some(&b'\'') {
-            // A char literal such as '{'.
-            out.push_str("' '");
-            i += 3;
-        } else {
-            out.push(b[i] as char);
-            i += 1;
+            LexState::LineComment => {
+                if b[i] == b'\n' {
+                    state = LexState::Normal;
+                } else {
+                    i += 1;
+                }
+            }
+            LexState::BlockComment => {
+                if i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                } else {
+                    i += 2;
+                    state = LexState::Normal;
+                }
+            }
+            LexState::String => {
+                if b[i] == b'"' {
+                    out.push('"');
+                    i += 1;
+                    state = LexState::Normal;
+                } else {
+                    // An escaped quote is part of the dropped contents.
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
         }
+    }
+    // The original scanner closes a string it opened, even at EOF.
+    if state == LexState::String {
+        out.push('"');
     }
     out
 }
@@ -878,6 +910,14 @@ pub fn render(
                     if m.name == "float_matmul" {
                         impls.push_str("if let Some(output) = crate::ops::bfp_matmul(&lhs, &rhs) { return output; }\n");
                     }
+                    // Attention over a block-float cache reads it as it lies: not decoded first.
+                    if m.name == "attention" {
+                        impls.push_str("if crate::ops::module::reads_block_float(&query, &key, &value, attn_bias.as_ref()) { return crate::ops::module::attention(query, key, value, mask, attn_bias, options); }\n");
+                    }
+                    // A block-float cache's write moves encoded rows: not decoded and cast again.
+                    if m.name == "float_scatter_nd" {
+                        impls.push_str("if let Some(output) = crate::ops::bfp_scatter_nd(&_data, &_indices, &_values, _reduction) { return output; }\n");
+                    }
                     for name in &floats {
                         impls.push_str(&format!(
                             "let {name} = crate::ops::bfp_compute_input({name});\n"
@@ -933,6 +973,9 @@ pub fn render(
                     "float_select",
                     "float_scatter_add",
                     "float_select_add",
+                    // A lookup moves rows (`float_select`): a BF16 table's as they lie, not the
+                    // whole table widened a call (inkling-speed.md phase 4a).
+                    "embedding",
                 ];
                 let matrix_kind = match m.name.as_str() {
                     "float_add" | "float_add_scalar" => Some("ADD"),
@@ -1223,5 +1266,19 @@ pub trait FloatTensorOps<B: Backend> {
         let generated = render(&[("FloatTensorOps", m)], &[]).unwrap();
         assert!(generated.contains("async move {"));
         assert!(generated.contains("crate::unsupported::fail"));
+    }
+
+    #[test]
+    fn strip_comments_keeps_only_the_quotes_of_a_string() {
+        assert_eq!(strip_comments("a// drop this\nb"), "a\nb");
+        assert_eq!(strip_comments("a/* drop\nthis */b"), "ab");
+        // The contents are dropped, so braces in a default body cannot shift
+        // `matching_body`'s depth: a char literal becomes a blank, a string
+        // becomes empty, and an unterminated string is still closed.
+        assert_eq!(
+            strip_comments("let a = '{'; let b = \"{x}\";"),
+            "let a = ' '; let b = \"\";"
+        );
+        assert_eq!(strip_comments("\"abc"), "\"\"");
     }
 }

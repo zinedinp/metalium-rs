@@ -5,7 +5,7 @@
 //! `Session::begin_trace` ... `Session::end_trace` around any ops captures what
 //! the session enqueued on every unit -- and runs it, so the capture is also
 //! the first run. `Session::replay` runs it again: one list per unit, a single
-//! `CALL` entry (`tt_isa::dm::op::CALL`), and each data mover streams the
+//! `CALL` entry (`tensix_isa::dm::op::CALL`), and each data mover streams the
 //! captured entries from GDDR. Between replays, `Session::write` puts new
 //! values into the tensors the trace reads (an inference's input), and the
 //! tensors it wrote hold the results.
@@ -41,9 +41,9 @@
 //! [`Session::write`]: crate::session::Session::write
 //! [`FreeSnapshot`]: crate::tensor::FreeSnapshot
 
-use tt_isa::dm::{self, op, record};
+use tensix_isa::dm::{self, op, record};
 
-use tt_isa::mailbox::{self, role::Mailbox, DESCRIPTOR_WORDS};
+use tensix_isa::mailbox::{self, role::Mailbox, DESCRIPTOR_WORDS};
 
 use crate::tensor::{FreeSnapshot, Placement};
 
@@ -73,6 +73,11 @@ pub enum TraceError {
     /// A planned capture that is not its plan's (`Session::begin_trace_planned`): why. Nothing
     /// was kept; what its run wrote to the state is the plain trace's to restore.
     Planned(String),
+    /// A list's programs did not fit a unit's program cache, though its bytes did: the capture's
+    /// own programs lay scattered where other traces' had been (`why`). Nothing was kept; taken
+    /// again after `Session::clear_unprotected_programs`, its programs pack from
+    /// the cache's base.
+    ProgramsScattered(String),
     /// Captured op `op` (`label`, `what`) planned L1 up to `top` (0: its layout was not planned
     /// while captured, so its need is unknown), past the persistent region's base `base`
     /// (`Session::set_l1_region`).
@@ -112,6 +117,7 @@ impl core::fmt::Display for TraceError {
             ),
             TraceError::Empty => write!(f, "the capture ran no device work"),
             TraceError::Planned(why) => write!(f, "the planned capture is not its plan's: {why}"),
+            TraceError::ProgramsScattered(why) => f.write_str(why),
             TraceError::IntoRegion {
                 op,
                 label,
@@ -196,6 +202,14 @@ pub struct OpRecord {
     /// GDDR (`Session::set_capture_reuse`), an address is the latest of these that holds it
     /// (`crate::residency::Index`).
     pub allocs: usize,
+    /// Per unit that ran a share of it: `[ops whose writes on that unit the next op does not
+    /// touch, ops]`, over the ops merged into it (`crate::barriers::prune`). What a writer's drain
+    /// could leave the critical path (F3, `crate::barriers::Analysis::unread`). Set as the capture
+    /// ends, in the profile mode only; empty otherwise.
+    pub writes_unread: Vec<(u16, [u16; 2])>,
+    /// What it is: a tile op's description or an opaque op's tensors (the L2 graph's node,
+    /// [`crate::graph`]). Every captured op has one: its submission takes it.
+    pub desc: std::sync::Arc<crate::graph::OpDesc>,
 }
 
 /// What a stored stream is made of: how many entries it holds, how many of those
@@ -257,13 +271,16 @@ pub struct UnitFootprint {
     /// Bytes held in the cache by every trace on the unit, and the cache's size.
     pub cache_held_bytes: u64,
     pub cache_bytes: u64,
+    /// GDDR bytes of the tensors the whole trace holds until its release (its captured
+    /// intermediates freed since, and its capture's pool), the same on every unit.
+    pub trace_held_bytes: u64,
 }
 
 /// One unit's share of a capture in progress.
 #[derive(Default)]
 pub(crate) struct UnitCapture {
     /// The captured barriers this unit's stream accounts for so far: those it arrived at, and
-    /// those a wait in it stands for (`tt_isa::dm::BARRIER_STANDS_FOR`).
+    /// those a wait in it stands for (`tensix_isa::dm::BARRIER_STANDS_FOR`).
     pub(crate) barriers_accounted: u32,
     /// What the sections so far are made of.
     pub(crate) sections_composition: Composition,
@@ -275,6 +292,11 @@ pub(crate) struct UnitCapture {
     /// `pending_sections[2 i]` and `[2 i + 1]`, its offsets filled in when they
     /// are stored.
     pub(crate) pair_calls: Vec<usize>,
+    /// `pair_calls` inverted (a call's stream position → its index), built on first use by
+    /// [`UnitCapture::pair_at`], kept up to date by [`UnitCapture::push_pair_call`] and dropped
+    /// by [`UnitCapture::pair_calls_moved`]. Searching `pair_calls` at every call made a
+    /// capture's analysis and store quadratic in its calls: a 64-layer step took minutes.
+    pub(crate) pair_index: std::sync::OnceLock<std::collections::HashMap<usize, usize>>,
     /// The unit's entries, in order, generations and barrier targets relative.
     pub(crate) stream: Vec<[u32; 8]>,
     /// The resident's last generation when the capture began: the stream's
@@ -298,6 +320,36 @@ pub(crate) struct UnitCapture {
 }
 
 impl UnitCapture {
+    /// The index in `pair_calls` (its sections `2 i`, `2 i + 1`) of the `PAIR_CALL` at stream
+    /// position `at`, if one is there. `pair_calls` is in section order, which a moved block
+    /// leaves out of stream order, so this is a map, not a search.
+    pub(crate) fn pair_at(&self, at: usize) -> Option<usize> {
+        self.pair_index
+            .get_or_init(|| {
+                self.pair_calls
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &p)| (p, k))
+                    .collect()
+            })
+            .get(&at)
+            .copied()
+    }
+
+    /// A `PAIR_CALL` is about to be pushed at the stream's end.
+    pub(crate) fn push_pair_call(&mut self) {
+        let (at, k) = (self.stream.len(), self.pair_calls.len());
+        self.pair_calls.push(at);
+        if let Some(index) = self.pair_index.get_mut() {
+            index.insert(at, k);
+        }
+    }
+
+    /// `pair_calls` were moved in place: the index is built again on next use.
+    pub(crate) fn pair_calls_moved(&mut self) {
+        self.pair_index = std::sync::OnceLock::new();
+    }
+
     /// Entries setting role `thread`'s descriptor to `d`, where the stream has not
     /// already: all but the program's address and length, which each `KERNEL` entry
     /// writes itself.
@@ -363,8 +415,10 @@ pub(crate) struct Capture {
     /// Frees during the capture, deferred to the trace's release.
     pub(crate) freed: Vec<Placement>,
     pub(crate) ops: Vec<OpRecord>,
-    /// An op failed part-way through being captured.
-    pub(crate) failed: bool,
+    /// An op failed part-way through being captured: the first, named, with its error.
+    pub(crate) failed: Option<String>,
+    /// That op's programs were refused for scattered room ([`TraceError::ProgramsScattered`]).
+    pub(crate) scattered: bool,
     /// The last weight-streaming product's barrier target (relative, as every captured target
     /// is) and each unit's stream length after it: a unit whose stream has not grown since ran
     /// nothing after it, so a list appended to it runs as soon as the product is done
@@ -452,6 +506,7 @@ impl Capture {
         for p in uc.pair_calls.iter_mut() {
             *p = at(*p);
         }
+        uc.pair_calls_moved();
         if earlier {
             uc.stream[to..block.end].rotate_right(len);
         } else {
@@ -497,53 +552,6 @@ impl Capture {
                 "a block moves out of a list read ahead"
             );
             *r = a..b + 1;
-        }
-    }
-}
-
-impl Capture {
-    /// Insert `entries` into unit `u`'s stream at `at`, held by op `owner`: inside its range on `u`
-    /// (`at` from its start to its end), which grows by them. Every other range, `PAIR_CALL`
-    /// position and list read ahead at or past `at` follows its entries; a range around `at` grows.
-    /// For the edge credits ([`crate::barriers::credit`]): a producer's credits just before its
-    /// arrival, a consumer's wait at its op's start.
-    pub(crate) fn insert_entries(
-        &mut self,
-        u: usize,
-        at: usize,
-        owner: usize,
-        entries: &[[u32; 8]],
-    ) {
-        let n = entries.len();
-        let held = &self.ops[owner].entries[u];
-        assert!(
-            held.start <= at && at <= held.end,
-            "an insertion outside its op's range"
-        );
-        if n == 0 {
-            return;
-        }
-        let uc = &mut self.units[u];
-        uc.stream.splice(at..at, entries.iter().copied());
-        for p in uc.pair_calls.iter_mut() {
-            if *p >= at {
-                *p += n;
-            }
-        }
-        for (k, op) in self.ops.iter_mut().enumerate() {
-            let r = &mut op.entries[u];
-            if k == owner {
-                r.end += n;
-            } else if r.start > at || (r.start == at && r.start < r.end) {
-                *r = r.start + n..r.end + n;
-            } else if r.end > at {
-                r.end += n;
-            }
-        }
-        for (v, r) in self.ops.iter_mut().flat_map(|op| op.ahead.iter_mut()) {
-            if *v == u && r.start >= at {
-                *r = r.start + n..r.end + n;
-            }
         }
     }
 }
@@ -675,9 +683,12 @@ mod tests {
                     l1_need: 0,
                     shape: 0,
                     allocs: 0,
+                    writes_unread: Vec::new(),
+                    desc: std::sync::Arc::new(crate::graph::OpDesc::test()),
                 })
                 .collect(),
-            failed: false,
+            failed: None,
+            scattered: false,
             weight_anchor: None,
             weight_units: 0,
             unit_anchors: Vec::new(),

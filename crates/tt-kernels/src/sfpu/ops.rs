@@ -9,7 +9,7 @@
 //! `step19_eltwise` holds every kind to `burn-flex`.
 
 use crate::kind;
-use tt_isa::isa::Instruction;
+use tensix_isa::isa::Instruction;
 
 use super::kernel::{bias_row, Operands, A_ROW, B_ROW, OUT_ROW};
 use super::{Cond, Format, LReg, Program};
@@ -249,6 +249,11 @@ pub mod kind_sfpu {
     /// fill as an FP32 store keeps it: a zero, a normal number or an infinity; [`code_for`]
     /// refuses any other). An attention's scaled, masked scores, `mask` (as `MASK_FILL`'s) a row.
     pub const SCALE_MASK_FILL: u32 = 0x1f5;
+    /// `c + (a + b)`: `ADD` then `ADD(c, sum)`, in one pass, two roundings -- bit for bit the two
+    /// ops (the first sum is an `SFPMAD` result, flushed, so its FP32 store would keep no
+    /// denormal). A row-parallel product's halves summed into the residual (`a`, `b` the two
+    /// cards' partials, `c` the residual: `docs/plans/tensor-parallelism.md` T4 item 16 (b)).
+    pub const ADD_ADD: u32 = 0x1f6;
     /// End of the original contiguous activation range. Additional kinds
     /// occupy the documented integer, rounding and index ranges below.
     pub const LAST: u32 = BOOL_TO_I32;
@@ -296,6 +301,9 @@ pub struct Sig {
 pub fn elems(kind: u32) -> Sig {
     use Elem::{Bool, F32};
     let sig = |inputs, out| Sig { inputs, out };
+    if let Some(s) = super::chain::sig(kind) {
+        return s;
+    }
     // The Approx programs (`approx.rs`) are unary, `F32` to `F32`.
     if super::approx::is_approx(kind) {
         return sig(&[F32], F32);
@@ -324,7 +332,7 @@ pub fn elems(kind: u32) -> Sig {
         kind_sfpu::EQ_S..=kind_sfpu::IS_INF => sig(&[F32], Bool),
         kind_sfpu::MASK_FILL | kind_sfpu::SCALE_MASK_FILL => sig(&[F32, Bool], F32),
         kind_sfpu::MASK_WHERE => sig(&[F32, Bool, F32], F32),
-        kind_sfpu::MUL_ADD => sig(&[F32, F32, F32], F32),
+        kind_sfpu::MUL_ADD | kind_sfpu::ADD_ADD => sig(&[F32, F32, F32], F32),
         kind_sfpu::INT_MASK_FILL => sig(&[Elem::I32, Bool], Elem::I32),
         kind_sfpu::INT_MASK_WHERE => sig(&[Elem::I32, Bool, Elem::I32], Elem::I32),
         kind_sfpu::BOOL_MASK_FILL => sig(&[Bool, Bool], Bool),
@@ -354,6 +362,9 @@ pub enum Accuracy {
 
 /// [`Accuracy`] of `kind`.
 pub fn accuracy(kind: u32) -> Accuracy {
+    if let Some(a) = super::chain::accuracy(kind) {
+        return a;
+    }
     // The Approx programs are approximations, held to their bounds.
     if super::approx::is_approx(kind) {
         return Accuracy::Approximate;
@@ -1816,7 +1827,7 @@ pub fn erfcx_clenshaw_f32(a: f32) -> f32 {
 
 /// [`erfcx_clenshaw_f32`] for any [`Piece`].
 pub fn piece_clenshaw_f32(piece: Piece, a: f32) -> f32 {
-    use tt_isa::numerics::fma_bh;
+    use tensix_isa::numerics::fma_bh;
     let (s1, s0) = clenshaw_map(piece);
     let f = |x: f32| x.to_bits();
     let g = f32::from_bits;
@@ -2378,6 +2389,9 @@ pub fn pow_fix(p: &mut Program) {
 
 /// What operands `kind` takes, if the SFPU has it.
 pub fn operands(kind: u32) -> Option<Operands> {
+    if super::chain::is_chain(kind) {
+        return super::chain::operands(kind);
+    }
     if super::approx::is_approx(kind) {
         return Some(Operands::Unary);
     }
@@ -2421,7 +2435,8 @@ pub fn operands(kind: u32) -> Option<Operands> {
         kind_sfpu::MASK_WHERE
         | kind_sfpu::INT_MASK_WHERE
         | kind_sfpu::BOOL_MASK_WHERE
-        | kind_sfpu::MUL_ADD => Operands::Ternary,
+        | kind_sfpu::MUL_ADD
+        | kind_sfpu::ADD_ADD => Operands::Ternary,
         kind_sfpu::REM => Operands::Binary,
         kind_sfpu::REM_S => Operands::Unary,
         kind::MUL_SCALAR
@@ -2508,6 +2523,9 @@ pub enum Broadcast {
 
 /// The kinds that take a broadcast second operand.
 pub fn broadcasts(kind: u32) -> bool {
+    if let Some(b) = super::chain::broadcasts(kind) {
+        return b;
+    }
     if matches!(kind, 0x170..=0x17d | 0x18e..=0x18f) {
         return true;
     }
@@ -2842,6 +2860,25 @@ fn compare_body(p: &mut Program, kind: u32, y_may_be_nan: bool) {
     });
 }
 
+/// `x > cap ? cap : x` in place on the lanes at `Dst` row `at` (one row group): Burn's
+/// `clamp_max(cap)` as burn-fusion lowers it, `GT_S(cap)` then `MASK_FILL(mask, cap)`, each its
+/// op's own instructions on raw bits (`Int32` loads and stores, as both ops move them), so a
+/// NaN stays itself (it is not greater) where `CLAMP_MAX` gives `cap`. Uses every register;
+/// `cap` must not be a NaN (a NaN `GT_S` is settled on the host, every lane false).
+pub(crate) fn greater_fill_in_place(p: &mut Program, cap: f32, at: u32) {
+    assert!(!cap.is_nan(), "a NaN bound compares false everywhere");
+    compare_constants(p);
+    p.loadi_bits(LReg::L1, canonical(cap.to_bits()));
+    p.load(LReg::L0, Format::Int32, at);
+    compare_body(p, kind_sfpu::GT_S, false);
+    // `MASK_FILL`: `x` reloaded raw, the bound where the mask holds.
+    p.load(LReg::L0, Format::Int32, at);
+    p.loadi_bits(LReg::L3, cap.to_bits());
+    p.mov(LReg::L0, LReg::L1);
+    p.if_(Cond::Ne0(LReg::L2), |p| p.mov(LReg::L3, LReg::L1));
+    p.store(LReg::L1, Format::Int32, at);
+}
+
 /// `bits` with a zero of either sign made `+0`: how a scalar meets the
 /// canonical lanes of [`compare_body`].
 fn canonical(bits: u32) -> u32 {
@@ -3103,23 +3140,63 @@ pub fn row_limited(kind: u32) -> bool {
             | kind::ADD_SCALAR
             | kind_sfpu::DIV
             | kind_sfpu::SIGMOID
+            | kind_sfpu::SILU
             | kind_sfpu::SILU_MUL
             | kind_sfpu::MUL_ADD
+            | kind_sfpu::ADD_ADD
             | kind_sfpu::SCALE_MASK_FILL
             | kind_sfpu::SUB_EXP
     )
 }
 
+/// The lanewise kinds whose whole-tile row loop is too long to replay (each row group's words
+/// pushed again, `crate::code::Loop`), so that built for fewer rows they push a subset of the same
+/// words: a decode step's `[1, W]` `tanh` 579 words a tile, not 4,615. Built for fewer rows, a row
+/// loop is unrolled, so only up to [`LONG_ROWS`] rows (four row groups), where the longest
+/// (`GELU`, ~720 words a group) still fits a program slot
+/// (`long_kinds_limited_fit_a_slot_and_push_less`). `SILU` is [`row_limited`] at any row count,
+/// as `SILU_MUL` is, its program one product shorter.
+const LONG_LANEWISE: [u32; 16] = [
+    kind_sfpu::RECIP,
+    kind_sfpu::DIV_SCALAR,
+    kind_sfpu::EXP,
+    kind_sfpu::LOG,
+    kind_sfpu::SQRT,
+    kind_sfpu::RSQRT,
+    kind_sfpu::LOG1P,
+    kind_sfpu::EXPM1,
+    kind_sfpu::TANH,
+    kind_sfpu::ERF,
+    kind_sfpu::GELU,
+    kind_sfpu::SINH,
+    kind_sfpu::COSH,
+    kind_sfpu::ATANH,
+    kind_sfpu::SIN,
+    kind_sfpu::COS,
+];
+
+/// The most rows a [`LONG_LANEWISE`] kind is built for below a whole tile.
+pub const LONG_ROWS: u32 = 8;
+
+/// Whether `kind`'s program is built for tiles of `rows` rows ([`code_for_rows`]): fewer than 32,
+/// and a [`row_limited`] kind, or a long lanewise one at up to [`LONG_ROWS`] rows.
+pub fn row_limited_at(kind: u32, rows: u32) -> bool {
+    if let Some(limited) = super::chain::row_limited_at(kind, rows) {
+        return rows < 32 && limited;
+    }
+    rows < 32 && (row_limited(kind) || (rows <= LONG_ROWS && LONG_LANEWISE.contains(&kind)))
+}
+
 /// [`code_for`] for tiles of which only the first `rows` tensor rows are computed
-/// (`super::with_rows`): the other rows of the output tile are left as `Dst` held them. 32, or a
-/// kind not [`row_limited`], is [`code_for`].
+/// (`super::with_rows`): the other rows of the output tile are left as `Dst` held them. Where
+/// not [`row_limited_at`] (32 rows, other kinds), [`code_for`].
 pub fn code_for_rows(
     kind: u32,
     scalars: [f32; 2],
     bcast: Broadcast,
     rows: u32,
 ) -> Option<(Operands, crate::code::Code)> {
-    if rows >= 32 || !row_limited(kind) {
+    if !row_limited_at(kind, rows) {
         return code_for(kind, scalars, bcast);
     }
     super::with_rows(rows, || code_for(kind, scalars, bcast))
@@ -3144,7 +3221,7 @@ pub fn code_for_rows_as(
             }
         })
     };
-    if rows >= 32 || !row_limited(kind) {
+    if !row_limited_at(kind, rows) {
         build()
     } else {
         super::with_rows(rows, build)
@@ -3179,6 +3256,8 @@ pub fn code_for(
     match bcast {
         Broadcast::None => code2(kind, scalars),
         _ if !broadcasts(kind) => None,
+        // A chain's links are same-shape programs: a column is copied out first, a row is not.
+        Broadcast::Row if super::chain::is_chain(kind) => None,
         Broadcast::Block => code2(kind, scalars),
         Broadcast::Col => {
             let (_, math) = code2(kind, scalars)?;
@@ -3219,6 +3298,9 @@ pub fn program2(kind: u32, scalars: [f32; 2]) -> Option<(Operands, Vec<Instructi
 
 /// [`program2`] as a role's slot holds it ([`code_for`]).
 pub fn code2(kind: u32, scalars: [f32; 2]) -> Option<(Operands, crate::code::Code)> {
+    if super::chain::is_chain(kind) {
+        return super::chain::code(kind);
+    }
     if !fill_kept(kind, scalars) {
         return None;
     }
@@ -3227,7 +3309,7 @@ pub fn code2(kind: u32, scalars: [f32; 2]) -> Option<(Operands, crate::code::Cod
         return Some((Operands::Unary, code));
     }
     if (kind_sfpu::HARDWARE_ROUND..kind_sfpu::HARDWARE_ROUND + 6).contains(&kind) {
-        use tt_isa::numerics::stochastic::{Precision, Rounding};
+        use tensix_isa::numerics::stochastic::{Precision, Rounding};
         let offset = kind - kind_sfpu::HARDWARE_ROUND;
         let precision = if offset < 3 {
             Precision::Bf16
@@ -3525,6 +3607,19 @@ pub fn code2(kind: u32, scalars: [f32; 2]) -> Option<(Operands, crate::code::Cod
             });
             Operands::Ternary
         }
+        // `ADD`'s sum, then `ADD`'s sum with `c` as its left operand, as the separate ops compute
+        // `c + (a + b)`.
+        kind_sfpu::ADD_ADD => {
+            p.for_each_row_group(64, |p, o| {
+                p.load(LReg::L0, Format::Fp32, A_ROW + o);
+                p.load(LReg::L1, Format::Fp32, B_ROW + o);
+                p.add(LReg::L0, LReg::L1, LReg::L2);
+                p.load(LReg::L0, Format::Fp32, super::kernel::C_ROW + o);
+                p.add(LReg::L0, LReg::L2, LReg::L2);
+                p.store(LReg::L2, Format::Fp32, OUT_ROW + o);
+            });
+            Operands::Ternary
+        }
         kind_sfpu::SILU | kind_sfpu::SILU_MUL => {
             p.for_each_row_group(64, |p, o| {
                 p.load(LReg::L0, Format::Fp32, A_ROW + o);
@@ -3774,7 +3869,7 @@ pub fn reference_op(
     cols: usize,
 ) -> Vec<f32> {
     use super::interp::Vector;
-    use tt_isa::dm::face_index;
+    use tensix_isa::dm::face_index;
     let (a, b, c) = (inputs[0], inputs.get(1).copied(), inputs.get(2).copied());
     let (operands, math) = program_for(kind, scalars, bcast).expect("an SFPU op");
     let (rt, ct) = (rows.div_ceil(32), cols.div_ceil(32));
@@ -4007,7 +4102,7 @@ mod fit {
                 roles_code(&layout, operands, &math)
                     .0
                     .iter()
-                    .all(|p| p.len() <= tt_isa::mailbox::PROGRAM_MAX as usize)
+                    .all(|p| p.len() <= tensix_isa::mailbox::PROGRAM_MAX as usize)
             };
             assert!(fits(n), "kind {k}: {n} tiles");
             assert!(
@@ -5746,7 +5841,7 @@ mod silu {
 mod row_limited_tests {
     use super::super::interp::Vector;
     use super::*;
-    use tt_isa::dm::face_index;
+    use tensix_isa::dm::face_index;
 
     /// Ordinary values of several magnitudes with every special value among them.
     fn tile(seed: u32) -> Vec<u32> {
@@ -5815,13 +5910,15 @@ mod row_limited_tests {
             kind::ADD_SCALAR,
             kind_sfpu::DIV,
             kind_sfpu::SIGMOID,
+            kind_sfpu::SILU,
             kind_sfpu::SILU_MUL,
             kind_sfpu::MUL_ADD,
+            kind_sfpu::ADD_ADD,
             kind_sfpu::SCALE_MASK_FILL,
             kind_sfpu::SUB_EXP,
         ];
-        for kind in kinds {
-            assert!(row_limited(kind), "{kind:#x}");
+        for kind in kinds.into_iter().chain(LONG_LANEWISE) {
+            assert!(row_limited_at(kind, 1), "{kind:#x}");
             let mut checked = 0;
             for bcast in [Broadcast::None, Broadcast::Row, Broadcast::Col] {
                 let scalars = [0.75, 0.0];
@@ -5831,6 +5928,12 @@ mod row_limited_tests {
                 let full = run(&full.expand(), operands);
                 checked += 1;
                 for rows in [1u32, 2, 3, 4, 5, 8, 15, 16, 17, 20, 31] {
+                    if !row_limited_at(kind, rows) {
+                        // A long kind past `LONG_ROWS`: the whole-tile program.
+                        let (_, whole) = code_for_rows(kind, scalars, bcast, rows).unwrap();
+                        assert_eq!(run(&whole.expand(), operands), full, "{kind:#x} {rows}");
+                        continue;
+                    }
                     let (o, limited) = code_for_rows(kind, scalars, bcast, rows).unwrap();
                     assert_eq!(o, operands);
                     let limited = limited.expand();
@@ -5859,6 +5962,33 @@ mod row_limited_tests {
         }
     }
 
+    /// Each long lanewise kind built for 1 to `LONG_ROWS` rows pushes fewer words than its
+    /// whole-tile program and fits a program slot as a kernel's math role; at 9 rows it is the
+    /// whole-tile program.
+    #[test]
+    fn long_kinds_limited_fit_a_slot_and_push_less() {
+        let layout = super::super::kernel::plan_layout(4, Operands::Unary).unwrap();
+        for kind in LONG_LANEWISE {
+            let (o, full) = code_for(kind, [0.75, 0.0], Broadcast::None).unwrap();
+            assert_eq!(o, Operands::Unary, "{kind:#x}");
+            assert!(!full.loops.is_empty(), "{kind:#x}: its row loop replays");
+            for rows in 1..=LONG_ROWS {
+                let (_, limited) = code_for_rows(kind, [0.75, 0.0], Broadcast::None, rows).unwrap();
+                assert!(
+                    limited.expand().len() < full.expand().len(),
+                    "{kind:#x} at {rows} rows pushes more"
+                );
+                let (roles, _) = super::super::kernel::roles_code(&layout, o, &limited);
+                assert!(
+                    roles[1].len() <= tensix_isa::mailbox::PROGRAM_MAX as usize,
+                    "{kind:#x} at {rows} rows: {} words",
+                    roles[1].len()
+                );
+            }
+            assert!(!row_limited_at(kind, LONG_ROWS + 1), "{kind:#x}");
+        }
+    }
+
     /// A kind not on the list, and 32 rows, are the whole-tile program.
     #[test]
     fn other_kinds_and_whole_tiles_are_unchanged() {
@@ -5871,15 +6001,18 @@ mod row_limited_tests {
             .1
             .expand();
         assert_eq!(whole.len(), at32.len());
-        let exp = code_for(kind_sfpu::EXP, [0.0; 2], Broadcast::None)
-            .unwrap()
-            .1
-            .expand();
-        let exp1 = code_for_rows(kind_sfpu::EXP, [0.0; 2], Broadcast::None, 1)
-            .unwrap()
-            .1
-            .expand();
-        assert_eq!(exp.len(), exp1.len());
+        // A lanewise kind on neither list (`ASINH`), and a long one past `LONG_ROWS`.
+        for (kind, rows) in [(kind_sfpu::ASINH, 1), (kind_sfpu::EXP, LONG_ROWS + 1)] {
+            let whole = code_for(kind, [0.0; 2], Broadcast::None)
+                .unwrap()
+                .1
+                .expand();
+            let limited = code_for_rows(kind, [0.0; 2], Broadcast::None, rows)
+                .unwrap()
+                .1
+                .expand();
+            assert_eq!(whole.len(), limited.len(), "{kind:#x} at {rows} rows");
+        }
         let add1 = code_for_rows(kind::ADD, [0.0; 2], Broadcast::None, 1)
             .unwrap()
             .1
@@ -5897,7 +6030,7 @@ mod row_limited_tests {
 mod col_broadcast_tests {
     use super::super::interp::Vector;
     use super::*;
-    use tt_isa::dm::face_index;
+    use tensix_isa::dm::face_index;
 
     /// Ordinary values and every special value, from `seed`.
     fn tile(seed: u32) -> Vec<u32> {
@@ -6079,6 +6212,42 @@ mod sub_exp_tests {
         }
     }
 
+    /// `ADD_ADD` is `ADD` then `ADD(c, sum)`, bit for bit, on special values (signed zeros,
+    /// infinities, NaNs, denormals) and sums that cancel to denormals; **control:** the sum taken
+    /// as `a + c` then `+ b` (another association) is not.
+    #[test]
+    fn add_add_is_add_then_add_bit_for_bit() {
+        let mut differs = 0;
+        for (rows, cols) in [(32, 64), (33, 70), (1, 2048)] {
+            let n = rows * cols;
+            let (a, mut b, c) = (values(4, n), values(5, n), values(6, n));
+            // Every so often `b` cancels `a` to a denormal or a zero.
+            for i in (0..n).step_by(11) {
+                b[i] = -a[i] + if i % 2 == 0 { 1.0e-39 } else { 0.0 };
+            }
+            let none = Broadcast::None;
+            let t = reference_op(kind::ADD, [0.0; 2], none, &[&a, &b], rows, cols);
+            let want = reference_op(kind::ADD, [0.0; 2], none, &[&c, &t], rows, cols);
+            let got = reference_op(
+                kind_sfpu::ADD_ADD,
+                [0.0; 2],
+                none,
+                &[&a, &b, &c],
+                rows,
+                cols,
+            );
+            assert_eq!(bits(&got), bits(&want), "[{rows}, {cols}]");
+            let u = reference_op(kind::ADD, [0.0; 2], none, &[&a, &c], rows, cols);
+            let other = reference_op(kind::ADD, [0.0; 2], none, &[&u, &b], rows, cols);
+            differs += bits(&other)
+                .iter()
+                .zip(bits(&got))
+                .filter(|(x, y)| **x != *y)
+                .count();
+        }
+        assert!(differs > 0, "another association, and every bit the same");
+    }
+
     /// `SCALE_MASK_FILL` is `MUL_SCALAR` then `MASK_FILL`, bit for bit, plain and with the mask a
     /// row or a column broadcast, for scales whose products flush, overflow or are exact, and
     /// every fill it takes; a fill it would store changed is refused.
@@ -6219,7 +6388,7 @@ mod sub_exp_tests {
                         .collect()
                 };
                 let (a, b) = (tile(1), tile(2));
-                let run = |program: &[tt_isa::isa::Instruction]| {
+                let run = |program: &[tensix_isa::isa::Instruction]| {
                     let mut v = Vector::new();
                     v.put_tile(A_ROW as usize, &a);
                     v.put_tile(B_ROW as usize, &b);

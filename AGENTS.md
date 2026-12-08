@@ -20,8 +20,10 @@ C/C++ specification models and simulator FFI are development-only test oracles.
 - `tt-tests`: cross-crate gates, simulator engines and external Flex comparisons.
   `burn-tt-conformance`: Burn's own backend tests against `burn-tt`
   (`cargo xtask conformance`; dev-only). `tt-mnist`: application/model workloads.
-  `tt-models`: pretrained models (ResNet-18, ViT-Tiny, SmolLM2, Qwen3.5-4B, Nemotron/Gemma 4, MOSS-Image), strict safetensors loading and
+  `tt-models`: pretrained models (ResNet-18, ViT-Tiny, SmolLM2, Qwen3.5-4B, Nemotron/Gemma 4, MOSS-Image, Inkling 2 Mini; Qwen4-35B-A3B in progress), strict safetensors loading and
   mixed-precision plans, checked against Flex (`cargo xtask fetch-weights`; dev-only).
+  `tt-serve`: an OpenAI-compatible HTTP server for those language models (dev-only, as `tt-models`;
+  [serving.md](docs/plans/serving.md)).
   `xtask`: fetchers, generators and runners.
 
 Crates live under `crates/`. When adding a host workspace crate, classify it in
@@ -97,8 +99,6 @@ Firmware changes also need the separate workspace lint:
 ```bash
 cargo clippy --manifest-path crates/tt-firmware/Cargo.toml \
   --target riscv32im-unknown-none-elf --bins --lib -- -D warnings
-cargo clippy --manifest-path crates/tt-firmware/Cargo.toml \
-  --target riscv32im-unknown-none-elf --bins --lib --features encoded-guard -- -D warnings
 ```
 
 **Profiling is a mode, and a build feature.** `TT_PROFILE=<dir>` (or `cargo xtask bench|silicon --profile`) records
@@ -108,12 +108,9 @@ feature (`tt-tests/profile`, `burn-tt/profile`; `--profile` adds it): without it
 SmolLM2-135M decode step when compiled in), and profiling is refused by name. Do not write per-benchmark profiling;
 extend the mode. A firmware change is linted with and without `--features profile`.
 
-The mover has two read modes (`fast-reads`, see below); a change to `mover.rs` or `tt_isa::dm::encoded`
-is run through the encoded-read gate and the differential gate in both: `cargo test -p tt-tests --test
-step172_encoded_reads --test step173_mover_differential` and the same with `--features tt-tests/fast-reads` (and
-`tt-tests/encoded-guard`). An encoded read's checksum is bound to a per-start key, the tile, the chip and the op
-(`encoded::Context`); the host's `validate` also runs the independent `guard`; `enqueue_checked` validates every
-`READ_ENCODED`, and only the `#[doc(hidden)] enqueue_raw` sends an entry unchecked (for gates that forge one).
+A change to `mover.rs` is run through the mover's read gates: `cargo test -p tt-tests --test
+step172_encoded_reads --test step173_mover_differential`. Only the `#[doc(hidden)] enqueue_raw` sends a list
+unchecked (for gates that forge an entry).
 
 Arithmetic, routing or execution-order changes also need the training regression, on card 0:
 
@@ -181,7 +178,9 @@ Wormhole-only documentation does not establish Blackhole behavior or encoding.
   shapes and dtypes fail explicitly. Preserve Burn defaults that compose native
   primitives. Model gates reject intermediate downloads and staged host compute;
   verify device computation as well as traffic, since cached host data can hide
-  a fallback. `TT_EXACT` is retired.
+  a fallback. `TT_EXACT` is retired. One exception ([ADR 0007](docs/adr/0007-ngram-embedding-tables-stay-host-resident.md)):
+  a hashed n-gram embedding table (Qwen4's PLE) stays on the host SSD. The host hashes token ids, reads and decodes
+  the looked-up rows and uploads them into one declared per-step buffer; gates allow exactly that upload.
 - GDDR execution uses `Session::enable_dram(b, nc)`: B reads on NoC0, T0/T1/T2
   unpack/compute/pack, NC writes on NoC1. Fresh and traced work share this
   scheduler. `TT_PIPELINE=0` and `TT_BATCH=0` retain ownership.
@@ -220,15 +219,10 @@ Wormhole-only documentation does not establish Blackhole behavior or encoding.
 
 Use checked APIs and `Session` bring-up. Discover each chip's grids from ARC
 before tile access; never probe surviving coordinates or copy ttsim's full grid
-onto silicon. Harvested-tile accesses can hang the NoC and reboot the host. The B mover is built in one of two
-read modes, chosen at build time by the firmware feature `fast-reads` (off by default; `cargo xtask
-silicon --feature fast-reads`). The default **safe** image decodes and checks every read on the card
-and refuses `READ_ENCODED` as an unknown op. A **fast** image runs host-encoded reads (`dm::encoded`):
-validated in full on the host (`encoded::validate`), integrity-checked on the card (`encoded::verify`,
-a checksum), and with `encoded-guard` also semantically guarded on the card (`encoded::guard`). The
-image reports its mode in `dm::CAPS`, which the host reads; never queue an encoded entry that did not
-pass `validate` (`enqueue_checked` validates them; only the doc-hidden `enqueue_raw` sends one unchecked), and never
-send a hand-made one to silicon whose refusal you have not checked on ttsim.
+onto silicon. Harvested-tile accesses can hang the NoC and reboot the host. The B mover decodes and checks every
+read on the card; host-encoded reads (`fast-reads`) were deleted on 2026-11-28 (failed-approaches), and
+their op (`op::RETIRED_READ_ENCODED`) is refused everywhere. Never send a hand-made entry to silicon
+whose refusal you have not checked on ttsim.
 Keep one `Device` per chip because power policy is chip-wide. Local data RAM
 cannot answer NoC accesses while its owning core is in reset.
 

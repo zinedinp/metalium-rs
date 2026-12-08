@@ -22,8 +22,8 @@
 
 use std::fmt::Write as _;
 
-use tt_isa::dram::Dram;
-use tt_isa::format::TileFormat;
+use tensix_isa::dram::Dram;
+use tensix_isa::format::TileFormat;
 
 use crate::kind;
 use crate::matmul::{Fidelity, PairOrder, SrcRoute, ORDER_HERE};
@@ -540,7 +540,7 @@ fn reduce_jobs_are_pinned() {
 }
 
 /// `Session::matmul_dram`'s reads on a fresh session.
-fn session_reads() -> Reads {
+fn session_reads() -> Reads<'static> {
     Reads {
         thin: true,
         resident_a: true,
@@ -568,7 +568,7 @@ struct Product {
     max_k_tiles: Option<usize>,
     /// `A` packed one row (`tensor::pack_row`'s layout).
     packed_a: bool,
-    reads: Reads,
+    reads: Reads<'static>,
     /// Units past `units`, below `spread`, that read a job's `B` ahead.
     prefetch: bool,
     spread: usize,
@@ -618,7 +618,7 @@ impl Product {
         // As `Session::matmul_dram` reads a packed `A`: whole tiles of its format.
         reads.thin &= self.formats[0] == TileFormat::FP32;
         if self.packed_a {
-            reads.packed_a = Some(p.tensor_ref());
+            reads.packed_a = Some(&p);
         }
         let route = if self.formats == [TileFormat::FP32; 2] {
             SrcRoute::Tf32FromFp32
@@ -631,7 +631,7 @@ impl Product {
             Vec::new()
         };
         let busy = if self.busy {
-            vec![Some(tt_isa::l1::DATA.base); self.units]
+            vec![Some(tensix_isa::l1::DATA.base); self.units]
         } else {
             Vec::new()
         };

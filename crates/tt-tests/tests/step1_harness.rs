@@ -9,8 +9,8 @@
 // Every test here is about ttsim itself: its PCI surface, its singleton, its validation layer.
 #![cfg(not(feature = "silicon"))]
 
+use tensix_isa::noc::ChipId;
 use tt_device::{Bar, ConfigOffset, Transport};
-use tt_isa::noc::ChipId;
 use tt_ttsim::{fork_scope, Simulator};
 
 /// Run a simulator test body in its own process, failing the test if it does not

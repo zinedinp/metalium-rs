@@ -280,6 +280,12 @@ fn a_measured_product_runs_its_chosen_candidate_bit_for_bit_and_times_once() {
                     timed, want_timed,
                     "{what}: the list, then a climb from each start, each once"
                 );
+                // What the choice was made from is kept: each candidate timed, in order.
+                let (trials, refused) = tensor::measured_trials(&q).expect("its trials");
+                let blocks: Vec<BlockChoice> = trials.iter().map(|t| t.0).collect();
+                assert_eq!(blocks, want_timed, "{what}: the trials kept");
+                assert!(trials.iter().all(|t| t.1 > 0.0), "{what}: a time each");
+                assert!(refused.is_empty(), "{what}: nothing refused");
                 tested += 1;
             }
             let before = scored().len();
@@ -545,7 +551,7 @@ fn a_capture_paused_to_measure_is_the_capture_unpaused() {
 /// op, barrier and other record is the same, on every unit.
 fn same_but_setup(paused: &Recorded, unpaused: &Recorded) {
     const PAUSES: u32 = 1;
-    let kernel = tt_isa::dm::op::KERNEL;
+    let kernel = tensix_isa::dm::op::KERNEL;
     let (ops, units) = paused;
     let (ops_u, units_u) = unpaused;
     assert_eq!(ops.len(), ops_u.len(), "the paused pass recorded other ops");

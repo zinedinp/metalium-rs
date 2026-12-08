@@ -93,6 +93,11 @@ ADC path is slower than native repack.
 | `Topology` | `Single { card, tile }` or `Cards { .. }`, the cards behind one `TtDevice`; a `TtConfig` field. |
 | `Topology::from_env` (`TT_TOPOLOGY`, `"0"` or `"0,1"`), `tiles_from_env` (`TT_TILES`, `n` or `all`) | Environment-driven choice, used by the `tt-tests` silicon harness. |
 | `tensor_traffic`, `device_traffic`, `record_transfers` | PCIe traffic accounting. |
+| `fold_row(x, cols, fill)` | A `[1, n]` 32-bit row laid out `[ceil(n / cols), cols]` on the card as one op, the tail `fill`'s bits (a sampler's logits, one useful row a tile as a row, dense after); `TtBackend` and `Tt`'s fusion stream; `None` for what it does not take (`cols` not a multiple of 32, not a row, another backend). Gate `step304_fold_row`. |
+| `distributed::{all_reduce, all_reduce_with, fold, ReduceOp, Transport, HostStaged}` | Data-parallel training's fixed-order all-reduce across cards: rank order, each card folding every part with `float_add` (Mean: times `fl(1/n)`), the host only moving bytes (`HostStaged`; the Ethernet ring later, behind `Transport`). [Plan and contract](../../docs/plans/data-parallel-training.md). |
+| feature `distributed` | Burn's `DistributedBackend` for `TtBackend` (and `Fusion<TtBackend>`): Burn's autodiff gradient sync, a device a thread. Off by default: Burn's autodiff `distributed` feature requires every autodiff backend in the build to implement the trait, which burn-flex does not. |
+| `mesh_pair::{attach_kmd, serve_pair, exchange, Ethernet, PairTrace}` | Two cards joined by their Ethernet (`tt_kernels::mesh::Mesh`), each its own `TtDevice` (a `CardEngine` on its card of the mesh, both served by one thread): data-parallel training's all-reduce with no host (`Ethernet`, a `distributed::Transport`: tile slots copied card to card), and one trace a card with the exchanges inside (`PairTrace`). |
+| `attach_together(devices, factory)`, `Serve::serve_together` | Several devices served by one engine thread: the simulator's multi-chip builds holding a `TtDevice` a chip. |
 
 ## Explicit matrix elementwise mode
 
@@ -212,7 +217,9 @@ cargo test -p burn-tt
 
 `tests/essentials.rs` checks owned storage, constructors, transaction ordering,
 seed reproducibility and contextual unsupported failures without hardware.
-`tests/stale_buffer.rs` guards attachment and buffer lifetimes. External Flex
+`tests/stale_buffer.rs` guards attachment and buffer lifetimes.
+`tests/distributed.rs` checks the all-reduce's plumbing on a host engine (and, with
+`--features distributed`, Burn's autodiff gradient sync over two devices, plain and fused). External Flex
 comparisons live in `tt-tests`, including `burn_server`, `step11_burn`,
 `step12_mnist`, `step59_burn_transformer`, `step64_burn_native_broadcast`, and
 `step66_burn_small_ops`.
@@ -296,8 +303,8 @@ unparsable value as `0`.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `TT_TTSIM_LIB` | `vendor/libttsim_bh.so` | The simulator library ttsim-backed tests load. |
-| `TT_TTSIM_LIB_X2`, `TT_TTSIM_LIB_X4` | `vendor/libttsim_bh_x2.so`, `_x4.so` | The two- and four-chip builds the multi-chip gates load. Pointing one at the single-chip build checks those gates are not vacuous. |
+| `TT_TTSIM_LIB` | `vendor/libttsim_bh*.so` for this host | The simulator library ttsim-backed tests load. |
+| `TT_TTSIM_LIB_X2`, `TT_TTSIM_LIB_X4` | `vendor/libttsim_bh_x2*.so`, `_x4*.so` for this host | The two- and four-chip builds the multi-chip gates load. Pointing one at the single-chip build checks those gates are not vacuous. |
 | `TT_SILICON_DEVICE` | `0` | Which `/dev/tenstorrent/N` the silicon tests use (`cargo xtask silicon --device` sets it). |
 | `TT_BLESS` | unset | `1`: `step12_mnist`'s single-tile silicon run rewrites the loss golden every other configuration must reproduce. |
 | `TT_ISA_DOCS` | `vendor/tt-isa-documentation` | A local checkout of the ISA documentation for the `xtask` generators; still checked against the pinned digest. |

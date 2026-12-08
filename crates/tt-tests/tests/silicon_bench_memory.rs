@@ -16,17 +16,19 @@
 
 use std::time::Instant;
 
+use tensix_isa::dm::{self, op};
+use tensix_isa::dram::Dram;
+use tensix_isa::mailbox::{trace as ev, TRACE_BUFFER, TRACE_BUFFER_BYTES};
+use tensix_isa::noc::niu::{self, Niu};
+use tensix_isa::noc::{Noc0, NocCoord};
 use tt_device::tlb::WindowKind;
 use tt_device::trace::TraceEvent;
 use tt_device::Window;
-use tt_isa::dm::{self, op};
-use tt_isa::dram::Dram;
-use tt_isa::mailbox::{trace as ev, TRACE_BUFFER, TRACE_BUFFER_BYTES};
-use tt_isa::noc::niu::{self, Niu};
-use tt_isa::noc::{Noc0, NocCoord};
 use tt_kernels::dm::{DataMover, WriteNoc};
 use tt_tests::backend::{device_index, tensix_grid};
-use tt_tests::bench::{on_card, pattern, report, report_rate, Conditions, Peak, Stats, REPS};
+use tt_tests::bench::{
+    on_card, pattern, report, report_rate, Conditions, Peak, Stats, StreamRegion, UnitStream, REPS,
+};
 use tt_tests::harness::{tensix_tile, tile, Dev};
 
 /// L1 the moves land in (or leave from): 256 KiB, clear of the mover's list,
@@ -157,7 +159,7 @@ fn one_tile(d: &mut Dev<'static>, f: impl FnOnce(&mut One<'_>)) {
 const SIZES: [u32; 7] = [64, 256, 1024, 4096, 16384, 65536, 131072];
 
 /// NoC requests the sweeps put in one list. Not a limit any more -- the mover
-/// keeps its requests in flight under `tt_isa::noc::niu::MAX_IN_FLIGHT`, so a
+/// keeps its requests in flight under `tensix_isa::noc::niu::MAX_IN_FLIGHT`, so a
 /// list of any length completes exactly (`gddr_in_flight` runs 300 a tile) --
 /// but the size of the baseline's lists (`docs/learnings/performance-log.md`), so
 /// the numbers stay comparable.
@@ -316,8 +318,8 @@ fn mover_read_sweep() {
 #[test]
 #[ignore = "benchmark"]
 fn mover_gather_rate() {
-    use tt_isa::dm::record::{self, TensorRef};
-    use tt_isa::tile::L1Format;
+    use tensix_isa::dm::record::{self, TensorRef};
+    use tensix_isa::tile::L1Format;
     if bench_mover().0 != dm::Mover::B {
         println!("MEASURE skipping mover_gather_rate: only B reads GDDR");
         return;
@@ -420,6 +422,30 @@ fn mover_gather_rate() {
                     None,
                 );
             }
+            // What a gather's tile read is made of (a `profile` image's probe, `dm::PROBE_GATHER`):
+            // the records again with each tile's checks skipped, its issue skipped (nothing read),
+            // and both; the plain READs beside them for the entry path's cost. At cap 8.
+            one.m.set_in_flight_cap(one.d, &one.w, 8).unwrap();
+            let probe = one.m.mover().at(dm::PROBE_GATHER);
+            use tensix_isa::dm::probe_gather::{MAGIC, SKIP_CHECKS, SKIP_ISSUE, SKIP_REQUEST};
+            for (what, modes) in [
+                ("as built", 0),
+                ("without its checks", SKIP_CHECKS),
+                ("without its issue", SKIP_ISSUE),
+                ("without its checks or issue", SKIP_CHECKS | SKIP_ISSUE),
+                ("without any request (the expansion alone)", SKIP_REQUEST),
+            ] {
+                let word = if modes == 0 { 0 } else { MAGIC | modes };
+                one.d.write32(&one.w, t, probe, word).unwrap();
+                let cycles = list_cycles(one.d, &one.w, &mut one.m, &records);
+                report(
+                    &format!("gather rate: a tile read {what}, cycles a {slot}-byte tile"),
+                    "cycles",
+                    "device",
+                    cycles.map(|c| c / reads),
+                );
+            }
+            one.d.write32(&one.w, t, probe, 0).unwrap();
             one.m
                 .set_in_flight_cap(one.d, &one.w, dm::TILE_IN_FLIGHT_CAP)
                 .unwrap();
@@ -805,6 +831,9 @@ enum Mix {
     /// does. Whether a decode product's reads, at the same units and bytes, reach the channels'
     /// long-entry rate (F27's 505-511 at 2+ readers a channel) when its entries are large.
     DecodeContiguous,
+    /// [`Mix::DecodeContiguous`]'s layout with its channel shifted, its share and entries its own
+    /// ([`UnitStream`]): the per-unit read meter ([`decode_unit_read_rate`]).
+    Unit(UnitStream),
 }
 
 /// The subchannel (our port) tt-metal's `dram_views` give NoC #0 on each
@@ -832,7 +861,7 @@ fn nearest(f: &Fleet, n: usize) -> Vec<(u8, u8)> {
     // The endpoints NoC #0 may use, by channel.
     let owned = |c: u8| -> Vec<u8> {
         let ch = f.dram.channel(c).unwrap();
-        (0..tt_isa::dram::PORTS)
+        (0..tensix_isa::dram::PORTS)
             .filter(|&p| ch.owns(Niu::Noc0, p))
             .collect()
     };
@@ -919,7 +948,7 @@ fn adjacent_tiles(f: &Fleet) -> Vec<usize> {
 fn nearest_port(f: &Fleet, t: usize, ch: u8) -> u8 {
     let c = f.dram.channel(ch).unwrap();
     let gap = |row: u8| (f.raw[t].1 as i32 - row as i32).rem_euclid(12);
-    (0..tt_isa::dram::PORTS)
+    (0..tensix_isa::dram::PORTS)
         .filter(|&p| c.owns(Niu::Noc0, p))
         .min_by_key(|&p| gap(DRAM_RAW_Y[(ch % 4) as usize][p as usize]))
         .unwrap()
@@ -1079,6 +1108,15 @@ fn agg_list(fleet: &Fleet, tile: usize, n: usize, mix: Mix, shape: Shape) -> Vec
             }
             return list;
         }
+        Mix::Unit(s) => {
+            assert_eq!(
+                (s.entries, s.len),
+                (entries, len),
+                "the shape is the stream's"
+            );
+            list.extend(s.reads(tile, &chans));
+            return list;
+        }
         _ => {}
     }
     for i in 0..entries {
@@ -1139,7 +1177,7 @@ impl Mix {
 /// for it, makes the writes and returns it. B finishes the packet once NC's
 /// section is done; a `trailer` (a barrier) then runs on B.
 fn write_packet(writes: &[Entry], trailer: Option<Entry>) -> Vec<Entry> {
-    use tt_isa::dataflow::{Action, Stream};
+    use tensix_isa::dataflow::{Action, Stream};
     let credit = |action: Action| {
         [
             op::CB,
@@ -1266,7 +1304,7 @@ fn agg_run(d: &mut Dev<'_>, f: &mut Fleet, n: usize, mix: Mix, shape: Shape) -> 
                         let (src, event) = ev::split(e.token);
                         src == ev::MOVER
                             && event == ev::ENTRY_END
-                            && matches!(ev::detail(e.token), op::READ | op::READ_ENCODED)
+                            && ev::detail(e.token) == op::READ
                     })
                     .map(|e| (e.cycles as i64 - f.offset[i], shape.len as u64)),
             );
@@ -1806,8 +1844,7 @@ fn adj_check(d: &mut Dev<'_>, f: &mut Fleet, shape: Shape) {
 ///
 /// `ADJ_FORMATS=bf16,ff1` picks formats, `ADJ_ENTRY=page|stream` one entry
 /// shape (default both), `ADJ_CAPS=8,32,0` the in-flight caps (0 is the
-/// mover's maximum, 128). Run the default build and `--feature fast-reads`:
-/// one safe-mode tile reads 16 KiB packets at ~58 GB/s, under the 61 GB/s a
+/// mover's maximum, 128). One tile reads 16 KiB packets at ~58 GB/s, under the 61 GB/s a
 /// bank must supply.
 #[test]
 #[ignore = "benchmark"]
@@ -1997,7 +2034,7 @@ fn gddr_readers_by_channel() {
                 "{units} units, {} tiles",
                 f.movers.len()
             );
-            let len = tt_isa::dm::BF16_TILE_SLOT as u32;
+            let len = tensix_isa::dm::BF16_TILE_SLOT as u32;
             let shape = Shape {
                 entries: (dm::LIST_MAX - 2) / nc * nc,
                 len,
@@ -2085,8 +2122,191 @@ fn gddr_readers_by_channel() {
     });
 }
 
+/// T4 item 13d of `docs/plans/tensor-parallelism.md`: one unit's GDDR read rate against its
+/// requests in flight and their size, alone and with up to every tile reading at once, by the
+/// channel each reads (reads on NoC #0 only: B's, through the endpoints NoC #0 owns).
+///
+/// Each unit streams a decode product's share of a weight ([`UnitStream`]: contiguous in one
+/// channel, as weights laid by column are), plain `READ`s of `UNIT_LENS` bytes (default 1,152, a
+/// BFP8 tile slot; 4,608; 16 KiB; 64 KiB) under the in-flight caps `UNIT_CAPS` (default
+/// `1,2,4,8`: NoC requests of at most 16 KiB in flight, so a 64 KiB entry is four), `UNIT_BYTES` a
+/// unit (default `73728,294912`: a BFP8 column at `K` = 2,048 and 8,192, `o`'s and `down`'s), on
+/// `UNIT_COUNTS` units (default `1,8,32,64,all`), the fleet in the grid's order as a session deals
+/// units. One unit is run on each channel in turn (`UNIT_CHANNELS`, default all eight).
+///
+/// Prints per configuration `MEASURE unit-read ...`: the units' median rate (p10, p90), the card's,
+/// and the latency Little's law gives at the cap's bytes in flight (`cap * min(len, 16 KiB)` over
+/// the median unit's rate: the read's latency if the depth binds, larger if issue does); with more
+/// than one unit, each channel's median unit. The `profile` image is needed (the spans are the
+/// movers' stamps). A plain `READ` costs the mover ~359 cycles to issue
+/// (`silicon_probe_read_loop`), a `GATHER`'s tile ~214: the tile-sized rows bound a gather's
+/// from below. Validated outside the timing: unit 0's and the last unit's rings hold their shares'
+/// last entries, byte for byte; a rate past the card's ceiling fails.
+///
+/// `cargo xtask bench --feature profile --release --device 0 --filter
+/// silicon_bench_memory::decode_unit_read_rate`
+#[test]
+#[ignore = "benchmark"]
+fn decode_unit_read_rate() {
+    on_card(|d| {
+        let mut f = fleet(d);
+        let have = f.movers.len();
+        let card = f.c.gddr_card();
+        let ceiling = card.as_ref().map_or(GATE_UPPER * 1e9, |p| p.bytes_per_sec);
+        let list = |var: &str, default: &str| -> Vec<u32> {
+            std::env::var(var)
+                .unwrap_or_else(|_| default.into())
+                .split(',')
+                .map(|v| match v.trim() {
+                    "all" => have as u32,
+                    v => v.parse().unwrap(),
+                })
+                .collect()
+        };
+        let slot = tensix_isa::format::TileFormat::BFP8.slot_bytes() as u32;
+        let caps = list("UNIT_CAPS", "1,2,4,8");
+        let lens = list("UNIT_LENS", &format!("{slot},{},16384,65536", 4 * slot));
+        let shares = list("UNIT_BYTES", "73728,294912");
+        let counts: Vec<usize> = list("UNIT_COUNTS", "1,8,32,64,all")
+            .into_iter()
+            .map(|n| {
+                assert!(n as usize <= have, "{n} units, {have} tiles");
+                n as usize
+            })
+            .collect();
+        let lone: Vec<u8> = list("UNIT_CHANNELS", "0,1,2,3,4,5,6,7")
+            .into_iter()
+            .map(|c| c as u8)
+            .collect();
+        let at = StreamRegion {
+            base: BASE,
+            l1: L1,
+            l1_span: L1_SPAN,
+        };
+        // Every configuration, built (and so checked) before the card reads anything.
+        let mut runs = Vec::new();
+        for &bytes in &shares {
+            for &len in &lens {
+                for &n in &counts {
+                    let shifts = if n == 1 { lone.clone() } else { vec![0] };
+                    for shift in shifts {
+                        runs.push(
+                            UnitStream::new(n, bytes, len, shift, at)
+                                .unwrap_or_else(|e| panic!("{e}")),
+                        );
+                    }
+                }
+            }
+        }
+        // What every channel holds from `BASE`: each read lands known bytes.
+        let chans: Vec<_> = f.dram.channels().collect();
+        assert_eq!(chans.len(), 8, "the layout deals over eight channels");
+        let extent = runs.iter().map(UnitStream::extent).max().unwrap();
+        let data: Vec<Vec<u8>> = (0..8)
+            .map(|c| pattern(extent as usize, 0x13d0 + c as u32))
+            .collect();
+        for (c, ch) in chans.iter().enumerate() {
+            d.dram_write(&f.w4, ch.range(BASE, extent).unwrap(), &data[c])
+                .unwrap();
+        }
+        println!(
+            "MEASURE unit-read: {have} tiles; caps {caps:?}, entries {lens:?} B, {shares:?} B a \
+             unit, units {counts:?}, a lone unit on channels {lone:?}"
+        );
+        for s in runs {
+            let n = s.units;
+            let shape = Shape {
+                entries: s.entries,
+                len: s.len,
+            };
+            let what = format!(
+                "unit-read {n} units{} {} B entries, {} B a unit",
+                if n == 1 {
+                    format!(" (channel {})", s.channel(0))
+                } else {
+                    String::new()
+                },
+                s.len,
+                s.bytes()
+            );
+            for &cap in &caps {
+                for m in &f.movers[..n] {
+                    m.set_in_flight_cap(d, &f.w, cap).unwrap();
+                }
+                let label = format!("{what}, cap {cap}");
+                let got = measure(d, &mut f, n, Mix::Unit(s), shape, card.as_ref(), &label);
+                let card_gbs = Stats::of(got.iter().map(|r| r.together / 1e9)).median;
+                assert!(
+                    card_gbs * 1e9 <= ceiling * 1.02,
+                    "{label}: {card_gbs:.1} GB/s is over the card's {:.1}",
+                    ceiling / 1e9
+                );
+                // Each unit's median over the runs, then the units'.
+                let unit: Vec<f64> = (0..n)
+                    .map(|t| Stats::of(got.iter().map(|r| r.rates[t] / 1e9)).median)
+                    .collect();
+                let u = Stats::of(unit.iter().copied());
+                // Requests in flight at most: the cap (0 is the NIU's own), or every request.
+                let piece = s.len.min(niu::MAX_REQUEST_BYTES);
+                let depth = if cap == 0 {
+                    niu::MAX_IN_FLIGHT as u32
+                } else {
+                    cap
+                };
+                let in_flight = depth.min(s.entries * s.len.div_ceil(piece)) * piece;
+                println!(
+                    "MEASURE {label}: a unit {:.2} GB/s (p10 {:.2}, p90 {:.2}), the card {card_gbs:.1} \
+                     GB/s, {in_flight} B in flight -> {:.2} us a read by Little's law",
+                    u.median,
+                    u.p10,
+                    u.p90,
+                    in_flight as f64 / (u.median * 1e3)
+                );
+                if n > 1 {
+                    let by: Vec<String> = (0..8)
+                        .map(|c| {
+                            let of: Vec<f64> = (0..n)
+                                .filter(|&t| s.channel(t) == c)
+                                .map(|t| unit[t])
+                                .collect();
+                            if of.is_empty() {
+                                "-".into()
+                            } else {
+                                format!("{:.2}", Stats::of(of).median)
+                            }
+                        })
+                        .collect();
+                    println!(
+                        "MEASURE {label}: a unit by channel 0-7 (median GB/s) {}",
+                        by.join(" ")
+                    );
+                }
+            }
+            // The bytes landed: the first and last unit's rings hold their shares' last lap.
+            for t in [0, n - 1] {
+                let at_tile = f.movers[t].tile();
+                let mut ring = vec![0u8; L1_SPAN as usize];
+                d.l1_read(&f.w, at_tile, L1 as u64, &mut ring).unwrap();
+                let c = s.channel(t);
+                for i in s.last() {
+                    let at = (s.slot(i) - L1) as usize;
+                    let from = (s.offset(t, i) - BASE) as usize;
+                    assert!(
+                        ring[at..at + s.len as usize] == data[c][from..from + s.len as usize],
+                        "{what}: unit {t}'s entry {i} did not land"
+                    );
+                }
+            }
+        }
+        for m in &f.movers {
+            m.set_in_flight_cap(d, &f.w, dm::TILE_IN_FLIGHT_CAP)
+                .unwrap();
+        }
+    });
+}
+
 /// [`gddr_aggregate`]'s writes, and its reads and writes mixed, with the
-/// writes on each NIU (`tt_isa::dm::WRITE_NOC`; reads are always NoC #0's).
+/// writes on each NIU (`tensix_isa::dm::WRITE_NOC`; reads are always NoC #0's).
 /// Each GDDR endpoint is one NoC's (`DramChannel::owns`), so the mixes with
 /// writes on NoC #1 put both NoCs on the card at once without sharing an
 /// endpoint -- the SYS-1419 hang needs one endpoint fed by both. The writes
@@ -2181,7 +2401,7 @@ fn gddr_aggregate_nocs() {
 
 /// More than the NIU's 8-bit counter holds, under the worst contention:
 /// every tile reading 300 x 16 KiB -- 300 requests a list -- from one
-/// channel. The in-flight cap (`tt_isa::noc::niu::InFlight`) must engage,
+/// channel. The in-flight cap (`tensix_isa::noc::niu::InFlight`) must engage,
 /// and the card's total must stay at or under the channel's ceiling: a list
 /// reported done before its data landed would show as more than the channel
 /// can carry. Each checked tile's last entries are then run alone and their
@@ -2304,7 +2524,7 @@ fn copy_entry() -> u32 {
 /// `(k + t) % 8` at the tile's MiB there, through L1 buffer `k % 2`, and goes
 /// to the same place above [`COPY_DST`].
 fn copy_lists(f: &Fleet, t: usize, n: usize, copy: CopyScheme) -> (Vec<Entry>, Vec<Entry>) {
-    use tt_isa::dataflow::{Action, Stream};
+    use tensix_isa::dataflow::{Action, Stream};
     let chans: Vec<u8> = f.dram.channels().map(|c| c.index()).collect();
     let nc_ = chans.len() as u32;
     let coord = f.movers[0].tile();

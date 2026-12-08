@@ -5,10 +5,41 @@
 
 pub const TTSIM_TAG: &str = "v1.10.9";
 
-/// One release asset of the pinned ttsim tag.
+/// One release asset of the pinned ttsim tag, in both shipped architectures.
 pub struct TtsimAsset {
+    /// The x86-64 asset, which has no suffix in the release.
     pub name: &'static str,
     pub sha256: &'static str,
+    /// The aarch64 asset, named `<base>_aarch64.so` in the same release.
+    pub aarch64_name: &'static str,
+    pub aarch64_sha256: &'static str,
+}
+
+impl TtsimAsset {
+    /// This host's asset name. Other architectures keep the x86-64 fallback of
+    /// the original fetcher; no release asset exists for them.
+    pub fn filename(&self) -> &'static str {
+        if cfg!(target_arch = "aarch64") {
+            self.aarch64_name
+        } else {
+            self.name
+        }
+    }
+
+    /// The digest of [`TtsimAsset::filename`], from the same pin.
+    pub fn digest(&self) -> &'static str {
+        if cfg!(target_arch = "aarch64") {
+            self.aarch64_sha256
+        } else {
+            self.sha256
+        }
+    }
+}
+
+/// The single-chip asset for this host, for callers that only need its name
+/// (the conformance preflight) and cannot depend on `tt-ttsim`.
+pub fn ttsim_single_chip_filename() -> &'static str {
+    TTSIM_ASSETS[0].filename()
 }
 
 /// The simulator builds this repository fetches, all from [`TTSIM_TAG`].
@@ -16,26 +47,28 @@ pub struct TtsimAsset {
 /// One tag covers every build, so the single-chip and dual-chip simulators
 /// cannot drift apart. `bh_x4` joined for Phase 8's sharding gate; `bh_x32`
 /// exists in the same release and is deliberately not pinned until something
-/// needs it.
+/// needs it. Each entry pins one x86-64 and one aarch64 asset; the fetcher and
+/// `tt_ttsim`'s default paths select the same one.
 pub const TTSIM_ASSETS: &[TtsimAsset] = &[
     TtsimAsset {
         name: "libttsim_bh.so",
         sha256: "e6ed2da11718683738d43f14a0bf4f13285b8621697b3165c1eaa240d36cfad5",
+        aarch64_name: "libttsim_bh_aarch64.so",
+        aarch64_sha256: "271338d9fc6ea7e476c97792dbd733819174c9ed6e9aae9b05701d40b18c2909",
     },
     TtsimAsset {
         name: "libttsim_bh_x2.so",
         sha256: "e1ffbaf39c7d071a2f64d7072a586da5f9a7bef55907459edbdb185189d23108",
+        aarch64_name: "libttsim_bh_x2_aarch64.so",
+        aarch64_sha256: "b475280f4dfe3d201c56f29589f82bbe9f5f3395ed28e56e1d50698a28340098",
     },
     TtsimAsset {
         name: "libttsim_bh_x4.so",
         sha256: "942a7a2a210259b77d1c44a7b13ac98fe672aec28d28e4385fcd30f6967756c1",
+        aarch64_name: "libttsim_bh_x4_aarch64.so",
+        aarch64_sha256: "c21dff75df0596ae94de65c57f09af557941ad3703fe4ba7866b38cf1801d08f",
     },
 ];
-
-/// The tt-metal commit `BackendConfiguration.md:17` cites for `cfg_defines.h`.
-pub const TT_METAL_REV: &str = "81989dcdb8f9b340c932ae7a71a346f4f08703eb";
-pub const CFG_DEFINES_SHA256: &str =
-    "bc2636abc3ea04e6ca322923e6f2713b242857d021d8ef39b9180a14bcb1a5b8";
 
 /// The ISA specification commit. Fetched and verified by `cargo xtask fetch-spec`.
 pub const SPEC_REV: &str = "f848eb668c2aeae742a88a49a86157e24a0a20c6";
@@ -127,6 +160,34 @@ pub const WEIGHT_FILES: &[WeightFile] = &[
         sha256: "f55217be716b6a997b97b9d8d7eb6fad02e00858f5010ec24f64603c3a98a0e8",
         on_request: false,
     },
+    // smollm2-1.7b-instruct's tokenizer, chat template and generation config, for serving (`crates/tt-serve`).
+    WeightFile {
+        model: "smollm2-1.7b-instruct",
+        repo: "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+        revision: "31b70e2e869a7173562077fd711b654946d38674",
+        file: "tokenizer.json",
+        bytes: 2_104_556,
+        sha256: "9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c",
+        on_request: false,
+    },
+    WeightFile {
+        model: "smollm2-1.7b-instruct",
+        repo: "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+        revision: "31b70e2e869a7173562077fd711b654946d38674",
+        file: "tokenizer_config.json",
+        bytes: 3_764,
+        sha256: "4ec77d44f62efeb38d7e044a1db318f6a939438425312dfa333b8382dbad98df",
+        on_request: false,
+    },
+    WeightFile {
+        model: "smollm2-1.7b-instruct",
+        repo: "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+        revision: "31b70e2e869a7173562077fd711b654946d38674",
+        file: "generation_config.json",
+        bytes: 132,
+        sha256: "87b916edaaab66b3899b9d0dd0752727dff6666686da0504d89ae0a6e055a013",
+        on_request: false,
+    },
     // Qwen3.5-4B: hybrid Gated DeltaNet and gated attention (`tt_models::qwen35`), BF16 on disk.
     WeightFile {
         model: "qwen3.5-4b",
@@ -144,6 +205,25 @@ pub const WEIGHT_FILES: &[WeightFile] = &[
         file: "model.safetensors-00002-of-00002.safetensors",
         bytes: 3_990_429_408,
         sha256: "cb544bd9bfae93dc59b0f22b292f5933573854a7f9b97835c67060d7d910e188",
+        on_request: true,
+    },
+    // qwen3.5-4b's tokenizer, chat template and generation config, for serving (`crates/tt-serve`).
+    WeightFile {
+        model: "qwen3.5-4b",
+        repo: "Qwen/Qwen3.5-4B",
+        revision: "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+        file: "tokenizer.json",
+        bytes: 12_807_982,
+        sha256: "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen3.5-4b",
+        repo: "Qwen/Qwen3.5-4B",
+        revision: "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+        file: "tokenizer_config.json",
+        bytes: 16_710,
+        sha256: "316230d6a809701f4db5ea8f8fc862bc3a6f3229c937c174e674ff3ca0a64ac8",
         on_request: true,
     },
     // NVIDIA-Nemotron-3.5-Bolt-E4B: Gemma 4 E4B's text model (`tt_models::gemma4`), BF16 on disk.
@@ -232,6 +312,353 @@ pub const WEIGHT_FILES: &[WeightFile] = &[
         sha256: "c3bdf94dc67ec69b30ea9fe1fa8340085679cae64d019f7c7e4a9921f1a7f17a",
         on_request: true,
     },
+    // Inkling 2 Mini: a looped mixture-of-experts decoder (`tt_models::inkling`), NVFP4 and MXFP8
+    // experts, the rest BF16 and F32.
+    WeightFile {
+        model: "inkling-2-mini",
+        repo: "thinkingmachines/Inkling-2-Mini",
+        revision: "c9d028302cd0f035fdf8e7e91f089a4ce94d2195",
+        file: "model-00001-of-00001.safetensors",
+        bytes: 19_526_019_168,
+        sha256: "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1",
+        on_request: true,
+    },
+    // inkling-2-mini's tokenizer, chat template and generation config, for serving (`crates/tt-serve`).
+    WeightFile {
+        model: "inkling-2-mini",
+        repo: "thinkingmachines/Inkling-2-Mini",
+        revision: "c9d028302cd0f035fdf8e7e91f089a4ce94d2195",
+        file: "tokenizer.json",
+        bytes: 26_178_678,
+        sha256: "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+        on_request: true,
+    },
+    WeightFile {
+        model: "inkling-2-mini",
+        repo: "thinkingmachines/Inkling-2-Mini",
+        revision: "c9d028302cd0f035fdf8e7e91f089a4ce94d2195",
+        file: "tokenizer_config.json",
+        bytes: 13_235,
+        sha256: "bf09342d285139fd37ce10c70878af1d52cb390e9901e10248654293a80ee636",
+        on_request: true,
+    },
+    WeightFile {
+        model: "inkling-2-mini",
+        repo: "thinkingmachines/Inkling-2-Mini",
+        revision: "c9d028302cd0f035fdf8e7e91f089a4ce94d2195",
+        file: "chat_template.jinja",
+        bytes: 6_868,
+        sha256: "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc",
+        on_request: true,
+    },
+    WeightFile {
+        model: "inkling-2-mini",
+        repo: "thinkingmachines/Inkling-2-Mini",
+        revision: "c9d028302cd0f035fdf8e7e91f089a4ce94d2195",
+        file: "generation_config.json",
+        bytes: 98,
+        sha256: "a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7",
+        on_request: true,
+    },
+    // Qwen4-35B-A3B, Qwen's FP8 release: E4M3 with [128,128] block scales where quantized, BF16
+    // elsewhere. The n-gram table stays on the host SSD (ADR 0007). docs/plans/qwen4-35b-a3b.md.
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00001-of-00033.safetensors",
+        bytes: 1_920_045_114,
+        sha256: "590b39795890b183ec2611a98426cb940769ab4ed0ec99d37c1483dc93250554",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00002-of-00033.safetensors",
+        bytes: 1_920_044_992,
+        sha256: "1b259768572b67f4d552398fd02d9392c6b97541473bcac720cdfd80357d8a0d",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00003-of-00033.safetensors",
+        bytes: 1_920_044_992,
+        sha256: "7232efe5ad1b509f5395b4161fb53de238432e35c72b0e97ff441ccac0840053",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00004-of-00033.safetensors",
+        bytes: 1_920_044_992,
+        sha256: "4edb8b804706f1c2c079846688cdeb317cbd71517e5f66626a48f4e31899f3ca",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00005-of-00033.safetensors",
+        bytes: 1_920_044_992,
+        sha256: "2f7cf2fbc45bb3a070e7a1fe06d351485a2ce24078a211986a6af3b68989aa1b",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00006-of-00033.safetensors",
+        bytes: 1_920_044_992,
+        sha256: "65b02d642526b9c88498b226e6fe268ad28013e8885ed325847d1e49e758376d",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00007-of-00033.safetensors",
+        bytes: 1_920_044_992,
+        sha256: "14c77631d60cf2bbcf18de77ed508943194b52a5653a3f1777d02fce7002f95f",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00008-of-00033.safetensors",
+        bytes: 1_920_044_992,
+        sha256: "0c1f67f91b7427f3302d025fb83e82e06664c39dec09d894b2ac0014b78611a3",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00009-of-00033.safetensors",
+        bytes: 1_920_045_000,
+        sha256: "f4e6292823969e6255073f9d4512ee1b9730ccf5514c1bbafc4beab2f39dbba6",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00010-of-00033.safetensors",
+        bytes: 1_920_045_000,
+        sha256: "25bca5d4e2298594af8968bea60b4ca6031c2d7f97aafb47b41636114c349d8d",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00011-of-00033.safetensors",
+        bytes: 1_841_239_424,
+        sha256: "dcf8a4a0de7b8ec037346419730efa457c6c9af816e0e1b7793c3e2f3612e3f8",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00012-of-00033.safetensors",
+        bytes: 1_880_020_064,
+        sha256: "0fe1c383327a46b88fb6d5b575b625a9bf25de4186c2944186655846d6c4eef0",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00013-of-00033.safetensors",
+        bytes: 1_611_445_048,
+        sha256: "1ccd75d58b0acbbcd293bf880ff22cd9410a2af8ae8cd0c3d7e506f57b085d8c",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00014-of-00033.safetensors",
+        bytes: 1_611_445_048,
+        sha256: "7fedd361d91743099116970af1618aed011337eab391bc9ea4910cb3a485fee5",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00015-of-00033.safetensors",
+        bytes: 1_611_445_048,
+        sha256: "1f701e139138ea97f8d78224f15a4238906cc8bdff7a636cf98e41159eabe6cb",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00016-of-00033.safetensors",
+        bytes: 1_611_446_584,
+        sha256: "994f5895c63e83e04094fe0d1de00d1952c5d9fcf1ed6a0aa8e2456e54868027",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00017-of-00033.safetensors",
+        bytes: 1_611_513_792,
+        sha256: "e18e5f4039ec4a64fa876679544cddde10a9391a229a42c3f49b73f7e825d5cf",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00018-of-00033.safetensors",
+        bytes: 1_611_448_120,
+        sha256: "c8064280afc7f6f5db62a0b440fab295143bbb733206c70c0fdcc9ba03f34d25",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00019-of-00033.safetensors",
+        bytes: 1_628_225_560,
+        sha256: "2638b74dec33c509cc40747582221690321afc7a137ad73e23e6b603033745da",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00020-of-00033.safetensors",
+        bytes: 1_613_611_120,
+        sha256: "a7a852d73d7f667ec5dc8134e905aefc481bcaf37c59be99cc637cd76f5a1274",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00021-of-00033.safetensors",
+        bytes: 1_615_642_608,
+        sha256: "b274bbd769a5336ae1d0349429d559f5d3856359be3bded0ae24b6801f055fb2",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00022-of-00033.safetensors",
+        bytes: 1_611_448_120,
+        sha256: "4688193b50b7c161d9eec8c54517f7daa780efce5e55b6d91b2943bc430de7f4",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00023-of-00033.safetensors",
+        bytes: 1_611_464_648,
+        sha256: "c0b41f8fdcea2908d02fb919d16251b13c7a8cb8e9ed0b474a5ec5dcf855f596",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00024-of-00033.safetensors",
+        bytes: 1_611_448_120,
+        sha256: "0f751896eeb14d9a1d2b1d5e06d5bcff6286ac2dd9c42c6f19a53184c0d1b1ab",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00025-of-00033.safetensors",
+        bytes: 1_612_496_832,
+        sha256: "1fcc83952a05816836530bce4eb7157a4205b88bb6f98a115b2b92c5ace8c9b9",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00026-of-00033.safetensors",
+        bytes: 1_611_448_120,
+        sha256: "eea002917b42fc5943672758014f188b0367834ae89e05c25703580045292891",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00027-of-00033.safetensors",
+        bytes: 1_682_752_024,
+        sha256: "99c8abd88da7007b948b3f247c7376b1fb57caf6cb2c6a47ccb68589f5820180",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00028-of-00033.safetensors",
+        bytes: 1_613_545_432,
+        sha256: "90df3470c7652c5e9afd5a9b31df9dc249fd0d5e08314d50fde5f8bda69f81f5",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00029-of-00033.safetensors",
+        bytes: 1_611_513_808,
+        sha256: "fb4b395a1b844972323c5d23963643b5a014373f0ed5ebe0f958e6bfdd0900f5",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00030-of-00033.safetensors",
+        bytes: 1_611_464_648,
+        sha256: "056888b2ef57e7e69a7ca0af343189f766272c7984835fb486ba40edae4ffe92",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00031-of-00033.safetensors",
+        bytes: 2_380_878_184,
+        sha256: "6385e3652e9c88b27815a6691cbae6fec1050d811df4241acfd972b3f8a62b13",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00032-of-00033.safetensors",
+        bytes: 3_983_573_400,
+        sha256: "7ad456cde15e2595153a58985c5fc7adc7173f0d848b1b80d83d8cb65d4c82b7",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "model-00033-of-00033.safetensors",
+        bytes: 1_775_814_456,
+        sha256: "bce1b59b7063c104c42f02f646120f041233cf26f05ecaf59ad9e7207a96cc4c",
+        on_request: true,
+    },
 ];
 
 /// One pinned test image of the model ladder (`PINS.toml`, `[[weights.images]]`), fetched by
@@ -309,3 +736,26 @@ pub const MNIST_FILES: &[MnistFile] = &[
         sha256: "ff7bcfd416de33731a308c3f266cc351222c34898ecbeaf847f06e48f7ec33f2",
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ttsim_pins_name_both_architectures() {
+        for asset in TTSIM_ASSETS {
+            assert_eq!(
+                asset.aarch64_name,
+                asset.name.replace(".so", "_aarch64.so"),
+                "aarch64 asset must be the release's suffixed twin"
+            );
+            for digest in [asset.sha256, asset.aarch64_sha256] {
+                assert_eq!(digest.len(), 64, "{digest} is not a SHA-256 digest");
+                assert!(
+                    digest.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "{digest} is not a SHA-256 digest"
+                );
+            }
+        }
+    }
+}

@@ -116,6 +116,12 @@ flowchart TD
 **Objective**: Eliminate combinatorial recipe explosion ($A+B=AB$, $A+B+C=ABC$) by building a generalized SFPU micro-op bytecode engine that fuses arbitrary pointwise DAGs into a single Tensix execution pass over L1 tiles.
 
 - **Dependencies**: B13a, [`tt_kernels::sfpu`](../learnings/kernel-fusion-architecture.md).
+- **Status (2026-11-29)**: built as chains of kinds rather than micro-op bytecode
+  ([G2.1](kernel-ceiling-and-l2-graph.md)): `tt_kernels::sfpu::chain` runs a graph's links in one SFPU program, each
+  link its kind's own program (so bit for bit the separate F32 ops), handing over in `Dst` rows allocated across links;
+  `burn_tt::fusion::dag` finds the graphs in burn-fusion's blocks and cuts them where three operands, a result read
+  outside, or a program slot end a run. The register-level engine below stays unbuilt: a link's program already is
+  its kind's register code.
 - **Status (2026-10-10)**: only an MVP exists: `ElementWiseFuser` (`crates/burn-tt/src/fusion/eltwise.rs`)
   recognises `add` followed by Burn's lowered ReLU (`lower_equal_elem(0.0)` + `mask_fill(0.0)`) as
   one `ADD_RELU` SFPU dispatch, and a lone ReLU as one `RELU` dispatch. The micro-op bytecode
@@ -272,7 +278,9 @@ not reach. The design below stands for a workload whose consumers do not hide un
     chain's `ScaledNorm` step, `eps` from its id). The first chains with **a second output**: a `Pattern`'s `keep` names
     steps whose results outlive the match (here the sum, the next residual's input), registered beside the result
     (`ChainMatch::kept`). Bit for bit; slower on silicon, so off ([decode-to-bandwidth.md](../completed-plans/decode-to-bandwidth.md)
-    Phase 7).
+    Phase 7). **Deleted 2026-11-29** with its one-op kernel: G2.0's free probe bounded the reference adds at 0.16 ms
+    and the built form measured +0.06 ms (failed-approaches). `keep` / `ChainMatch::kept` stay, unused, for G2.1's
+    chain fuser (a residual sum kept beside the chain that reads it).
   - **Limit:** rows of up to 128 tiles (4096 columns); longer rows run the separate ops.
   - **Row-limited** (2026-10-16): a tile row of fewer than 32 rows runs only the row groups they occupy
     (`sfpu::reduce::row_offsets`); a decode row's kernel 14.95 -> 5.58 us (`step196`, decode-small-ops.md S3).

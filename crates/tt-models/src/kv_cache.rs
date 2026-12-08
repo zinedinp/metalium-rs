@@ -1,6 +1,11 @@
 //! A key/value cache whose steps have the same shapes at every position, so a step can be traced
-//! once and replayed: any decoder whose attention reads per-layer keys and values `[1, kv_heads,
+//! once and replayed: any decoder whose attention reads per-layer keys and values `[n, kv_heads,
 //! len, head_dim]` can use it.
+//!
+//! A cache holds one sequence, or a batch of `n` ([`FixedCache::zeros_batched_in`],
+//! `docs/plans/batched-decode.md`): sequence `b`'s positions are the cache's `b`-th block, and a
+//! batched step writes and attends to every sequence at one shared position. A chunk fills one
+//! sequence's cache.
 //!
 //! The cache is stored position-major, `[1, 1, max_len, kv_heads head_dim]` (a position's row is
 //! every head's key or value, as a projection's row lays them out), when `head_dim` is a multiple
@@ -9,6 +14,11 @@
 //! Otherwise (a head's block would not be whole tiles) it is head-major, `[1, kv_heads, max_len,
 //! head_dim]`. [`FixedWrite::write`] and [`FixedWrite::attended`] take and give the head-major
 //! form either way, so a decoder does not depend on the layout.
+//!
+//! On a tensor-parallel device (`burn_tt::tp`) a position-major cache is placed by heads when it
+//! is made (`burn_tt::tp::place_heads`): each card holds its key/value heads' columns only, half
+//! the cache a card, and the cache's writes and attention run on each card's heads. A model's
+//! projections are dealt alike (`Llama::place_split`). On one card nothing changes.
 //!
 //! A step's position (or a chunk's start) is a tensor. A step's keys and values are written at
 //! the rows that tensor names (`scatter_nd` with `Assign`: one row a head, not the whole cache),
@@ -34,11 +44,17 @@ use burn::tensor::{Bool, DType, IndexingUpdateOp, Int, Tensor};
 /// with.
 #[derive(Clone, Debug)]
 pub struct FixedCache<B: Backend> {
-    /// `[k0, v0, k1, v1, ...]`, each of [`CacheLayout::shape`].
+    /// `[k0, v0, k1, v1, ...]`, each of [`CacheLayout::batched_shape`].
     state: Vec<Tensor<B, 4>>,
     max_len: usize,
     layout: CacheLayout,
     positions: Tensor<B, 1, Int>,
+    /// The sequences the cache holds.
+    batch: usize,
+    /// For a batch of more than one, the first row of each block a step writes, `[blocks]`:
+    /// `b max_len` position-major (a block a sequence), `(b kv_heads + h) max_len` head-major (a
+    /// block a sequence and head). `None` for one sequence, whose steps are as they always were.
+    blocks: Option<Tensor<B, 1, Int>>,
 }
 
 /// How a [`FixedCache`] lays out each layer's keys and values.
@@ -70,13 +86,28 @@ impl CacheLayout {
         }
     }
 
-    /// The stored shape of a layer's keys or values over `max_len` positions.
+    /// The stored shape of a layer's keys or values over `max_len` positions of one sequence.
     pub fn shape(self, max_len: usize) -> [usize; 4] {
+        self.batched_shape(1, max_len)
+    }
+
+    /// The stored shape of a layer's keys or values over `max_len` positions of each of `batch`
+    /// sequences.
+    pub fn batched_shape(self, batch: usize, max_len: usize) -> [usize; 4] {
         match self {
-            CacheLayout::HeadMajor { kv_heads, head_dim } => [1, kv_heads, max_len, head_dim],
+            CacheLayout::HeadMajor { kv_heads, head_dim } => [batch, kv_heads, max_len, head_dim],
             CacheLayout::PositionMajor { kv_heads, head_dim } => {
-                [1, 1, max_len, kv_heads * head_dim]
+                [batch, 1, max_len, kv_heads * head_dim]
             }
+        }
+    }
+
+    /// The cache's row blocks a step writes one row of each: one a sequence position-major, one a
+    /// sequence and head head-major.
+    fn blocks(self, batch: usize) -> usize {
+        match self {
+            CacheLayout::HeadMajor { kv_heads, .. } => batch * kv_heads,
+            CacheLayout::PositionMajor { .. } => batch,
         }
     }
 }
@@ -125,22 +156,82 @@ impl<B: Backend> FixedCache<B> {
         dtype: DType,
         device: &B::Device,
     ) -> Self {
+        Self::zeros_batched_in(layers, layout, max_len, 1, dtype, device)
+    }
+
+    /// An empty cache of `layers` layers, `max_len` positions of each of `batch` sequences, laid
+    /// out as `layout` says: sequence `b`'s keys or values are block `b` of each layer's tensor
+    /// ([`CacheLayout::batched_shape`]).
+    pub fn zeros_batched_in(
+        layers: usize,
+        layout: CacheLayout,
+        max_len: usize,
+        batch: usize,
+        dtype: DType,
+        device: &B::Device,
+    ) -> Self {
+        Self::zeros_placed(layers, layout, max_len, batch, dtype, device, true)
+    }
+
+    /// [`FixedCache::zeros_in`] kept whole on every card of a tensor-parallel device: for a model
+    /// whose attention such a device runs replicated, not by head (Inkling 2 Mini's, with a bias
+    /// and sinks: `docs/plans/tensor-parallelism.md` T5).
+    pub fn zeros_whole_in(
+        layers: usize,
+        layout: CacheLayout,
+        max_len: usize,
+        dtype: DType,
+        device: &B::Device,
+    ) -> Self {
+        Self::zeros_placed(layers, layout, max_len, 1, dtype, device, false)
+    }
+
+    fn zeros_placed(
+        layers: usize,
+        layout: CacheLayout,
+        max_len: usize,
+        batch: usize,
+        dtype: DType,
+        device: &B::Device,
+        by_heads: bool,
+    ) -> Self {
         assert!(layers >= 1, "a cache of no layers");
+        assert!(batch >= 1, "a cache of no sequences");
         if let CacheLayout::HeadMajor { kv_heads, .. } = layout {
             assert!(
                 max_len >= kv_heads,
                 "a cache of {max_len} positions for {kv_heads} key/value heads"
             );
         }
-        let shape = layout.shape(max_len);
+        let shape = layout.batched_shape(batch, max_len);
+        let blocks = (batch > 1).then(|| {
+            Tensor::arange(0..layout.blocks(batch) as i64, device).mul_scalar(max_len as i64)
+        });
+        let state: Vec<Tensor<B, 4>> = (0..2 * layers)
+            .map(|_| Tensor::zeros(shape, (device, dtype)))
+            .collect();
+        // On a tensor-parallel device each card holds its key/value heads' columns only: half the
+        // cache a card (`burn_tt::tp::place_heads`; nothing on one card or another backend). A
+        // head-major cache's heads are rows, not columns: it stays whole.
+        if let (CacheLayout::PositionMajor { head_dim, .. }, true) = (layout, by_heads) {
+            for t in &state {
+                burn_tt::tp::place_heads(t, head_dim)
+                    .unwrap_or_else(|e| panic!("the KV cache placed by heads: {e}"));
+            }
+        }
         Self {
-            state: (0..2 * layers)
-                .map(|_| Tensor::zeros(shape, (device, dtype)))
-                .collect(),
+            state,
             max_len,
             layout,
             positions: Tensor::arange(0..max_len as i64, device),
+            batch,
+            blocks,
         }
+    }
+
+    /// The sequences the cache holds.
+    pub fn batch(&self) -> usize {
+        self.batch
     }
 
     /// How each layer's keys and values are laid out.
@@ -175,6 +266,21 @@ impl<B: Backend> FixedCache<B> {
         self.state = state;
     }
 
+    /// Every state tensor through `f` (a cache stored in another format: the same shapes).
+    pub fn map_state(mut self, f: impl Fn(Tensor<B, 4>) -> Tensor<B, 4>) -> Self {
+        self.state = self
+            .state
+            .into_iter()
+            .map(|t| {
+                let dims = t.dims();
+                let t = f(t);
+                assert_eq!(t.dims(), dims, "the cache's shape");
+                t
+            })
+            .collect();
+        self
+    }
+
     /// Layer `i`'s keys and values, as stored ([`Self::layout`]).
     pub fn layer(&self, i: usize) -> (Tensor<B, 4>, Tensor<B, 4>) {
         (self.state[2 * i].clone(), self.state[2 * i + 1].clone())
@@ -187,7 +293,8 @@ impl<B: Backend> FixedCache<B> {
     }
 
     /// The write of one token at `position` (`[1]`, below `len`), attending only to the cache's
-    /// first `len` positions: what a step costs then follows `len`, not [`Self::max_len`]. The
+    /// first `len` positions: what a step costs then follows `len`, not [`Self::max_len`]. A
+    /// batched cache writes one token of each sequence, every one at `position`. The
     /// keys and values are still written into the whole cache; only what attention reads is cut
     /// ([`FixedWrite::attended`]). A position past `len` is not attended to (wrong by construction:
     /// choose `len` above the position). With `len` and `max_len` multiples of 32, attention reads
@@ -199,10 +306,16 @@ impl<B: Backend> FixedCache<B> {
             "attending to {len} of {max_len} positions"
         );
         let layout = self.layout;
-        let rows = match layout {
-            CacheLayout::PositionMajor { .. } => position.clone().reshape([1, 1]),
+        let rows = match (layout, &self.blocks) {
+            // Each block's row at the position (a sequence's, or a sequence's head's), in the
+            // order the new keys and values reshape to: built once a step, not once a layer.
+            (_, Some(blocks)) => {
+                let n = blocks.dims()[0];
+                (blocks.clone() + position.clone().expand([n])).reshape([n, 1])
+            }
+            (CacheLayout::PositionMajor { .. }, None) => position.clone().reshape([1, 1]),
             // Each head's row of the cache's rows, built here once rather than in each layer.
-            CacheLayout::HeadMajor { kv_heads, .. } => (self
+            (CacheLayout::HeadMajor { kv_heads, .. }, None) => (self
                 .positions
                 .clone()
                 .narrow(0, 0, kv_heads)
@@ -240,7 +353,11 @@ impl<B: Backend> FixedCache<B> {
         self.chunk_write_within(start, c, self.max_len)
     }
 
-    /// [`Self::chunk_write`] attending only to the cache's first `len` positions (`c <= len`):
+    /// [`Self::chunk_write`] attending only to the cache's first `len` positions (`c <= len`). A
+    /// batched cache writes `c` tokens of each sequence, every one from `start` (prompts of one
+    /// length, W3), each into its own block; the mask is every sequence's.
+    ///
+    /// Attending only to the first `len` positions:
     /// what a chunk's attention costs then follows `len`, not [`Self::max_len`]. For a chunk whose
     /// rows are all below `len` the result is the whole cache's bit for bit, since every position
     /// at or past `len` is later than each of its tokens, and a masked position adds an exact zero
@@ -270,11 +387,20 @@ impl<B: Backend> FixedCache<B> {
             .expand([c, len])
             .greater(own.clone().reshape([c, 1]).expand([c, len]))
             .reshape([1, 1, c, len]);
-        let rows = match layout {
-            CacheLayout::PositionMajor { .. } => own.clone().reshape([c, 1]),
+        let rows = match (layout, &self.blocks) {
+            // A batch's sequences all at one start: each block's rows at the chunk's positions,
+            // block by block, in the order a `[n, c]` (position-major) or `[n kv_heads, c]`
+            // (head-major) reshape of the new keys gives them.
+            (_, Some(blocks)) => {
+                let n = blocks.dims()[0];
+                (blocks.clone().reshape([n, 1]).expand([n, c])
+                    + own.clone().reshape([1, c]).expand([n, c]))
+                .reshape([n * c, 1])
+            }
+            (CacheLayout::PositionMajor { .. }, None) => own.clone().reshape([c, 1]),
             // Head `h`'s token `i` at `h max_len + own[i]`, in the order a `[kv_heads, c]`
             // reshape of the new keys gives them.
-            CacheLayout::HeadMajor { kv_heads, .. } => (positions
+            (CacheLayout::HeadMajor { kv_heads, .. }, None) => (positions
                 .narrow(0, 0, kv_heads)
                 .mul_scalar(max_len as i64)
                 .reshape([kv_heads, 1])
@@ -303,14 +429,16 @@ impl<B: Backend> FixedWrite<B> {
     }
 
     /// `cache` (a layer's keys or values, as the cache stores them) with the step's `new` keys or
-    /// values (`[1, kv_heads, t, head_dim]`) written where the step writes.
+    /// values (`[n, kv_heads, t, head_dim]`, `n` the cache's sequences) written where the step
+    /// writes.
     pub fn write(&self, cache: Tensor<B, 4>, new: Tensor<B, 4>) -> Tensor<B, 4> {
         let shape = cache.dims();
+        let n = shape[0];
         let (kv, d) = self.layout().heads();
         let [_, _, t, _] = new.dims();
         assert_eq!(
             new.dims(),
-            [1, kv, t, d],
+            [n, kv, t, d],
             "the new keys or values, head-major"
         );
         match (self, self.layout()) {
@@ -318,12 +446,12 @@ impl<B: Backend> FixedWrite<B> {
                 // Each token's row (every head's, as its projection laid them out) written over the
                 // cache's row at its position: nothing else is read, moved or relaid.
                 let [_, _, max_len, w] = shape;
-                assert_eq!(rows.dims(), [t, 1], "a row a token");
+                assert_eq!(rows.dims(), [n * t, 1], "a row a token");
                 cache
-                    .reshape([max_len, w])
+                    .reshape([n * max_len, w])
                     .scatter_nd(
                         rows.clone(),
-                        new.swap_dims(1, 2).reshape([t, w]),
+                        new.swap_dims(1, 2).reshape([n * t, w]),
                         IndexingUpdateOp::Assign,
                     )
                     .reshape(shape)
@@ -331,12 +459,12 @@ impl<B: Backend> FixedWrite<B> {
             (FixedWrite::Masked { rows, .. }, CacheLayout::HeadMajor { .. }) => {
                 // Each head's new rows written over the cache's: nothing else is read or moved.
                 let [_, _, max_len, _] = shape;
-                assert_eq!(rows.dims(), [kv * t, 1], "a row a head and token");
+                assert_eq!(rows.dims(), [n * kv * t, 1], "a row a head and token");
                 cache
-                    .reshape([kv * max_len, d])
+                    .reshape([n * kv * max_len, d])
                     .scatter_nd(
                         rows.clone(),
-                        new.reshape([kv * t, d]),
+                        new.reshape([n * kv * t, d]),
                         IndexingUpdateOp::Assign,
                     )
                     .reshape(shape)
@@ -345,7 +473,7 @@ impl<B: Backend> FixedWrite<B> {
     }
 
     /// The keys or values a query reads from `cache` (as [`Self::write`] left it), head-major
-    /// (`[1, kv_heads, len, head_dim]`): its first `len` positions for a step that attends to
+    /// (`[n, kv_heads, len, head_dim]`): its first `len` positions for a step that attends to
     /// fewer than the whole cache, else all of it. A view either way: no copy. Position-major,
     /// head `h` is the column block `h head_dim` of the positions' rows.
     pub fn attended(&self, cache: Tensor<B, 4>) -> Tensor<B, 4> {

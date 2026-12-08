@@ -94,6 +94,16 @@ pub struct WeightOptions {
     /// (`Llama::for_inference`, `burn_tt::attention_wide`): half the bytes a step attends over and
     /// half the cache's GDDR. The reference contract's cache is F32 either way.
     pub f32_kv_cache: bool,
+    /// The embedding table kept in host memory, mapped from the checkpoint, rather than in GDDR
+    /// (`crate::host_embed`): a step uploads its token's row. For an untied head only, where
+    /// nothing on the card reads the table; the rows are the device lookup's bit for bit.
+    pub host_embedding: bool,
+    /// Under the performance contract, the full-attention layers' KV cache stored block-float
+    /// (BFP8 or BFP4, `docs/plans/block-float-kv.md`): a position's keys and values in about a half
+    /// or a quarter of a BF16 cache's bytes, written as encoded rows and read where they lie by
+    /// attention, the arithmetic F32 on the values they decode to. `None`: BF16 (or F32 with
+    /// [`Self::f32_kv_cache`]). Qwen3.5 only.
+    pub kv_block_float: Option<burn_tt::storage::BfpFormat>,
 }
 
 /// The format of each named tensor: the first rule whose pattern is a substring of the name wins,
@@ -101,6 +111,9 @@ pub struct WeightOptions {
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
     rules: Vec<(String, Format)>,
+    /// A name the plan goes by (`qd1`), the first line of its [`Plan::cache_key`] when given, so
+    /// a weight cache made under it says which plan it holds.
+    name: Option<String>,
 }
 
 impl Plan {
@@ -111,6 +124,33 @@ impl Plan {
     pub fn rule(mut self, pattern: &str, format: Format) -> Self {
         self.rules.push((pattern.to_string(), format));
         self
+    }
+
+    /// `rules` ahead of every rule the plan has, in their order: exceptions to a contract's plan
+    /// ([`Plan::for_numerics`]), e.g. `layers.37.mlp.gate_up.` kept BFP8 or `layers.3.mlp.down_proj.`
+    /// stored BFP4. A pattern is a substring of the module path, so a layer's rule names it with
+    /// its dots on both sides (`layers.3.` is not `layers.37.`).
+    pub fn with_overrides(mut self, rules: impl IntoIterator<Item = (String, Format)>) -> Self {
+        let mut first: Vec<_> = rules.into_iter().collect();
+        first.append(&mut self.rules);
+        self.rules = first;
+        self
+    }
+
+    /// The plan named `name`: the name heads its [`Plan::cache_key`] (`plan <name>`), so a weight
+    /// cache's header records it beside the rules.
+    pub fn named(mut self, name: &str) -> Self {
+        self.name = Some(name.to_string());
+        self
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// The rules in order, the first match winning.
+    pub fn rules(&self) -> &[(String, Format)] {
+        &self.rules
     }
 
     /// Every matrix stored BF16 ([`Format::Bf16Stored`]) but the embedding table, whose rows a
@@ -174,6 +214,22 @@ impl Plan {
         }
     }
 
+    /// The rules, one a line, for a weight-cache checksum. The first matching rule wins, so the
+    /// order is part of the plan.
+    /// An unnamed plan's key is its rules alone, as before names were given.
+    pub fn cache_key(&self) -> String {
+        let rules = self
+            .rules
+            .iter()
+            .map(|(pattern, format)| format!("{pattern} {format:?}"));
+        self.name
+            .iter()
+            .map(|n| format!("plan {n}"))
+            .chain(rules)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     pub fn format(&self, name: &str) -> Format {
         self.rules
             .iter()
@@ -187,7 +243,7 @@ impl Plan {
 ///
 /// The rule is the packer's, written independently of the kernels: truncate to BF16, scale by the
 /// block's quantum `2^(exponent - 127 - 6)`, round to nearest, clamp to 127, drop the low bits the
-/// format has no room for (7, 3 or 1 magnitude bits), and decode with `tt_isa`'s model of the
+/// format has no room for (7, 3 or 1 magnitude bits), and decode with `tensix_isa`'s model of the
 /// unpacker. It is the oracle of `step92_bfp_formats`, as a function. Finite values only.
 pub fn bfp_round_trip(values: &[f32], cols: usize, format: Format) -> Vec<f32> {
     let width = format.bfp_width().expect("a block floating point format");
@@ -219,9 +275,9 @@ pub fn bfp_round_trip(values: &[f32], cols: usize, format: Format) -> Vec<f32> {
                     magnitude | (((bits >> 31) as u8) << (width - 1))
                 };
                 let decoded = match format {
-                    Format::Bfp8 => tt_isa::tile::bfp8_to_bf16(datum, exponent),
-                    Format::Bfp4 => tt_isa::tile::bfp4_to_bf16(datum, exponent),
-                    _ => tt_isa::tile::bfp2_to_bf16(datum, exponent),
+                    Format::Bfp8 => tensix_isa::tile::bfp8_to_bf16(datum, exponent),
+                    Format::Bfp4 => tensix_isa::tile::bfp4_to_bf16(datum, exponent),
+                    _ => tensix_isa::tile::bfp2_to_bf16(datum, exponent),
                 };
                 *dst = if decoded & 0x7f80 == 0 {
                     0.0
@@ -350,8 +406,24 @@ impl<B: Backend, Q: Quantizer<B>> ModuleMapper<B> for Apply<'_, Q> {
 
 /// `model` with every matrix put into the format `plan` names for it.
 pub fn apply<B: Backend, M: Module<B>>(model: M, plan: &Plan, quantizer: &impl Quantizer<B>) -> M {
-    model.map(&mut Apply {
-        path: Vec::new(),
+    apply_at(model, "", plan, quantizer)
+}
+
+/// [`apply`] for one part of a model, `at` being its path in the whole (`layers.3`). The rules
+/// match the whole model's names, so a rule that names a layer (`layers.0.`) still finds its
+/// tensors when the layers are put into their formats one at a time.
+pub fn apply_at<B: Backend, M: Module<B>>(
+    part: M,
+    at: &str,
+    plan: &Plan,
+    quantizer: &impl Quantizer<B>,
+) -> M {
+    part.map(&mut Apply {
+        path: at
+            .split('.')
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
         plan,
         quantizer,
     })
@@ -471,5 +543,32 @@ mod tests {
             Format::Bf16
         );
         assert_eq!(plan.format("embed_tokens.weight"), Format::F32);
+    }
+
+    /// Exceptions go ahead of a contract's rules and win over them; a layer's pattern with both
+    /// dots names that layer only. A name heads the cache key, and an unnamed plan's key is its
+    /// rules' (so caches made before names stay valid).
+    #[test]
+    fn overrides_win_over_the_contract_and_a_name_heads_the_cache_key() {
+        let options = WeightOptions {
+            mlp_bfp4: true,
+            ..WeightOptions::default()
+        };
+        let contract = Plan::for_numerics(burn_tt::Numerics::Performance, options);
+        let plan = contract.clone().with_overrides([
+            ("layers.3.mlp.gate_up.".to_string(), Format::Bfp8),
+            ("layers.3.mlp.down_proj.".to_string(), Format::Bfp4),
+        ]);
+        assert_eq!(plan.format("layers.3.mlp.gate_up.weight"), Format::Bfp8);
+        assert_eq!(plan.format("layers.37.mlp.gate_up.weight"), Format::Bfp4);
+        assert_eq!(plan.format("layers.3.mlp.down_proj.weight"), Format::Bfp4);
+        assert_eq!(plan.format("layers.30.mlp.down_proj.weight"), Format::Bfp8);
+        assert_eq!(plan.format("embed_tokens.weight"), Format::Bf16);
+        assert_eq!(plan.rules().len(), contract.rules().len() + 2);
+        let named = plan.clone().named("qx");
+        assert_eq!(named.name(), Some("qx"));
+        assert_eq!(named.cache_key(), format!("plan qx\n{}", plan.cache_key()));
+        assert!(!contract.cache_key().starts_with("plan "));
+        assert_ne!(named.cache_key(), plan.cache_key());
     }
 }

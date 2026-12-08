@@ -16,7 +16,13 @@
 //!   and 32 (tt-metal's `decode_mm.py` rows; W3's first look). Each op is timed as a trace of
 //!   `DECODE_REPS` copies less a trace of one (`tt_tests::bench::trace_slope_us`), and each
 //!   configuration's products summed as a step's (24 layers and the head) and turned into a
-//!   predicted step: `TT_CONTRACT_STEP_MS` (9.90) less the reference row's sum plus its own.
+//!   predicted step: `TT_CONTRACT_STEP_MS` (9.90) less the reference row's sum plus its own. Each
+//!   op's units and GDDR reads (`A`, `B`) are printed from a trace of one; with
+//!   `TT_CONTRACT_DECODE_SKIP_A=1` each op is timed again with `A`'s gathers skipped
+//!   (`tensor::probe_skip_a_reads`, the results wrong) and summed as a step: what sharing `A`
+//!   could save at best (W3 P1, `docs/plans/batched-decode.md`).
+//!   With `TT_CONTRACT_PIPELINE=1` (a `--profile` build) each decode op is also metered as
+//!   [`pipeline`] meters a prefill product.
 //! - **`prefill_products`:** tt-metal's `prefill_mm.py` shapes and H13's 512-row chunk of the 1.7B,
 //!   in TFLOPS, under a shorter list of configurations (`PREFILL_CONFIGS`), and each again with
 //!   `A`'s gathers skipped (`tensor::probe_skip_a_reads`: what `A`'s reads cost) and with every
@@ -45,7 +51,7 @@
 //! `cargo xtask bench --device 1 --filter silicon_probe_performance_contract`.
 #![cfg(feature = "silicon")]
 
-use tt_isa::format::TileFormat;
+use tensix_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, Spread, TileChoice};
@@ -427,6 +433,7 @@ fn decode_products() {
     let step_ms: f64 = std::env::var("TT_CONTRACT_STEP_MS").map_or(9.90, |v| {
         v.parse().expect("TT_CONTRACT_STEP_MS: milliseconds")
     });
+    let skip_a = std::env::var("TT_CONTRACT_DECODE_SKIP_A").is_ok_and(|v| v == "1");
     let reference = (TileFormat::FP32, TileFormat::BF16, Fidelity::HiFi4);
     let mut configs = vec![reference];
     for &fa in &a_formats {
@@ -460,6 +467,7 @@ fn decode_products() {
         for &m in &rows {
             // Per configuration: each op's microseconds, in DECODE_SHAPES' order.
             let mut times: Vec<Vec<f64>> = vec![Vec::new(); configs.len()];
+            let mut times_free: Vec<Vec<f64>> = vec![Vec::new(); configs.len()];
             for &(op, k, n) in &DECODE_SHAPES {
                 let (av, bv) = (integers(m * k, 1), integers(k * n, 3));
                 for (c, &(fa, fb, fidelity)) in configs.iter().enumerate() {
@@ -487,6 +495,36 @@ fn decode_products() {
                     );
                     bench(&format!("contract {what}"), "us", us);
                     times[c].push(us);
+                    let (units, [read, read_a, read_b]) =
+                        traced_reads(&mut s, |s| product(s, &a, &b, fidelity));
+                    println!(
+                        "MEASURE contract {what}: {units} units, GDDR read {read:.1} MB (A {read_a:.1}, \
+                         B {read_b:.1})"
+                    );
+                    if std::env::var("TT_CONTRACT_PIPELINE").as_deref() == Ok("1") {
+                        pipeline(&mut s, &what, |s| product(s, &a, &b, fidelity));
+                    }
+                    if skip_a {
+                        // W3 P1's bound: the product with `A`'s gathers skipped (its results
+                        // wrong), what any sharing of `A` could save at best.
+                        Skip::A.set();
+                        let mut outs = Vec::new();
+                        let us = trace_slope_us(&mut s, DECODE_REPS, WARMUPS, SAMPLES, |s| {
+                            outs.push(product(s, &a, &b, fidelity))
+                        });
+                        let (_, [read, read_a, _]) =
+                            traced_reads(&mut s, |s| product(s, &a, &b, fidelity));
+                        Skip::None.set();
+                        for t in outs {
+                            s.free(t).unwrap();
+                        }
+                        println!(
+                            "MEASURE contract {what}, without A's gathers: {us:.1} us, GDDR read \
+                             {read:.1} MB (A {read_a:.1})"
+                        );
+                        bench(&format!("contract {what}, without A's gathers"), "us", us);
+                        times_free[c].push(us);
+                    }
                     for t in [a, b] {
                         s.free(t).unwrap();
                     }
@@ -515,6 +553,19 @@ fn decode_products() {
                     step_ms - reference_ms + ms
                 );
                 bench(&format!("contract {what}, products a step"), "ms", ms);
+                if skip_a {
+                    let free = step(&times_free[c]);
+                    println!(
+                        "MEASURE contract {what}: products {free:.3} ms a step without A's gathers \
+                         ({:.3} ms of A's reads)",
+                        ms - free
+                    );
+                    bench(
+                        &format!("contract {what}, products a step without A's gathers"),
+                        "ms",
+                        free,
+                    );
+                }
             }
         }
         // The accuracy reading: one row, the 1.7B's gate|up and down (each of K's two sizes).
@@ -535,144 +586,13 @@ fn decode_products() {
 }
 
 /// `TT_CONTRACT_PIPELINE=1` (a `--profile` build): one product captured and replayed in the
-/// profile mode's pipeline detail, its slowest unit's streamed batches and the mean unit's, in
-/// microseconds: what its units wait for (`tt_kernels::profile_mode::PipeStats`). Under multicast
-/// (`TT_OPERAND_REUSE=mcast`) also the slowest and the mean sender's, and every line's NC from its
-/// entry log (`NcStats`): what a sender's strips wait for between its reads and its readers.
-/// `TT_CONTRACT_PIPELINE_SKIP` meters a variant instead (its gathers skipped as named).
+/// profile mode's pipeline detail (`tt_tests::pipeline_meter`): what its units wait for. Under
+/// multicast (`TT_OPERAND_REUSE=mcast`) also the slowest and the mean sender's.
+/// `TT_CONTRACT_PIPELINE_SKIP` meters a variant instead (its gathers skipped as named);
+/// `TT_CONTRACT_PIPELINE_UNITS=0,1,12` prints those units' own batches.
 fn pipeline(s: &mut Card, what: &str, op: impl Fn(&mut Card) -> DramTensor) {
-    use tt_kernels::profile_mode::{Detail, NcStats, PipeStats, ProfileOptions};
-    let options = ProfileOptions {
-        detail: Detail::Pipeline,
-        ..ProfileOptions::default()
-    };
-    s.profile_mode(Some(options)).unwrap();
-    s.begin_trace().unwrap();
-    let out = op(s);
-    let id = s.end_trace().unwrap();
-    s.profile_mode(None).unwrap();
-    s.profile_mode(Some(options)).unwrap();
-    for _ in 0..3 {
-        s.replay(id).unwrap();
-    }
-    s.sync().unwrap();
-    let report = s.profile_mode(None).unwrap().expect("the mode was on");
-    s.release_trace(id).unwrap();
-    s.free(out).unwrap();
-    let us = |c: u64| c as f64 / report.ticks_per_us;
-    for t in report.traces.values() {
-        println!(
-            "MEASURE pipeline {what}: dropped {:?}, overflowed {}",
-            t.pipe_dropped, t.overflowed
-        );
-        let line = |name: &str, p: &PipeStats, n: u64| {
-            let n = n.max(1) as f64;
-            println!(
-                "MEASURE pipeline {what} {name}: {} batches, work {:.0} us, head {:.0}, ring \
-                 {:.0}, issue {:.0}, land {:.0}, starve {:.0}, kernel {:.0}, out_wait {:.0}, \
-                 tail {:.0}, pipe {:.0}, ideal {:.0}",
-                p.batches as f64 / n,
-                us(p.work) / n,
-                us(p.head) / n,
-                us(p.ring) / n,
-                us(p.issue) / n,
-                us(p.land) / n,
-                us(p.starve) / n,
-                us(p.kernel) / n,
-                us(p.out_wait) / n,
-                us(p.tail) / n,
-                us(p.pipe) / n,
-                us(p.ideal) / n,
-            );
-            println!(
-                "MEASURE pipeline {what} {name} B: sent {:.1}, gather {:.0} us, transfer ring {:.0}, \
-                 transfer land {:.0}, credit wait {:.0}, credit {:.0}",
-                p.sent as f64 / n,
-                us(p.gather) / n,
-                us(p.transfer_ring) / n,
-                us(p.transfer_land) / n,
-                us(p.credit_wait) / n,
-                us(p.credit) / n,
-            );
-            let c: &NcStats = &p.nc;
-            println!(
-                "MEASURE pipeline {what} {name} NC: {:.0} records ({} lost), strips {:.1}, outputs \
-                 {:.1}; transfer wait {:.0} us, credit wait {:.0}, multicast {:.0}, settle {:.0}, \
-                 credit {:.0}, copy {:.0}, transfer pop {:.0}, output wait {:.0}, write {:.0}, \
-                 output pop {:.0}, other {:.0}, idle {:.0}",
-                c.records as f64 / n,
-                c.lost,
-                c.strips as f64 / n,
-                c.outputs as f64 / n,
-                us(c.transfer_wait) / n,
-                us(c.credit_wait) / n,
-                us(c.multicast) / n,
-                us(c.settle) / n,
-                us(c.credit) / n,
-                us(c.copy) / n,
-                us(c.transfer_pop) / n,
-                us(c.output_wait) / n,
-                us(c.write) / n,
-                us(c.output_pop) / n,
-                us(c.other) / n,
-                us(c.idle) / n,
-            );
-        };
-        for samples in &t.pipes {
-            let Some(sample) = samples.first() else {
-                continue;
-            };
-            line("slowest unit", &sample.slowest, 1);
-            line(
-                &format!("mean of {} units", sample.units),
-                &sample.sum,
-                sample.units,
-            );
-            if sample.sender_units > 0 {
-                line("slowest sender", &sample.slowest_sender, 1);
-                line(
-                    &format!("mean of {} senders", sample.sender_units),
-                    &sample.senders,
-                    sample.sender_units,
-                );
-                let mut readers = sample.sum;
-                for (a, b) in [
-                    (&mut readers.work, sample.senders.work),
-                    (&mut readers.starve, sample.senders.starve),
-                    (&mut readers.kernel, sample.senders.kernel),
-                    (&mut readers.issue, sample.senders.issue),
-                    (&mut readers.credit_wait, sample.senders.credit_wait),
-                    (&mut readers.credit, sample.senders.credit),
-                ] {
-                    *a -= b;
-                }
-                let n = (sample.units - sample.sender_units).max(1) as f64;
-                println!(
-                    "MEASURE pipeline {what} mean of {} readers: work {:.0} us, starve {:.0}, \
-                     kernel {:.0}, issue {:.0}, credit wait {:.0}, credit {:.0}",
-                    sample.units - sample.sender_units,
-                    us(readers.work) / n,
-                    us(readers.starve) / n,
-                    us(readers.kernel) / n,
-                    us(readers.issue) / n,
-                    us(readers.credit_wait) / n,
-                    us(readers.credit) / n,
-                );
-            }
-        }
-        // `TT_CONTRACT_PIPELINE_UNITS=0,1,12`: those units' own batches.
-        let picked: Vec<usize> = std::env::var("TT_CONTRACT_PIPELINE_UNITS")
-            .map(|v| v.split(',').filter_map(|u| u.trim().parse().ok()).collect())
-            .unwrap_or_default();
-        for op in &t.pipe_batches {
-            for (u, since, arrive, batches, nc) in op {
-                if picked.contains(&(*u as usize)) {
-                    let p = PipeStats::of(*since, *arrive, batches).with_nc(*nc);
-                    line(&format!("unit {u}"), &p, 1);
-                }
-            }
-        }
-    }
+    let picked = tt_tests::pipeline_meter::units_named("TT_CONTRACT_PIPELINE_UNITS");
+    tt_tests::pipeline_meter::pipeline(s, what, &picked, 0, op);
 }
 
 fn prefill_shapes() -> Vec<[usize; 3]> {
@@ -708,6 +628,10 @@ fn prefill(skip_reload: bool) {
     fork_scope(|| {
         // In the child, before its session builds any program.
         tt_kernels::matmul::probe_skip_reload(skip_reload);
+        // `TT_PROBE_ONE_B_COLUMN=1`: H23's bound, no base rewrite between a subblock's `B` tiles.
+        tt_kernels::matmul::probe_one_b_column(
+            std::env::var("TT_PROBE_ONE_B_COLUMN").as_deref() == Ok("1"),
+        );
         let mut s = open();
         conditions(
             if skip_reload {
@@ -733,8 +657,14 @@ fn prefill(skip_reload: bool) {
                 // A BF16 result (roadmap W1): each output rounded in `Dst`, packed as BF16.
                 let multicast = std::env::var("TT_OPERAND_REUSE")
                     .is_ok_and(|v| v.starts_with("mcast"));
+                // The reload skipped with every gather skipped too: what T0's reload costs the kernel
+                // at its own ceiling (`docs/plans/kernel-ceiling-and-l2-graph.md` K2's census put two
+                // thirds of T0's words a pair in it).
                 let variants: &[(Skip, Elem, &str)] = if skip_reload {
-                    &[(Skip::None, Elem::F32, ", without the reload")]
+                    &[
+                        (Skip::None, Elem::F32, ", without the reload"),
+                        (Skip::All, Elem::F32, ", without the reload or any gathers"),
+                    ]
                 } else if multicast {
                     &[
                         (Skip::None, Elem::F32, ""),
@@ -761,7 +691,9 @@ fn prefill(skip_reload: bool) {
                     let (units, [read, read_a, read_b]) =
                         traced_reads(&mut s, |s| product_as(s, &a, &b, fidelity, out));
                     Skip::None.set();
-                    if skip == Skip::None && !skip_reload && out == Elem::F32 {
+                    let wrong_by_design =
+                        skip_reload || std::env::var("TT_PROBE_ONE_B_COLUMN").as_deref() == Ok("1");
+                    if skip == Skip::None && !wrong_by_design && out == Elem::F32 {
                         let got = s.download(outs.last().unwrap()).unwrap();
                         check_exact(&what, &got, &a_dec, &b_dec, [m, k, n]);
                     }
@@ -779,7 +711,7 @@ fn prefill(skip_reload: bool) {
                     );
                     bench(&format!("contract {what}{variant}"), "TFLOPS", tflops);
                 }
-                if !skip_reload && std::env::var("TT_CONTRACT_PIPELINE").as_deref() == Ok("1") {
+                if std::env::var("TT_CONTRACT_PIPELINE").as_deref() == Ok("1") {
                     // `TT_CONTRACT_PIPELINE_SKIP=a|a-senders|senders|all`: the meter on that variant.
                     let skip = match std::env::var("TT_CONTRACT_PIPELINE_SKIP").as_deref() {
                         Err(_) => Skip::None,
@@ -821,6 +753,356 @@ fn prefill(skip_reload: bool) {
 #[ignore = "a probe: cargo xtask bench --filter silicon_probe_performance_contract"]
 fn prefill_products() {
     prefill(false);
+}
+
+/// Every block a measured choice can reach for each prefill shape and configuration (its
+/// candidates, then their neighbours until none is new: every climb's path), each timed as the
+/// measurement times a candidate (`Session::time_product`, at the copies it would take). A block
+/// that does not capture is skipped by the measurement (it once ended it, leaving the product on
+/// `Auto`'s block in some processes, 2026-11-17); this lists each, with the cause. Lines:
+/// `CAPTURE <what> <block> <reuse>: <error>`, then `MEASURE capture <what>: ...`.
+/// Alone, all 3,310 blocks of the 1.7B's `down` at 128 / 256 rows and `gate|up` at 128 captured
+/// (`1794882561`, ~20 minutes a shape; give one or two shapes an hour): a refusal depends on what
+/// the model holds while it measures, not on the block.
+#[test]
+#[ignore = "a probe: cargo xtask bench --filter silicon_probe_performance_contract::prefill_blocks_capture"]
+fn prefill_blocks_capture() {
+    use tt_kernels::session::{MEASURE_COPIES_MOST, MEASURE_SPAN_US};
+    use tt_kernels::tensor::{self, BlockStream, Reuse};
+    fork_scope(|| {
+        let mut s = open();
+        let pull = Some(Reuse::Pull {
+            holders: tt_kernels::tile_op::reuse::AUTO_HOLDERS,
+            b_holders: None,
+        });
+        for [m, k, n] in prefill_shapes() {
+            let (av, bv) = (integers(m * k, 1), integers(k * n, 3));
+            for &(fa, fb, fidelity) in &prefill_configs() {
+                let what = format!(
+                    "[{m},{k}]@[{k},{n}] A {} B {} {}",
+                    name(fa),
+                    name(fb),
+                    fid(fidelity)
+                );
+                let (a, _) = operand(&mut s, fa, false, &av, m, k);
+                let (b, _) = operand(&mut s, fb, true, &bv, k, n);
+                let Some(q) = s
+                    .block_question_of((&a, false), (&b, false), fidelity)
+                    .unwrap()
+                else {
+                    println!("MEASURE capture {what}: not a blocked product");
+                    continue;
+                };
+                let mut reach = tensor::block_stream_candidates(&q, pull);
+                let mut i = 0;
+                while i < reach.len() {
+                    for c in tensor::block_stream_neighbours(&q, reach[i], pull) {
+                        if !reach.contains(&c) {
+                            reach.push(c);
+                        }
+                    }
+                    i += 1;
+                }
+                let time = |s: &mut Card, c: tensor::BlockChoice, copies: usize| {
+                    s.time_product(
+                        (&a, false),
+                        (&b, false),
+                        SrcRoute::Tf32FromFp32,
+                        fidelity,
+                        BUDGET,
+                        BlockStream::Fixed(c.block),
+                        c.reuse,
+                        copies,
+                    )
+                };
+                let copies = time(&mut s, reach[0], 1).map_or(1, |us| {
+                    ((MEASURE_SPAN_US / us).ceil() as usize).clamp(1, MEASURE_COPIES_MOST)
+                });
+                let mut failed = 0;
+                for &c in &reach {
+                    if let Err(e) = time(&mut s, c, copies) {
+                        failed += 1;
+                        println!("CAPTURE {what} {:?} {:?}: {e}", c.block, c.reuse);
+                    }
+                }
+                println!(
+                    "MEASURE capture {what}: {} blocks reachable, {failed} did not capture \
+                     ({copies} copies; {q:?})",
+                    reach.len()
+                );
+                s.free(a).unwrap();
+                s.free(b).unwrap();
+            }
+        }
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The units a block of `[mb, kq, nb]` tiles runs on for a question's `[mt, kt, nt]`: one
+/// block a unit, as many as there are, at most the question's units.
+fn block_units(q: &tt_kernels::tensor::BlockQuestion, [mb, _, nb]: [usize; 3]) -> usize {
+    (q.tiles[0].div_ceil(mb) * q.tiles[2].div_ceil(nb)).min(q.units)
+}
+
+/// A product's span in a trace of `copies` of it, on the card (the profile mode, a `--profile`
+/// build): `(the first copy's, the median of the others')`, us, each the median over replays. A
+/// later copy pays its own fill and barrier after another op, as a product does in a model's
+/// chunk; the first also pays the replay's start. `None` without the profile feature.
+fn copy_spans(
+    s: &mut Card,
+    copies: usize,
+    op: impl Fn(&mut Card) -> DramTensor,
+) -> Option<(f64, f64)> {
+    use tt_kernels::profile_mode::ProfileOptions;
+    let options = ProfileOptions::default();
+    s.profile_mode(Some(options)).ok()?;
+    // Copies that do not depend on each other would be one op of the trace, no barrier between
+    // them (`Session::set_barrier_prune`): a chunk's products follow ops they depend on.
+    s.set_barrier_prune(false);
+    s.begin_trace().unwrap();
+    let outs: Vec<DramTensor> = (0..copies).map(|_| op(s)).collect();
+    let id = s.end_trace().unwrap();
+    s.set_barrier_prune(std::env::var("TT_BARRIER_PRUNE").as_deref() != Ok("0"));
+    // The capture's own stamps are not a replay's.
+    s.profile_mode(None).unwrap();
+    s.profile_mode(Some(options)).unwrap();
+    for _ in 0..5 {
+        s.replay(id).unwrap();
+    }
+    s.sync().unwrap();
+    let report = s.profile_mode(None).unwrap().expect("the mode was on");
+    s.release_trace(id).unwrap();
+    for t in outs {
+        s.free(t).unwrap();
+    }
+    let t = report.traces.values().next()?;
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
+    };
+    let spans: Vec<f64> = t
+        .samples
+        .iter()
+        .map(|reps| {
+            median(
+                reps.iter()
+                    .map(|r| r.span as f64 / report.ticks_per_us)
+                    .collect(),
+            )
+        })
+        .collect();
+    let first = *spans.first()?;
+    Some((first, median(spans[1..].to_vec())))
+}
+
+/// Roadmap W2's short-chunk products, P0 (bounded before anything is built): what holds a
+/// prefill chunk's products back at 128-256 rows. For each shape (`TT_CONTRACT_PREFILL`) at the
+/// performance contract (`TT_CONTRACT_PREFILL_CONFIGS`, BF16 `A` x BFP8 `B` at HiFi2 by
+/// default):
+/// - **every block a measured choice can reach**, each timed as the measurement times it (the
+///   slope of `Session::time_product`): `MAP <what> reach ...`, the best of them, and the best
+///   on at least `TT_CONTRACT_WIDE` units (88): whether the candidate set misses a block;
+/// - **a shortlist** (the session's own measured choice, the best reachable, the best three
+///   wide, and `TT_CONTRACT_MAP_BLOCKS=mb,kq,nb;...`), each with nothing, `A`'s gathers and
+///   every gather skipped (`Skip`): its slope; the span of a later copy in a trace of
+///   `MAP_COPIES` (a `--profile` build: a product's cost after another op, as in a chunk, which
+///   the slope leaves out); and its GDDR reads (`A`, `B`), which show each skip removes what it
+///   claims. `MAP <what> <tag> [mb,kq,nb] <units>u <skip>: slope .. us, first .. later .. us, A
+///   .. MB, B .. MB`.
+///
+/// `cargo xtask bench --profile --device 0 --timeout-secs 3600 --filter
+/// silicon_probe_performance_contract::prefill_map` with one or two shapes a run (a shape's
+/// reach is ~1,000-1,600 blocks, ~1.3 s each).
+#[test]
+#[ignore = "a probe: cargo xtask bench --profile --filter silicon_probe_performance_contract::prefill_map"]
+fn prefill_map() {
+    use tt_kernels::session::{MEASURE_COPIES_MOST, MEASURE_SPAN_US};
+    use tt_kernels::tensor::{self, BlockChoice, BlockStream, Reuse};
+    const MAP_COPIES: usize = 4;
+    let wide: usize = std::env::var("TT_CONTRACT_WIDE").map_or(88, |v| v.parse().unwrap());
+    let named: Vec<[usize; 3]> = std::env::var("TT_CONTRACT_MAP_BLOCKS").map_or(vec![], |v| {
+        v.split(';')
+            .map(|b| {
+                let d: Vec<usize> = b.split(',').map(|x| x.trim().parse().unwrap()).collect();
+                [d[0], d[1], d[2]]
+            })
+            .collect()
+    });
+    let configs = if std::env::var("TT_CONTRACT_PREFILL_CONFIGS").is_ok() {
+        prefill_configs()
+    } else {
+        vec![(TileFormat::BF16, TileFormat::BFP8, Fidelity::HiFi2)]
+    };
+    fork_scope(|| {
+        let mut s = open();
+        let pull = Some(Reuse::Pull {
+            holders: tt_kernels::tile_op::reuse::AUTO_HOLDERS,
+            b_holders: None,
+        });
+        for [m, k, n] in prefill_shapes() {
+            let (av, bv) = (integers(m * k, 1), integers(k * n, 3));
+            for &(fa, fb, fidelity) in &configs {
+                let what = format!(
+                    "[{m},{k}]@[{k},{n}] A {} B {} {}",
+                    name(fa),
+                    name(fb),
+                    fid(fidelity)
+                );
+                let (a, a_dec) = operand(&mut s, fa, false, &av, m, k);
+                let (b, b_dec) = operand(&mut s, fb, true, &bv, k, n);
+                let Some(q) = s
+                    .block_question_of((&a, false), (&b, false), fidelity)
+                    .unwrap()
+                else {
+                    println!("MAP {what}: not a blocked product");
+                    continue;
+                };
+                // The session's own choice, as a model's capture makes it.
+                s.set_block_stream(BlockStream::Measured);
+                s.begin_trace().unwrap();
+                let out = product(&mut s, &a, &b, fidelity);
+                let id = s.end_trace().unwrap();
+                s.release_trace(id).unwrap();
+                s.free(out).unwrap();
+                let today = tensor::measured()
+                    .into_iter()
+                    .find(|(asked, _, _)| *asked == q)
+                    .and_then(|(_, c, times)| c.map(|c| (c, times)));
+                println!("MAP {what}: {q:?}; measured {today:?}");
+
+                let time = |s: &mut Card, c: BlockChoice, copies: usize| {
+                    s.time_product(
+                        (&a, false),
+                        (&b, false),
+                        SrcRoute::Tf32FromFp32,
+                        fidelity,
+                        BUDGET,
+                        BlockStream::Fixed(c.block),
+                        c.reuse,
+                        copies,
+                    )
+                };
+                let mut reach = tensor::block_stream_candidates(&q, pull);
+                let mut i = 0;
+                while i < reach.len() {
+                    for c in tensor::block_stream_neighbours(&q, reach[i], pull) {
+                        if !reach.contains(&c) {
+                            reach.push(c);
+                        }
+                    }
+                    i += 1;
+                }
+                let copies = time(&mut s, reach[0], 1).map_or(1, |us| {
+                    ((MEASURE_SPAN_US / us).ceil() as usize).clamp(1, MEASURE_COPIES_MOST)
+                });
+                let mut timed: Vec<(BlockChoice, f64)> = reach
+                    .iter()
+                    .filter_map(|&c| time(&mut s, c, copies).ok().map(|us| (c, us)))
+                    .collect();
+                timed.sort_by(|x, y| x.1.total_cmp(&y.1));
+                let line = |tag: &str, (c, us): (BlockChoice, f64)| {
+                    println!(
+                        "MAP {what} reach {tag}: {:?} {:?} on {} units, slope {us:.1} us",
+                        c.block,
+                        c.reuse,
+                        block_units(&q, c.block)
+                    )
+                };
+                println!(
+                    "MAP {what} reach: {} blocks, {} timed ({copies} copies)",
+                    reach.len(),
+                    timed.len()
+                );
+                for &t in timed.iter().take(5) {
+                    line("best", t);
+                }
+                let widest: Vec<(BlockChoice, f64)> = timed
+                    .iter()
+                    .copied()
+                    .filter(|(c, _)| block_units(&q, c.block) >= wide)
+                    .collect();
+                for &t in widest.iter().take(5) {
+                    line(&format!("best on {wide}+ units"), t);
+                }
+                // By occupancy: the best block at each count of units.
+                let mut by_units: Vec<(usize, BlockChoice, f64)> = vec![];
+                for &(c, us) in &timed {
+                    let u = block_units(&q, c.block);
+                    if !by_units.iter().any(|(v, _, _)| *v == u) {
+                        by_units.push((u, c, us));
+                    }
+                }
+                by_units.sort_by_key(|t| t.0);
+                for (u, c, us) in by_units {
+                    println!(
+                        "MAP {what} reach by units: {u} units, best {:?} {:?}, slope {us:.1} us",
+                        c.block, c.reuse
+                    );
+                }
+
+                let mut short: Vec<(String, BlockChoice)> = vec![];
+                let mut add = |tag: &str, c: BlockChoice| {
+                    if !short.iter().any(|(_, d)| *d == c) {
+                        short.push((tag.to_string(), c));
+                    }
+                };
+                if let Some((c, _)) = today {
+                    add("today", c);
+                }
+                if let Some(&(c, _)) = timed.first() {
+                    add("best", c);
+                }
+                for &(c, _) in widest.iter().take(3) {
+                    add("wide", c);
+                }
+                for &block in &named {
+                    add(
+                        "named",
+                        BlockChoice {
+                            block,
+                            reuse: Reuse::Off,
+                        },
+                    );
+                }
+                for (tag, c) in short {
+                    for (skip, label) in
+                        [(Skip::None, "all"), (Skip::A, "no A"), (Skip::All, "none")]
+                    {
+                        skip.set();
+                        let slope = time(&mut s, c, copies);
+                        s.set_block_stream(BlockStream::Fixed(c.block));
+                        s.set_operand_reuse(c.reuse).unwrap();
+                        let spans =
+                            copy_spans(&mut s, MAP_COPIES, |s| product(s, &a, &b, fidelity));
+                        let (units, [_, read_a, read_b]) =
+                            traced_reads(&mut s, |s| product(s, &a, &b, fidelity));
+                        if skip == Skip::None {
+                            let out = product(&mut s, &a, &b, fidelity);
+                            let got = s.download(&out).unwrap();
+                            s.free(out).unwrap();
+                            check_exact(&what, &got, &a_dec, &b_dec, [m, k, n]);
+                        }
+                        s.set_operand_reuse(Reuse::Off).unwrap();
+                        s.set_block_stream(BlockStream::Measured);
+                        Skip::None.set();
+                        let slope =
+                            slope.map_or_else(|e| format!("({e})"), |us| format!("{us:.1}"));
+                        let spans = spans.map_or("(no profile)".to_string(), |(f, l)| {
+                            format!("first {f:.1} later {l:.1}")
+                        });
+                        println!(
+                            "MAP {what} {tag} {:?} {:?} {units}u {label}: slope {slope} us, \
+                             {spans} us, A {read_a:.1} MB, B {read_b:.1} MB",
+                            c.block, c.reuse
+                        );
+                    }
+                }
+                s.free(a).unwrap();
+                s.free(b).unwrap();
+            }
+        }
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]

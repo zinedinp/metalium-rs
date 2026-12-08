@@ -384,6 +384,9 @@ pub(crate) fn cast_native(tensor: TtTensor, dtype: DType) -> TtTensor {
     if let Some(cast) = cast_view_in_place(&tensor, dtype) {
         return cast;
     }
+    if let Some(t) = crate::probe::freed(&[], &tensor.shape(), dtype, tensor.device) {
+        return t;
+    }
     let source = tensor.to_dram();
     let (id, dims) = crate::server::cast_float(
         tensor.device,
@@ -993,18 +996,22 @@ fn mask_fill_native(op: &str, kind: u32, bits: u32, tensor: TtTensor, mask: TtTe
 
 /// General raw resident gather. Static staging covers every legal source;
 /// B reads bounded I32 indices and rejects the domain before indexed copying.
-/// `tensor`'s element at `indices` along its last dimension, one index a row (`indices` is
-/// `tensor`'s shape with a last dimension of 1): every row's pick in one op on the card
+/// `tensor`'s elements at `indices` along its last dimension, `k` indices a row (`indices` is
+/// `tensor`'s shape with a last dimension of `k`): every row's picks in one op on the card
 /// (`Session::pick_columns`), raw datums, the indices resident; an index outside the row is the
-/// mover's `DOMAIN`. Cross-entropy's pick of each row's target. `None` for what it does not take
-/// (another dimension or index shape, packed storage): the caller stages the gather.
+/// mover's `DOMAIN`. Cross-entropy's pick of each row's target (`k` 1), a mixture-of-experts
+/// router's scores of its chosen experts. `None` for what it does not take (another dimension,
+/// more indices a row than one op picks, `tt_kernels::index::picks_fit`; packed storage): the
+/// caller stages the gather.
 fn pick_columns_native(tensor: &TtTensor, indices: &TtTensor) -> Option<TtTensor> {
     let shape = tensor.shape().to_vec();
     let (&cols, lead) = shape.split_last()?;
     let rows: usize = lead.iter().product();
-    let mut picked = shape.clone();
-    *picked.last_mut()? = 1;
-    if indices.shape().to_vec() != picked
+    let picked = indices.shape().to_vec();
+    let k = *picked.last()?;
+    if picked.len() != shape.len()
+        || picked[..picked.len() - 1] != *lead
+        || !tt_kernels::index::picks_fit(rows, cols, k)
         || indices.dtype() != DType::I32
         || tensor.elem().is_none()
         || tensor.device != indices.device
@@ -1020,7 +1027,7 @@ fn pick_columns_native(tensor: &TtTensor, indices: &TtTensor) -> Option<TtTensor
     if !words(&table)
         || !words(&index)
         || [table.buffer.rows, table.buffer.cols] != [rows, cols]
-        || [index.buffer.rows, index.buffer.cols] != [rows, 1]
+        || [index.buffer.rows, index.buffer.cols] != [rows, k]
     {
         return None;
     }
@@ -1048,7 +1055,10 @@ fn scatter_add_columns_native(
     let shape = tensor.shape().to_vec();
     let (&cols, lead) = shape.split_last()?;
     let rows: usize = lead.iter().product();
-    if tensor.dtype() != DType::F32
+    let mut one = shape.clone();
+    *one.last_mut()? = 1;
+    if indices.shape().to_vec() != one
+        || tensor.dtype() != DType::F32
         || value.dtype() != DType::F32
         || value.shape() != indices.shape()
         || tensor.storage_format() != crate::storage::StorageFormat::F32
@@ -1099,11 +1109,103 @@ fn scatter_add_columns_native(
     >>::float_reshape(out, shape.into()))
 }
 
+/// `gather(dim, tensor, indices)` as row lookups of single elements, in host work and card
+/// work linear in the table and the indices: each output's flat element id computed on the card
+/// (its other coordinates' offset, cached by geometry, plus `indices * stride`), then
+/// `select_rows_native` from `tensor` viewed as one element a row. The indices are checked first
+/// by their own lookup in a `0..shape[dim]` column, so an index outside the axis is the mover's
+/// `DOMAIN` (queued as the device's failure, which every later read reports) and never another
+/// row's element. `None` where the staged gather is no dearer (its host work is
+/// `outputs x shape[dim]` addresses, this one's `table + outputs`), or for what `select_rows`
+/// does not take: the caller stages it.
+fn gather_flat(dim: usize, tensor: &TtTensor, indices: &TtTensor) -> Option<TtTensor> {
+    let shape = tensor.shape().to_vec();
+    let out = indices.shape().to_vec();
+    let n: usize = out.iter().product();
+    let total: usize = shape.iter().product();
+    let extent = *shape.get(dim)?;
+    if n == 0
+        || total == 0
+        || total > i32::MAX as usize
+        || indices.dtype() != DType::I32
+        || tensor.device != indices.device
+        || !tensor.is_storable()
+        || !indices.is_storable()
+        || (tensor.elem().is_none() && tensor.dtype() != DType::BF16)
+        || !crate::server::supports_dram(tensor.device)
+        || (n as u128) * (extent as u128) <= (total + n) as u128
+    {
+        return None;
+    }
+    let device = tensor.device;
+    let index = index::restack(indices, vec![n]);
+    // The check: `0..extent` looked up by every index (its result is the index itself).
+    let column = nhwc::cached_metadata(
+        device,
+        "gather: an axis's positions",
+        vec![extent],
+        [extent, 1],
+        burn_backend::Shape::new([extent, 1]),
+        DType::I32,
+        || (0..extent as u32).collect(),
+    );
+    let checked = select_rows_native(&column, &index)?;
+    drop(checked);
+    // Each output's offset from its coordinates off the axis, in the table's row-major order.
+    let mut strides = vec![1usize; shape.len()];
+    for d in (0..shape.len() - 1).rev() {
+        strides[d] = strides[d + 1] * shape[d + 1];
+    }
+    let mut key = shape.clone();
+    key.push(usize::MAX);
+    key.extend_from_slice(&out);
+    key.push(dim);
+    let offsets = (0..shape.len()).any(|d| d != dim && out[d] > 1);
+    let scaled = if strides[dim] == 1 {
+        index
+    } else {
+        int::int_mul_scalar(index, (strides[dim] as i32).into())
+    };
+    let flat = if offsets {
+        let base = nhwc::cached_metadata(
+            device,
+            "gather: offsets off the axis",
+            key,
+            [1, n],
+            burn_backend::Shape::new([n]),
+            DType::I32,
+            || {
+                (0..n)
+                    .map(|e| {
+                        let (mut rest, mut at) = (e, 0);
+                        for d in (0..out.len()).rev() {
+                            if d != dim {
+                                at += (rest % out[d]) * strides[d];
+                            }
+                            rest /= out[d];
+                        }
+                        at as u32
+                    })
+                    .collect()
+            },
+        );
+        int::int_add(base, scaled)
+    } else {
+        scaled
+    };
+    let table = index::restack(tensor, vec![total, 1]);
+    let picked = select_rows_native(&table, &flat)?;
+    Some(index::restack(&picked, out))
+}
+
 fn gather_native(dim: usize, tensor: TtTensor, indices: TtTensor) -> TtTensor {
     if dim + 1 == tensor.shape().num_dims() {
         if let Some(picked) = pick_columns_native(&tensor, &indices) {
             return picked;
         }
+    }
+    if let Some(picked) = gather_flat(dim, &tensor, &indices) {
+        return picked;
     }
     let shape = tensor.shape().to_vec();
     let output = indices.shape().to_vec();
@@ -1490,6 +1592,15 @@ fn slice_assign_native(
     device_result_shaped(tensor.device, id, dims, shape.into(), tensor.dtype())
 }
 
+/// A stand-in for [`crate::probe`]: a zero tensor of `shape` and `dtype` on the card.
+pub(crate) fn stand_in(
+    shape: burn_backend::Shape,
+    device: &TtDevice,
+    dtype: DType,
+) -> Option<TtTensor> {
+    native_zeros(shape, device, dtype)
+}
+
 fn native_zeros(shape: burn_backend::Shape, device: &TtDevice, dtype: DType) -> Option<TtTensor> {
     if !crate::server::attachable(*device) || !crate::server::supports_dram(*device) {
         return None;
@@ -1610,7 +1721,7 @@ fn expanded(tensor: &TtTensor, shape: burn_backend::Shape, op: &str) -> TtTensor
     }
     // A trailing axis of one repeated `cols` times: [rows, 1] -> [1, rows] -> [cols, rows] ->
     // [rows, cols]. The middle two are one tile row `rows / 32` tiles wide, and a record names at
-    // most `MAX_EXTENT` column tiles (`tt_isa::dm::record::TensorRef::decode`): past that the
+    // most `MAX_EXTENT` column tiles (`tensix_isa::dm::record::TensorRef::decode`): past that the
     // copy was refused (`RANGE`, a nearest upsampling of `[1, 384, 64, 64]`, roadmap W1's
     // defect 5). So the rows go in chunks of at most `EXPAND_CHUNK_ROWS`, joined by one gather.
     let chunks: Vec<_> = indices
@@ -1661,7 +1772,7 @@ fn expanded(tensor: &TtTensor, shape: burn_backend::Shape, op: &str) -> TtTensor
 }
 
 /// The rows [`expanded`] repeats along a trailing axis at once: `[1, rows]` must be at most
-/// `tt_isa::dm::record::MAX_EXTENT` (65,536) tiles wide; a power of two well inside it.
+/// `tensix_isa::dm::record::MAX_EXTENT` (65,536) tiles wide; a power of two well inside it.
 const EXPAND_CHUNK_ROWS: usize = 1 << 20;
 
 /// A device result that reads `parent`'s slots, keeping it alive: a view of the contents
@@ -1784,6 +1895,18 @@ pub(crate) fn device_op_as(
     // F32 alone and every operand is BF16 -- the op is then its widened op rounded once
     // (`Session::eltwise3`), the composition below bit for bit -- else widened and narrowed.
     let operands = || [Some(a), b, c].into_iter().flatten();
+    // The free-op probe (`crate::probe`) before any path the op could take: a kind that keeps its
+    // element type, its result the operands' broadcast shape in the asked-for (or `a`'s) dtype.
+    if sig.inputs.first() == Some(&sig.out) {
+        let shape = operands().try_fold(a.shape().to_vec(), |s, t| broadcast_shape(&s, &t.shape()));
+        if let Some(shape) = shape {
+            let all: Vec<&TtTensor> = operands().collect();
+            let dtype = out.unwrap_or(a.dtype());
+            if let Some(t) = crate::probe::freed(&all, &shape.into(), dtype, device) {
+                return Some(t);
+            }
+        }
+    }
     let bf16 = operands().any(|t| t.dtype() == DType::BF16);
     let rounded = match out {
         None => false,
@@ -1859,15 +1982,6 @@ pub(crate) fn device_op_as(
         }
         _ => return None,
     };
-    let (da, db, dc) = (plain_dram(a), b.map(plain_dram), c.map(plain_dram));
-    let (id, dims) = crate::server::eltwise_op_as(
-        device,
-        op,
-        da.buffer.id,
-        db.as_ref().map(|d| d.buffer.id),
-        dc.as_ref().map(|d| d.buffer.id),
-        rounded,
-    );
     // The input's own dtype where the element type is kept (a bool's store
     // among them), else the output's.
     let dtype = if rounded {
@@ -1882,6 +1996,15 @@ pub(crate) fn device_op_as(
             Elem::Packed(_) => unreachable!("no element-wise op makes a stored packed weight"),
         }
     };
+    let (da, db, dc) = (plain_dram(a), b.map(plain_dram), c.map(plain_dram));
+    let (id, dims) = crate::server::eltwise_op_as(
+        device,
+        op,
+        da.buffer.id,
+        db.as_ref().map(|d| d.buffer.id),
+        dc.as_ref().map(|d| d.buffer.id),
+        rounded,
+    );
     Some(device_result_shaped(device, id, dims, a.shape(), dtype))
 }
 
@@ -2406,17 +2529,19 @@ pub mod float {
                 format_args!("{}, dim={dim}, out_dtype={out_dtype:?}", context(&tensor)),
             );
         }
-        // One row along its last dimension (a decode step's logits): one native op
-        // (`Session::argmax_row`), the same choice as the composition below. An argmin is
-        // the argmax of the negation, which keeps both the ties and the NaNs where they were.
+        // Up to a tile row of rows along their last dimension (a decode step's logits, or a
+        // batch's, `[n <= 32, vocab]`): one native op (`Session::argmax_row`), each row's choice
+        // the composition's below. An argmin is the argmax of the negation, which keeps both the
+        // ties and the NaNs where they were.
         let row =
-            (shape.len() == 1 || (shape.len() == 2 && shape[0] == 1)) && dim + 1 == shape.len();
+            (shape.len() == 1 || (shape.len() == 2 && shape[0] <= 32)) && dim + 1 == shape.len();
         if row && ARGMAX_ROW.load(std::sync::atomic::Ordering::Relaxed) {
             let device = tensor.device;
             let tensor = if minimum { float_neg(tensor) } else { tensor };
             let _part = crate::report::part("argmax/row");
             let d = plain_dram(&tensor);
-            let (id, dims) = crate::server::argmax_row(device, d.buffer.id);
+            let rows = if shape.len() == 2 { shape[0] } else { 1 };
+            let (id, dims) = crate::server::argmax_row(device, d.buffer.id, rows);
             let mut output = shape;
             output[dim] = 1;
             return device_result_shaped(
@@ -2683,6 +2808,161 @@ pub mod float {
             scalar2: 0.0,
         };
         device_op(op, a, Some(b), Some(c))
+    }
+
+    /// One element-wise op of `kind` with its `scalars` over `args` (one to three, one shape):
+    /// an SFPU kind or an interned chain (`tt_kernels::sfpu::chain`), only on plain F32 operands
+    /// in `ElementwiseMode::Sfpu`, where it is bit for bit the ops it stands for. `None` elsewhere:
+    /// the caller runs those ops.
+    pub fn float_eltwise_f32(kind: u32, scalars: [f32; 2], args: &[&TtTensor]) -> Option<TtTensor> {
+        let (&a, rest) = args.split_first()?;
+        let plain = |t: &&TtTensor| {
+            t.dtype() == DType::F32
+                && t.storage_format() == crate::storage::StorageFormat::F32
+                && t.shape() == a.shape()
+                && t.device == a.device
+        };
+        if rest.len() > 2
+            || !args.iter().all(plain)
+            || !matches!(
+                crate::server::elementwise_mode(a.device),
+                crate::ElementwiseMode::Sfpu
+            )
+        {
+            return None;
+        }
+        let op = tt_kernels::tensor::Eltwise {
+            kind,
+            scalar: scalars[0],
+            scalar2: scalars[1],
+        };
+        device_op(op, a, rest.first().copied(), rest.get(1).copied())
+    }
+
+    /// An element-wise chain (`tt_kernels::sfpu::chain`) past one shape, its result `out`'s
+    /// shape (roadmap G2.2): a chain with a row sum over the rows of one tile row (`[.., r, c]`
+    /// to `[.., 1, c]`, the operands read before the sum `r` rows, those read after it one), or a
+    /// two-operand chain whose second operand is a column of the first's matrix
+    /// (`tt_kernels::sfpu::ops::Broadcast::Col`). Only on plain F32 operands in
+    /// `ElementwiseMode::Sfpu`, where it is bit for bit the ops it stands for; `None` elsewhere
+    /// (the caller runs those ops).
+    pub fn float_chain_f32(
+        kind: u32,
+        args: &[&TtTensor],
+        out: burn_backend::Shape,
+    ) -> Option<TtTensor> {
+        let (&a, _) = args.split_first()?;
+        let device = a.device;
+        let plain = |t: &&TtTensor| {
+            t.dtype() == DType::F32
+                && t.storage_format() == crate::storage::StorageFormat::F32
+                && t.device == device
+                && t.is_storable()
+        };
+        if args.len() > 3
+            || !args.iter().all(plain)
+            || !crate::server::supports_dram(device)
+            || !matches!(
+                crate::server::elementwise_mode(device),
+                crate::ElementwiseMode::Sfpu
+            )
+        {
+            return None;
+        }
+        let chain = tt_kernels::sfpu::chain::get(kind)?;
+        if chain.inputs() != args.len() {
+            return None;
+        }
+        let stored = |t: &TtTensor| crate::tensor::stored_dims(&t.shape().to_vec());
+        let dims: Vec<[usize; 2]> = args.iter().map(|t| stored(t)).collect::<Option<_>>()?;
+        let cols = dims[0][1];
+        let reduction = chain.reduces();
+        match &reduction {
+            Some(r) => {
+                let fits = dims
+                    .iter()
+                    .enumerate()
+                    .all(|(k, &d)| d == [if r.before[k] { r.rows as usize } else { 1 }, cols]);
+                if !fits || crate::tensor::stored_dims(&out.to_vec())? != [1, cols] {
+                    return None;
+                }
+            }
+            None => {
+                let same = args.iter().all(|t| t.shape() == a.shape());
+                let column = args.len() == 2
+                    && dims[1] == [dims[0][0], 1]
+                    && broadcast_shape(&a.shape().to_vec(), &args[1].shape().to_vec())
+                        .is_some_and(|s| s == a.shape().to_vec());
+                if !(same || column) || out != a.shape() {
+                    return None;
+                }
+            }
+        }
+        // Held until the op is queued: a transposed view's copy is freed when dropped.
+        let drams: Vec<_> = args.iter().map(|t| plain_dram(t)).collect();
+        let ids: Vec<_> = drams.iter().map(|d| d.buffer.id).collect();
+        let op = tt_kernels::tensor::Eltwise {
+            kind,
+            scalar: 0.0,
+            scalar2: 0.0,
+        };
+        let (id, got) = crate::server::chain_op(
+            device,
+            op,
+            ids[0],
+            ids.get(1).copied(),
+            ids.get(2).copied(),
+            [if reduction.is_some() { 1 } else { dims[0][0] }, cols],
+        );
+        drop(drams);
+        Some(device_result_shaped(device, id, got, out, DType::F32))
+    }
+
+    /// Whether [`float_l2_clip`] runs on `x`: F32 stored as F32 on a device with GDDR, the
+    /// element-wise ops on the SFPU, a row that fits a job, and a bound that is a number.
+    pub fn l2_clip_applies(x: &TtTensor, cap: f32) -> bool {
+        let shape = x.shape().to_vec();
+        x.dtype() == DType::F32
+            && x.storage_format() == crate::storage::StorageFormat::F32
+            && !shape.is_empty()
+            && !shape.contains(&0)
+            && !cap.is_nan()
+            && x.is_storable()
+            && crate::server::supports_dram(x.device)
+            && !matches!(
+                crate::server::elementwise_mode(x.device),
+                crate::ElementwiseMode::Matrix { .. }
+            )
+            && tt_kernels::sfpu::norm::fits(shape[shape.len() - 1])
+    }
+
+    /// An L2 clip, `x min(scale / (|x| + eps), cap)` with `|x|` the L2 norm over the last
+    /// dimension, as two ops: the factor in one kernel (`tt_kernels::sfpu::norm::Statistic::L2Clip`),
+    /// then `float_mul` by it. Bit for bit `float_mul(x, x)`, `float_sum_dim`, `float_sqrt`,
+    /// `float_add_scalar(eps)`, `float_recip`, `float_mul_scalar(scale)`,
+    /// `float_greater_elem(cap)`, `float_mask_fill(cap)` and `float_mul` on this backend (Burn's
+    /// `clamp_max` as burn-fusion lowers it), where those run as SFPU ops on F32 and a row fits
+    /// one job. `None` where they would not: the caller runs the separate ops.
+    pub fn float_l2_clip(x: &TtTensor, eps: f32, scale: f32, cap: f32) -> Option<TtTensor> {
+        if !l2_clip_applies(x, cap) {
+            return None;
+        }
+        let shape = x.shape().to_vec();
+        let d = plain_dram(x);
+        let (id, dims) = crate::server::l2_clip_factor(x.device, d.buffer.id, eps, scale, cap);
+        let mut at = shape;
+        *at.last_mut()? = 1;
+        let factor = device_result_shaped(
+            x.device,
+            id,
+            dims,
+            burn_backend::Shape::from(at),
+            DType::F32,
+        );
+        Some(<TtBackend as FloatTensorOps<TtBackend>>::float_mul(
+            x.clone(),
+            factor,
+        ))
     }
 
     /// Burn's `RmsNorm` without its scale, `x / sqrt(mean(x x) + eps)` over the last dimension,
@@ -3006,6 +3286,21 @@ pub mod float {
     /// [`batched_matmul`]'s plan for `lhs @ rhs`, or `None` where it takes
     /// another path.
     pub(crate) fn batched_plan(lhs: &TtTensor, rhs: &TtTensor) -> Option<BatchedPlan> {
+        let (mkn, batch) = batched_dims(lhs, rhs)?;
+        let (a, ba) = operand_blocks(lhs, &batch)?;
+        let (b, bb) = operand_blocks(rhs, &batch)?;
+        Some(BatchedPlan {
+            a,
+            b,
+            items: ba.into_iter().zip(bb).collect(),
+            mkn,
+            batch,
+        })
+    }
+
+    /// `[m, k, n]` and the broadcast batch dimensions of [`batched_plan`]'s `lhs @ rhs`, where
+    /// it takes them (the operands' dtypes and shapes), before any operand is laid out.
+    pub(crate) fn batched_dims(lhs: &TtTensor, rhs: &TtTensor) -> Option<([usize; 3], Vec<usize>)> {
         let device = lhs.device;
         let (ls, rs) = (lhs.shape().to_vec(), rhs.shape().to_vec());
         let rank = ls.len().max(rs.len());
@@ -3014,9 +3309,20 @@ pub mod float {
         }
         // A BF16 `B` (a BF16 KV cache's keys or values) is read as it lies, the product over its
         // exact values with an F32 result: bit for bit the widened `B`'s.
-        let wide_rhs = rhs.dtype() == DType::BF16
-            && rhs.is_storable()
-            && rhs.storage_format() == crate::storage::StorageFormat::F32;
+        let wide_rhs = rhs.is_storable()
+            && match (rhs.dtype(), rhs.storage_format()) {
+                (DType::BF16, crate::storage::StorageFormat::F32) => true,
+                // A block-float `B` (a BFP8 or BFP4 KV cache's keys or values,
+                // `docs/plans/block-float-kv.md` K3), read as it lies: the product of its
+                // decoded values.
+                (
+                    DType::F32,
+                    crate::storage::StorageFormat::Bfp8
+                    | crate::storage::StorageFormat::Bfp4
+                    | crate::storage::StorageFormat::Bfp2,
+                ) => true,
+                _ => false,
+            };
         if !(lhs.is_stored_f32() && (rhs.is_stored_f32() || wide_rhs)) {
             return None;
         }
@@ -3035,15 +3341,7 @@ pub mod float {
             .zip(&lb)
             .map(|(&a, &b)| (a == b || a == 1 || b == 1).then_some(a.max(b)))
             .collect::<Option<_>>()?;
-        let (a, ba) = operand_blocks(lhs, &batch)?;
-        let (b, bb) = operand_blocks(rhs, &batch)?;
-        Some(BatchedPlan {
-            a,
-            b,
-            items: ba.into_iter().zip(bb).collect(),
-            mkn: [m, k, n],
-            batch,
-        })
+        Some(([m, k, n], batch))
     }
 
     /// The buffer a batched matmul reads `t` from, and `t`'s block for each
@@ -3063,7 +3361,8 @@ pub mod float {
         // A half operand's blocks are read where they lie, as whole tiles of its buffer: no row
         // gather moves two-byte rows into padded blocks (`Session::matmul_dram_batched_with`).
         let whole = |v: &crate::views::Strided, blocks: &[crate::Block]| {
-            !crate::tensor::is_half(t.dtype())
+            (!crate::tensor::is_half(t.dtype())
+                && t.storage_format() == crate::storage::StorageFormat::F32)
                 || blocks
                     .iter()
                     .all(|b| half_block_fits(v, b, &shape[shape.len() - 2..]))
@@ -3171,6 +3470,16 @@ pub mod float {
         dim2: usize,
     ) -> FloatTensor<TtBackend> {
         let tensor = if tensor.shape().num_dims() > 2 {
+            // A block-float tensor's swap is a view of its tiles where one is (a block-float KV
+            // cache's heads, `docs/plans/block-float-kv.md` K3): its readers take the tiles as
+            // they lie, and anything that makes it plain decodes the source first.
+            if tensor.storage_format() != crate::storage::StorageFormat::F32
+                && tensor.as_strided().is_some()
+            {
+                if let Some(v) = swapped_strided(&tensor, dim1, dim2) {
+                    return v;
+                }
+            }
             bfp_compute_input(tensor)
         } else {
             tensor
@@ -3230,6 +3539,14 @@ pub mod float {
             && (tensor.is_transposed()
                 || tensor.stored() != crate::tensor::stored_dims(&shape.to_vec()))
         {
+            // A view of the stored tiles where one is (a block-float KV cache's rows read as
+            // heads, `docs/plans/block-float-kv.md` K3): its readers take the tiles as they lie,
+            // and anything that makes it plain decodes the source first (`TtTensor::to_dram`).
+            if let Some(v) = tensor.as_strided().filter(|_| !tensor.is_transposed()) {
+                if let Some(r) = v.reshaped(&tensor.shape().to_vec(), &shape.to_vec()) {
+                    return TtTensor::view(r, shape, tensor.dtype(), tensor.device);
+                }
+            }
             bfp_compute_input(tensor)
         } else {
             tensor
@@ -4357,6 +4674,402 @@ pub fn set_argmax_row(on: bool) {
     ARGMAX_ROW.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// The indices of each row's `k` largest elements of `x` (`[rows, n]`, F32), **ascending**, as
+/// `[rows, k]` I32, chosen on the card as one op (`Session::top_k_ids`): argmax's order (any NaN
+/// above every number, `-0` and `+0` equal, of equal values the first), so they are a stable
+/// descending sort's first `k`, sorted. A mixture-of-experts router's choice, which the routed
+/// products read where it is (`docs/completed-plans/sparse-moe.md`), and sampling's top-k over a vocabulary
+/// (partials over units, then levels, then a choice). `None` on another backend or for `k` past
+/// `tt_kernels::sfpu::topk::MAX_K`: the caller composes it (a descending sort's first `k`, sorted).
+///
+/// Burn's own `topk` gives values in descending order (`float_topk`), and `topk_with_indices` is a
+/// sort's composition in Burn's tensor API, not a backend method; neither is this contract.
+pub fn top_k_ids<B: burn_backend::Backend>(
+    x: &burn_tensor::Tensor<B, 2>,
+    k: usize,
+) -> Option<burn_tensor::Tensor<B, 2, burn_tensor::Int>> {
+    use burn_tensor::{Int, Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    let [rows, n] = x.dims();
+    let fits = (1..=tt_kernels::sfpu::topk::MAX_K).contains(&k) && k <= n;
+    // In `Tt`'s fusion stream: one custom op, run on `TtBackend` where the stream reaches it.
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() && x.dtype() == DType::F32 && fits {
+        let x: Tensor<crate::Tt, 2> = cast(x.clone())?;
+        let TensorPrimitive::Float(fx) = x.into_primitive() else {
+            return None;
+        };
+        let out = crate::fusion::custom::register(
+            "burn-tt:top_k_ids",
+            vec![fx],
+            &[(burn_backend::Shape::new([rows, k]), DType::I32)],
+            std::sync::Arc::new(move |desc, h| {
+                let ([x], [out]) = desc.as_fixed::<1, 1>();
+                let x = Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(
+                    h.get_float_tensor::<crate::TtBackend>(x),
+                ));
+                let ids = top_k_ids(&x, k).expect("a top-k the stream took");
+                h.register_int_tensor::<crate::TtBackend>(&out.id, ids.into_primitive());
+            }),
+        );
+        return cast(Tensor::<crate::Tt, 2, Int>::from_primitive(
+            out.into_iter().next()?,
+        ));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() || x.dtype() != DType::F32 {
+        return None;
+    }
+    let x: Tensor<crate::TtBackend, 2> = cast(x.clone())?;
+    let TensorPrimitive::Float(t) = x.into_primitive() else {
+        return None;
+    };
+    if !fits || !t.is_stored_f32() || !crate::server::supports_dram(t.device) {
+        return None;
+    }
+    let device = t.device;
+    let _op = crate::report::enter("topk/ids", true);
+    let d = plain_dram(&t);
+    let (id, dims) = crate::server::top_k_ids(device, d.buffer.id, rows, k);
+    crate::report::made(true);
+    let ids = device_result_shaped(
+        device,
+        id,
+        dims,
+        burn_backend::Shape::new([rows, k]),
+        DType::I32,
+    );
+    cast(Tensor::<crate::TtBackend, 2, Int>::from_primitive(ids))
+}
+
+/// `x` (`[1, n]`, F32) laid out `[ceil(n / cols), cols]` row-major (`cols` a multiple of 32), the
+/// positions past `n` `fill`, on the card as one op (`Session::fold_row`): a wide row's tiles, which
+/// hold one row of 32 each, folded into tiles that hold 32, with host work a few entries a row
+/// where a reshape (a repack) builds one an element and a `cat`'s padding more. A sampled token's
+/// logits laid out for its cut-offs (`tt_models::generate::choose`: a 200,058-token row is 6,252
+/// tiles, folded 224). Bit for bit `cat([x, fill...]).reshape(..)`. `None` on another backend or
+/// for a row it does not take (not a stored F32 row), for the caller to compose.
+pub fn fold_row<B: burn_backend::Backend>(
+    x: &burn_tensor::Tensor<B, 2>,
+    cols: usize,
+    fill: f32,
+) -> Option<burn_tensor::Tensor<B, 2>> {
+    use burn_tensor::{Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    let [one, n] = x.dims();
+    if one != 1 || n == 0 || cols == 0 || cols % 32 != 0 || x.dtype() != DType::F32 {
+        return None;
+    }
+    let rows = n.div_ceil(cols);
+    // In `Tt`'s fusion stream: one custom op, run on `TtBackend` where the stream reaches it.
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        let x: Tensor<crate::Tt, 2> = cast(x.clone())?;
+        let TensorPrimitive::Float(fx) = x.into_primitive() else {
+            return None;
+        };
+        let out = crate::fusion::custom::register(
+            "burn-tt:fold_row",
+            vec![fx],
+            &[(burn_backend::Shape::new([rows, cols]), DType::F32)],
+            std::sync::Arc::new(move |desc, h| {
+                let ([x], [out]) = desc.as_fixed::<1, 1>();
+                let x = Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(
+                    h.get_float_tensor::<crate::TtBackend>(x),
+                ));
+                let folded = fold_row(&x, cols, fill).expect("a fold the stream took");
+                h.register_float_tensor::<crate::TtBackend>(
+                    &out.id,
+                    folded.into_primitive().tensor(),
+                );
+            }),
+        );
+        return cast(Tensor::<crate::Tt, 2>::from_primitive(
+            TensorPrimitive::Float(out.into_iter().next()?),
+        ));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
+        return None;
+    }
+    let x: Tensor<crate::TtBackend, 2> = cast(x.clone())?;
+    let TensorPrimitive::Float(t) = x.into_primitive() else {
+        return None;
+    };
+    if !t.is_stored_f32() || !crate::server::supports_dram(t.device) {
+        return None;
+    }
+    let d = plain_dram(&t);
+    if [d.buffer.rows, d.buffer.cols] != [1, n] {
+        return None;
+    }
+    let device = t.device;
+    let _op = crate::report::enter("fold_row", true);
+    let (id, dims) = crate::server::fold_row(device, d.buffer.id, [rows, cols], fill.to_bits());
+    crate::report::made(true);
+    let out = device_result_shaped(
+        device,
+        id,
+        dims,
+        burn_backend::Shape::new([rows, cols]),
+        DType::F32,
+    );
+    cast(Tensor::<crate::TtBackend, 2>::from_primitive(
+        TensorPrimitive::Float(out),
+    ))
+}
+
+/// A routed product on the card as one op (`Session::matmul_routed`; `docs/completed-plans/sparse-moe.md`):
+/// `a` (one row, F32) against the blocks of the whole matrix `b` (`block` tiles each, columns or
+/// rows, `mode`) that row `row` of `ids` (I32) names, its first `k` -- a mixture-of-experts
+/// layer's `gate`/`up` (`[1, k block 32]`) or `down` (`[1, N]`), reading only the chosen experts'
+/// weights, inside a trace. Bit for bit the dense product over the chosen blocks (the unchosen
+/// ones adding exact zeros). `None` on another backend or a shape it does not take, for the caller
+/// to compose.
+pub fn matmul_routed<B: burn_backend::Backend>(
+    a: &burn_tensor::Tensor<B, 2>,
+    b: &burn_tensor::Tensor<B, 2>,
+    ids: &burn_tensor::Tensor<B, 2, burn_tensor::Int>,
+    [row, k]: [usize; 2],
+    block: usize,
+    mode: tt_kernels::tensor::Routed,
+) -> Option<burn_tensor::Tensor<B, 2>> {
+    use burn_tensor::{Int, Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    let ([ar, ac], [br, bc], [ir, ic]) = (a.dims(), b.dims(), ids.dims());
+    let fits = ar == 1
+        && row < ir
+        && (1..=ic.min(32)).contains(&k)
+        && block > 0
+        && match mode {
+            tt_kernels::tensor::Routed::Columns => br == ac && bc % (32 * block) == 0,
+            tt_kernels::tensor::Routed::Rows => ac == k * block * 32 && br % (32 * block) == 0,
+        };
+    // In `Tt`'s fusion stream: one custom op, run on `TtBackend` where the stream reaches it.
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() && a.dtype() == DType::F32 && fits {
+        let n = match mode {
+            tt_kernels::tensor::Routed::Columns => k * block * 32,
+            tt_kernels::tensor::Routed::Rows => bc,
+        };
+        let a: Tensor<crate::Tt, 2> = cast(a.clone())?;
+        let b: Tensor<crate::Tt, 2> = cast(b.clone())?;
+        let ids: Tensor<crate::Tt, 2, Int> = cast(ids.clone())?;
+        let (TensorPrimitive::Float(fa), TensorPrimitive::Float(fb)) =
+            (a.into_primitive(), b.into_primitive())
+        else {
+            return None;
+        };
+        let out = crate::fusion::custom::register(
+            "burn-tt:matmul_routed",
+            vec![fa, fb, ids.into_primitive()],
+            &[(burn_backend::Shape::new([1, n]), DType::F32)],
+            std::sync::Arc::new(move |desc, h| {
+                let ([a, b, ids], [out]) = desc.as_fixed::<3, 1>();
+                let f =
+                    |t| Tensor::<crate::TtBackend, 2>::from_primitive(TensorPrimitive::Float(t));
+                let (a, b) = (
+                    f(h.get_float_tensor::<crate::TtBackend>(a)),
+                    f(h.get_float_tensor::<crate::TtBackend>(b)),
+                );
+                let ids = Tensor::<crate::TtBackend, 2, Int>::from_primitive(
+                    h.get_int_tensor::<crate::TtBackend>(ids),
+                );
+                let y = matmul_routed(&a, &b, &ids, [row, k], block, mode)
+                    .expect("a routed product the stream took");
+                let TensorPrimitive::Float(y) = y.into_primitive() else {
+                    unreachable!("a float product")
+                };
+                h.register_float_tensor::<crate::TtBackend>(&out.id, y);
+            }),
+        );
+        return cast(Tensor::<crate::Tt, 2>::from_primitive(
+            TensorPrimitive::Float(out.into_iter().next()?),
+        ));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() || a.dtype() != DType::F32 {
+        return None;
+    }
+    if !fits {
+        return None;
+    }
+    let a: Tensor<crate::TtBackend, 2> = cast(a.clone())?;
+    let b: Tensor<crate::TtBackend, 2> = cast(b.clone())?;
+    let ids: Tensor<crate::TtBackend, 2, Int> = cast(ids.clone())?;
+    let (TensorPrimitive::Float(ta), TensorPrimitive::Float(tb)) =
+        (a.into_primitive(), b.into_primitive())
+    else {
+        return None;
+    };
+    let ti = ids.into_primitive();
+    if !crate::server::supports_dram(ta.device) {
+        return None;
+    }
+    let device = ta.device;
+    let _op = crate::report::enter("matmul_routed", true);
+    let (da, db, di) = (plain_dram(&ta), tb.to_dram(), plain_dram(&ti));
+    if db.transposed {
+        return None;
+    }
+    let (id, dims) = crate::server::matmul_routed(
+        device,
+        da.buffer.id,
+        db.buffer.id,
+        di.buffer.id,
+        [row, k],
+        block,
+        mode,
+    );
+    crate::report::made(true);
+    let out = device_result(device, id, dims);
+    cast(Tensor::<crate::TtBackend, 2>::from_primitive(
+        TensorPrimitive::Float(out),
+    ))
+}
+
+/// Attention with an additive bias and sink logits, a decode step's rows, as one op on the card
+/// (`module::attention_sinks_rows`, `tt_kernels::attention::Softmax::BiasSink`), bit for bit the
+/// composition a model writes in Burn:
+///
+/// ```text
+/// s = q.matmul(k^T).mul_scalar(scale) + bias;  s = s.mask_fill(mask, -inf)
+/// top = s.max_dim(3).max_pair(sink);  e = (s - top).exp()
+/// (e / (e.sum_dim(3) + (sink - top).exp())).matmul(v)
+/// ```
+///
+/// `q` `[b, h, m, d]` (a key/value head's query rows folded into `m`), `k`/`v` `[b, h, l, d]` /
+/// `[b, h, l, dv]` (F32, or BF16 read as they lie), `mask` `[1, 1, 1, l]` (one row for every query
+/// row), `bias` `[b, h, m, l]`, `sink` `[b, h, m, 1]`. `None` on another backend, with attention as
+/// one op turned off, or where the op does not take the shapes or layouts: the caller composes.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_sinks<B: burn_backend::Backend>(
+    q: &burn_tensor::Tensor<B, 4>,
+    k: &burn_tensor::Tensor<B, 4>,
+    v: &burn_tensor::Tensor<B, 4>,
+    mask: &burn_tensor::Tensor<B, 4, burn_tensor::Bool>,
+    bias: &burn_tensor::Tensor<B, 4>,
+    sink: &burn_tensor::Tensor<B, 4>,
+    scale: f64,
+) -> Option<burn_tensor::Tensor<B, 4>> {
+    use burn_tensor::{Bool, Tensor, TensorPrimitive};
+    use std::any::{Any, TypeId};
+    fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+        (Box::new(x) as Box<dyn Any>)
+            .downcast::<T>()
+            .ok()
+            .map(|b| *b)
+    }
+    if !ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    // In `Tt`'s fusion stream: one custom op, run on `TtBackend` where the stream reaches it: the
+    // op where it takes the layouts it finds, else the same composition over the folded rows.
+    #[cfg(feature = "fusion")]
+    if TypeId::of::<B>() == TypeId::of::<crate::Tt>() {
+        let f = |t: &Tensor<B, 4>| -> Option<burn_fusion::FusionTensor<crate::fusion::TtFusionRuntime>> {
+            let t: Tensor<crate::Tt, 4> = cast(t.clone())?;
+            match t.into_primitive() {
+                TensorPrimitive::Float(x) => Some(x),
+                _ => None,
+            }
+        };
+        let (fq, fk, fv, fb, fs) = (f(q)?, f(k)?, f(v)?, f(bias)?, f(sink)?);
+        let fm: Tensor<crate::Tt, 4, Bool> = cast(mask.clone())?;
+        let out = crate::fusion::custom::register(
+            "burn-tt:attention_sinks",
+            vec![fq, fk, fv, fm.into_primitive(), fb, fs],
+            &[(
+                burn_backend::Shape::new([q.dims()[0], q.dims()[1], q.dims()[2], v.dims()[3]]),
+                DType::F32,
+            )],
+            std::sync::Arc::new(move |desc, h| {
+                let ([q, k, v, mask, bias, sink], [out]) = desc.as_fixed::<6, 1>();
+                type T4 = Tensor<crate::TtBackend, 4>;
+                let mut g = |t| {
+                    T4::from_primitive(TensorPrimitive::Float(
+                        h.get_float_tensor::<crate::TtBackend>(t),
+                    ))
+                };
+                let (q, k, v, bias, sink) = (g(q), g(k), g(v), g(bias), g(sink));
+                let mask = Tensor::<crate::TtBackend, 4, Bool>::from_primitive(
+                    h.get_bool_tensor::<crate::TtBackend>(mask),
+                );
+                let y = attention_sinks(&q, &k, &v, &mask, &bias, &sink, scale)
+                    .unwrap_or_else(|| attention_sinks_folded(q, k, v, mask, bias, sink, scale));
+                let TensorPrimitive::Float(y) = y.into_primitive() else {
+                    unreachable!("a float attention")
+                };
+                h.register_float_tensor::<crate::TtBackend>(&out.id, y);
+            }),
+        );
+        return cast(Tensor::<crate::Tt, 4>::from_primitive(
+            TensorPrimitive::Float(out.into_iter().next()?),
+        ));
+    }
+    if TypeId::of::<B>() != TypeId::of::<crate::TtBackend>() {
+        return None;
+    }
+    let f = |t: &Tensor<B, 4>| -> Option<TtTensor> {
+        let t: Tensor<crate::TtBackend, 4> = cast(t.clone())?;
+        match t.into_primitive() {
+            TensorPrimitive::Float(x) => Some(x),
+            _ => None,
+        }
+    };
+    let (tq, tk, tv, tb, ts) = (f(q)?, f(k)?, f(v)?, f(bias)?, f(sink)?);
+    let tm: Tensor<crate::TtBackend, 4, Bool> = cast(mask.clone())?;
+    let tm = tm.into_primitive();
+    if !crate::server::supports_dram(tq.device) {
+        return None;
+    }
+    let _op = crate::report::enter("attention/sinks", true);
+    let out = module::attention_sinks_rows(&tq, &tk, &tv, &tm, &tb, &ts, scale)?;
+    crate::report::made(true);
+    cast(Tensor::<crate::TtBackend, 4>::from_primitive(
+        TensorPrimitive::Float(out),
+    ))
+}
+
+/// [`attention_sinks`]' composition over its folded rows (`q` `[b, h, m, d]` against `k`/`v`
+/// `[b, h, l, _]`, each key/value head's query rows its own): the same ops a model writes over
+/// its query heads, each row's arithmetic the same (a product's output row is its query row's
+/// alone; the reductions are a row's), the keys and values widened to F32.
+pub fn attention_sinks_folded<B: burn_backend::Backend>(
+    q: burn_tensor::Tensor<B, 4>,
+    k: burn_tensor::Tensor<B, 4>,
+    v: burn_tensor::Tensor<B, 4>,
+    mask: burn_tensor::Tensor<B, 4, burn_tensor::Bool>,
+    bias: burn_tensor::Tensor<B, 4>,
+    sink: burn_tensor::Tensor<B, 4>,
+    scale: f64,
+) -> burn_tensor::Tensor<B, 4> {
+    let [b, h, m, _] = q.dims();
+    let l = k.dims()[2];
+    let (k, v) = (k.cast(DType::F32), v.cast(DType::F32));
+    let scores = q.matmul(k.swap_dims(2, 3)).mul_scalar(scale) + bias;
+    let scores = scores.mask_fill(mask.expand([b, h, m, l]), f32::NEG_INFINITY);
+    let top = scores.clone().max_dim(3).max_pair(sink.clone());
+    let e = (scores - top.clone().expand([b, h, m, l])).exp();
+    let denom = e.clone().sum_dim(3) + (sink - top).exp();
+    (e / denom.expand([b, h, m, l])).matmul(v)
+}
+
 /// Whether attention for a few query rows a key/value head runs as one op
 /// (`module::attention_rows`, `Session::attention_rows`); on unless turned off.
 static ATTENTION_ROWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -4369,8 +5082,29 @@ pub fn set_attention_rows(on: bool) {
     ATTENTION_ROWS.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Which rows take attention's softmax as one op. Stored as its `u8`
+/// discriminant so the process-wide knob stays a lock-free atomic; the values
+/// are the ones `TT_SOFTMAX_ROWS` has always used.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SoftmaxRows {
+    Off = 0,
+    On = 1,
+    Auto = 2,
+}
+
+impl SoftmaxRows {
+    fn from_stored(v: u8) -> Self {
+        match v {
+            0 => Self::Off,
+            1 => Self::On,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// When attention's scale, mask and softmax run as one op over each row of the scores
-/// (`module::softmax_rows`, `Session::softmax_rows`): [`SOFTMAX_ROWS_AUTO`] by default, on rows
+/// (`module::softmax_rows`, `Session::softmax_rows`): `Auto` by default, on rows
 /// too long for one reduction run, where the composition's maximum and sum each stream the row
 /// through GDDR again on a unit a tile row (`tensor::reduce_chunked`); `TT_SOFTMAX_ROWS=1` on
 /// every row it takes, `0` never. On short rows the composition's own reductions read each row
@@ -4378,15 +5112,45 @@ pub fn set_attention_rows(on: bool) {
 /// "Long-prompt softmax passes").
 static SOFTMAX_ROWS: std::sync::LazyLock<std::sync::atomic::AtomicU8> =
     std::sync::LazyLock::new(|| {
-        std::sync::atomic::AtomicU8::new(match std::env::var("TT_SOFTMAX_ROWS").as_deref() {
-            Ok("1") => SOFTMAX_ROWS_ON,
-            Ok("0") => SOFTMAX_ROWS_OFF,
-            _ => SOFTMAX_ROWS_AUTO,
-        })
+        let when = match std::env::var("TT_SOFTMAX_ROWS").as_deref() {
+            Ok("1") => SoftmaxRows::On,
+            Ok("0") => SoftmaxRows::Off,
+            _ => SoftmaxRows::Auto,
+        };
+        std::sync::atomic::AtomicU8::new(when as u8)
     });
-const SOFTMAX_ROWS_OFF: u8 = 0;
-const SOFTMAX_ROWS_ON: u8 = 1;
-const SOFTMAX_ROWS_AUTO: u8 = 2;
+/// Attention over keys in blocks of this many positions (a multiple of 32, `0` off): the scores
+/// of one block at a time, combined by an online softmax, instead of a row over every position.
+/// Opt-in (`TT_ATTENTION_BLOCK`, [`set_attention_block`]); see [`module::attention`].
+static ATTENTION_BLOCK: std::sync::LazyLock<std::sync::atomic::AtomicUsize> =
+    std::sync::LazyLock::new(|| {
+        let n = std::env::var("TT_ATTENTION_BLOCK")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        std::sync::atomic::AtomicUsize::new(n / 32 * 32)
+    });
+
+/// Attention past `block` positions computed a block of keys at a time (`Some(n)`, rounded down to
+/// a multiple of 32) or as one row of scores over every position (`None`, the default),
+/// process-wide. A block's scores are all the GDDR the rows take (a prefill chunk of `t` rows at
+/// `len` positions holds `heads t len` scores and their exponentials otherwise), at the cost of
+/// each `exp` taken twice and the division moved after `pv`: not bit for bit the row's softmax.
+/// Eager and traced runs agree as long as the setting does not change between them.
+pub fn set_attention_block(block: Option<usize>) {
+    ATTENTION_BLOCK.store(
+        block.map_or(0, |n| n / 32 * 32),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+}
+
+/// The block [`set_attention_block`] set, if any.
+pub fn attention_block() -> Option<usize> {
+    match ATTENTION_BLOCK.load(std::sync::atomic::Ordering::SeqCst) {
+        0 => None,
+        n => Some(n),
+    }
+}
 
 /// Turn attention's softmax as one op on for every row it takes (`true`) or off (`false`),
 /// process-wide: off, the scale and mask, the maximum, `SUB_EXP`, the sum and `DIV` run as their
@@ -4394,21 +5158,22 @@ const SOFTMAX_ROWS_AUTO: u8 = 2;
 /// Dev-facing.
 #[doc(hidden)]
 pub fn set_softmax_rows(on: bool) {
-    let v = if on {
-        SOFTMAX_ROWS_ON
+    let when = if on {
+        SoftmaxRows::On
     } else {
-        SOFTMAX_ROWS_OFF
+        SoftmaxRows::Off
     };
-    SOFTMAX_ROWS.store(v, std::sync::atomic::Ordering::SeqCst);
+    SOFTMAX_ROWS.store(when as u8, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Attention's softmax as one op on long rows only, the default ([`SOFTMAX_ROWS`]). Dev-facing.
 #[doc(hidden)]
 pub fn set_softmax_rows_auto() {
-    SOFTMAX_ROWS.store(SOFTMAX_ROWS_AUTO, std::sync::atomic::Ordering::SeqCst);
+    SOFTMAX_ROWS.store(SoftmaxRows::Auto as u8, std::sync::atomic::Ordering::SeqCst);
 }
 pub use exact_matmul::set_chunk_products as set_exact_matmul_chunk_products;
 mod index;
+pub(crate) use index::bfp_scatter_nd;
 mod interpolate;
 mod nhwc;
 pub(crate) mod norm;
@@ -4510,6 +5275,20 @@ pub mod module {
                 return cast_native(out, dtype);
             }
         }
+        if let (Some(m), None, None, false, Some(block)) = (
+            &mask,
+            &attn_bias,
+            options.softcap,
+            options.is_causal,
+            attention_block(),
+        ) {
+            if ks[2] > block {
+                let _part = part("attention/blocks");
+                let out = blocked_attention(query, key, value, m, scale, block);
+                let _part = part("attention/narrow");
+                return cast_native(out, dtype);
+            }
+        }
         let scores = {
             let _part = part("attention/qk");
             wide_product(query, float::float_transpose(key))
@@ -4596,10 +5375,69 @@ pub mod module {
     }
 
     /// `a @ b` for an F32 `a` and a `b` of F32 or BF16 (attention's keys or values over a BF16
-    /// cache): a BF16 `b` read as it lies by the batched product, else widened once (bit for bit
-    /// the same product).
+    /// cache), or stored block-float (over a BFP8 or BFP4 cache): a BF16 or block-float `b` read
+    /// as it lies by the batched product, else widened once (bit for bit the same product).
+    /// Attention over `key` and `value` a block of `block` positions at a time
+    /// ([`set_attention_block`]): each block's scores `q kᵀ`, scaled and masked (its columns of
+    /// `mask`, a masked score a large finite negative so a block masked for a row gives that row
+    /// weight 0 once combined), the block's row maximum `m_j`, `p = exp(s - m_j)`, its row sum
+    /// `l_j` and `o_j = p v_j`; the blocks combined as they come (`M = max(m, m_j)`,
+    /// `o = o exp(m - M) + o_j exp(m_j - M)`, `l` likewise), and `o / l` at the end. The products
+    /// read each block of the keys and values where it lies (a view of the cache, block float or
+    /// BF16 as `wide_product` takes them); only one block's scores are held.
+    fn blocked_attention(
+        query: TtTensor,
+        key: TtTensor,
+        value: TtTensor,
+        mask: &TtTensor,
+        scale: f64,
+        block: usize,
+    ) -> TtTensor {
+        let ks = key.shape().to_vec();
+        let ms = mask.shape().to_vec();
+        let len = ks[2];
+        let full = |n: usize| burn_backend::Slice::new(0, Some(n as isize), 1);
+        let range = |a: usize, b: usize| burn_backend::Slice::new(a as isize, Some(b as isize), 1);
+        let mut acc: Option<(TtTensor, TtTensor, TtTensor)> = None;
+        let mut j0 = 0;
+        while j0 < len {
+            let j1 = (j0 + block).min(len);
+            let rows = [full(ks[0]), full(ks[1]), range(j0, j1), full(ks[3])];
+            let kj = float::float_slice(key.clone(), &rows);
+            let vj = float::float_slice(value.clone(), &rows);
+            let mj = bool::bool_slice(
+                mask.clone(),
+                &[full(ms[0]), full(ms[1]), full(ms[2]), range(j0, j1)],
+            );
+            let s = wide_product(query.clone(), float::float_transpose(kj));
+            let s = float::float_scale_mask_fill(s, scale.into(), mj, (-1.0e30f32).into());
+            let mx = float::float_max_dim(s.clone(), 3);
+            let p = float::float_sub_exp(s, mx.clone());
+            let l = float::float_sum_dim(p.clone(), 3);
+            let o = wide_product(p, vj);
+            acc = Some(match acc {
+                None => (mx, l, o),
+                Some((m0, l0, o0)) => {
+                    let mn =
+                        float::float_max_dim(float::float_cat(vec![m0.clone(), mx.clone()], 3), 3);
+                    let a = float::float_sub_exp(m0, mn.clone());
+                    let b = float::float_sub_exp(mx, mn.clone());
+                    let l = float::float_add(
+                        float::float_mul(l0, a.clone()),
+                        float::float_mul(l, b.clone()),
+                    );
+                    let o = float::float_add(float::float_mul(o0, a), float::float_mul(o, b));
+                    (mn, l, o)
+                }
+            });
+            j0 = j1;
+        }
+        let (_, l, o) = acc.expect("a nonempty key");
+        float::float_div(o, l)
+    }
+
     fn wide_product(a: TtTensor, b: TtTensor) -> TtTensor {
-        if b.dtype() != DType::BF16 {
+        if b.dtype() != DType::BF16 && block_float(&b).is_none() {
             return float::float_matmul(a, b);
         }
         if let Some(t) = float::batched_matmul(&a, &b) {
@@ -4607,9 +5445,41 @@ pub mod module {
         }
         let b = {
             let _part = crate::report::part("attention/widen");
-            cast_native(b, DType::F32)
+            match block_float(&b) {
+                Some(_) => b.with_storage(crate::storage::StorageFormat::F32),
+                None => cast_native(b, DType::F32),
+            }
         };
         float::float_matmul(a, b)
+    }
+
+    /// Whether [`attention`] takes these operands as they are: F32 queries over keys and values
+    /// stored in one block-float format (a BFP8 or BFP4 KV cache,
+    /// `docs/plans/block-float-kv.md` K3), which its products read where they lie, and no bias
+    /// stored otherwise. The generated adapter then does not decode them first.
+    pub(crate) fn reads_block_float(
+        query: &TtTensor,
+        key: &TtTensor,
+        value: &TtTensor,
+        bias: Option<&TtTensor>,
+    ) -> bool {
+        query.dtype() == DType::F32
+            && query.storage_format() == crate::storage::StorageFormat::F32
+            && bias.is_none_or(|b| b.storage_format() == crate::storage::StorageFormat::F32)
+            && block_float(key).is_some()
+            && block_float(key) == block_float(value)
+    }
+
+    /// The block-float format `t` is stored in, if any (a BFP8 or BFP4 KV cache's keys or values,
+    /// logical F32).
+    fn block_float(t: &TtTensor) -> Option<tt_kernels::bfp::BfpFormat> {
+        use crate::storage::StorageFormat as S;
+        match (t.dtype(), t.storage_format()) {
+            (DType::F32, S::Bfp8) => Some(tt_kernels::bfp::BfpFormat::Bfp8),
+            (DType::F32, S::Bfp4) => Some(tt_kernels::bfp::BfpFormat::Bfp4),
+            (DType::F32, S::Bfp2) => Some(tt_kernels::bfp::BfpFormat::Bfp2),
+            _ => None,
+        }
     }
 
     /// The bottom-right causal mask of `[b, h, sq, _]` queries over
@@ -4690,9 +5560,16 @@ pub mod module {
         use tt_kernels::attention::{fits_as, Item};
         use tt_kernels::tensor::Elem;
         let device = query.device;
-        // F32 keys and values, or BF16 ones (a BF16 KV cache) read as they lie.
+        // F32 keys and values, or BF16 ones (a BF16 KV cache) or block-float ones (a BFP8 or
+        // BFP4 KV cache) read as they lie.
         let kv = match (key.dtype(), value.dtype()) {
-            (DType::F32, DType::F32) => Elem::F32,
+            (DType::F32, DType::F32) => match (block_float(key), block_float(value)) {
+                (None, None) => Elem::F32,
+                (Some(k), Some(v)) if k == v => {
+                    Elem::Packed(tensix_isa::format::TileFormat::new(k.l1_format()))
+                }
+                _ => return None,
+            },
             (DType::BF16, DType::BF16) => Elem::BF16,
             _ => return None,
         };
@@ -4717,34 +5594,88 @@ pub mod module {
             return None;
         }
         let key_t = float::float_transpose(key.clone());
+        let mask_dram = plain_dram(mask);
+        if [mask_dram.buffer.rows, mask_dram.buffer.cols] != [1, l] {
+            return None;
+        }
+        let (mkn, batch) = float::batched_dims(query, &key_t)?;
+        if mkn != [m, d, l] {
+            return None;
+        }
+        // The queries read where they lie and the context written where they lay, where that is
+        // a layout of its own: a batch's queries as RoPE leaves them, sequence `b` on row `b`,
+        // whose context is then the projection's rows. Neither is repacked.
+        if let Some((qv, rows)) = placed_rows(query, &batch, [m, d], dv) {
+            if !fits(dims, 0) {
+                return None;
+            }
+            let (kb, key_blocks) = float::operand_blocks(&key_t, &batch)?;
+            let (vb, value_blocks) = float::operand_blocks(value, &batch)?;
+            let items: Vec<Item> = rows
+                .origins
+                .iter()
+                .zip(key_blocks.iter().zip(&value_blocks))
+                .map(|(&q, (bk, bv))| {
+                    (bk.transposed && !bv.transposed).then_some(Item {
+                        q,
+                        k: bk.at,
+                        v: bv.at,
+                        o: q,
+                    })
+                })
+                .collect::<Option<_>>()?;
+            let place = tt_kernels::attention::Placement {
+                q_step: rows.step,
+                o_step: rows.step,
+                out: [qv.src.buffer.rows, qv.src.buffer.cols],
+            };
+            let (id, out_dims) = crate::server::attention_rows(
+                device,
+                [qv.src.buffer.id, kb, vb, mask_dram.buffer.id],
+                items,
+                place,
+                dims,
+                scale as f32,
+                None,
+            );
+            let out = device_view(device, id, out_dims, None, DType::F32)
+                .to_dram()
+                .clone();
+            return Some(TtTensor::view(
+                crate::views::Strided {
+                    src: out,
+                    base: qv.base,
+                    strides: qv.strides,
+                },
+                Shape::new([qs[0], qs[1], m, dv]),
+                DType::F32,
+                device,
+            ));
+        }
         let qk = float::batched_plan(query, &key_t)?;
         let (vb, value_blocks) = float::operand_blocks(value, &qk.batch)?;
-        if qk.mkn != [m, d, l] || value_blocks.len() != qk.items.len() {
+        if value_blocks.len() != qk.items.len() {
             return None;
         }
         let items: Vec<Item> = qk
             .items
             .iter()
             .zip(&value_blocks)
-            .map(|((bq, bk), bv)| {
+            .enumerate()
+            .map(|(i, ((bq, bk), bv))| {
                 (!bq.transposed && bk.transposed && !bv.transposed && fits(dims, bq.at[0] % 32))
-                    .then_some(Item {
-                        q: bq.at,
-                        k: bk.at,
-                        v: bv.at,
-                    })
+                    .then_some(Item::stacked(i, m, dv, bq.at, bk.at, bv.at))
             })
             .collect::<Option<_>>()?;
-        let mask_dram = plain_dram(mask);
-        if [mask_dram.buffer.rows, mask_dram.buffer.cols] != [1, l] {
-            return None;
-        }
+        let place = tt_kernels::attention::Placement::stacked(items.len(), m, dv);
         let (id, out_dims) = crate::server::attention_rows(
             device,
             [qk.a, qk.b, vb, mask_dram.buffer.id],
             items,
+            place,
             dims,
             scale as f32,
+            None,
         );
         // The heads' rows in row-major order along one row: `[b, heads, m, dv]` viewed over it,
         // so the context's `swap_dims(1, 2).reshape([b, t, heads dv])` is the row itself.
@@ -4763,6 +5694,172 @@ pub mod module {
         ))
     }
 
+    /// [`attention_rows`] with an additive bias and sink logits (`attention::Softmax::BiasSink`):
+    /// `query` `[b, h, m, d]` (a key/value head's query rows folded into `m`), `key`/`value`
+    /// `[b, h, l, d]`/`[b, h, l, dv]`, `mask` one `[l]` row for every query row, `bias`
+    /// `[b, h, m, l]` and `sink` `[b, h, m, 1]` row for row with the queries. `None` where it does
+    /// not apply.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attention_sinks_rows(
+        query: &TtTensor,
+        key: &TtTensor,
+        value: &TtTensor,
+        mask: &TtTensor,
+        bias: &TtTensor,
+        sink: &TtTensor,
+        scale: f64,
+    ) -> Option<TtTensor> {
+        use tt_kernels::attention::{fits_with, Item, Placement, Softmax};
+        use tt_kernels::tensor::Elem;
+        let device = query.device;
+        let kv = match (key.dtype(), value.dtype()) {
+            (DType::F32, DType::F32) => Elem::F32,
+            (DType::BF16, DType::BF16) => Elem::BF16,
+            _ => return None,
+        };
+        if crate::matmul_mode::effective(device) != crate::MatmulMode::Fast
+            || crate::matmul_mode::fidelity_override().is_some()
+            || !crate::server::supports_batched_layout(device)
+            || query.dtype() != DType::F32
+            || bias.dtype() != DType::F32
+            || sink.dtype() != DType::F32
+            || [bias.device, sink.device, mask.device] != [device; 3]
+        {
+            return None;
+        }
+        let (qs, ks, vs, ms) = (
+            query.shape().to_vec(),
+            key.shape().to_vec(),
+            value.shape().to_vec(),
+            mask.shape().to_vec(),
+        );
+        let dims = [qs[2], qs[3], ks[2], vs[3]];
+        let [m, d, l, dv] = dims;
+        let rows = qs[0] * qs[1] * m;
+        if ms.len() != 4
+            || ms[..3].iter().any(|&x| x != 1)
+            || ms[3] != l
+            || bias.shape().to_vec() != [qs[0], qs[1], m, l]
+            || sink.shape().to_vec() != [qs[0], qs[1], m, 1]
+            || !fits_with(dims, 0, kv, Softmax::BiasSink)
+        {
+            return None;
+        }
+        // The queries, bias and sinks as stored, row for row: `[b h m, d]`, `[b h m, l]`, `[b h m, 1]`.
+        let (dq, db, ds) = (plain_dram(query), plain_dram(bias), plain_dram(sink));
+        let words = |x: &crate::tensor::DramRef, cols: usize| {
+            x.buffer.storage == crate::storage::StorageFormat::F32
+                && !x.transposed
+                && [x.buffer.rows, x.buffer.cols] == [rows, cols]
+        };
+        // The sinks a column, or a row (a projection's output, `[1, b h m]`).
+        let sink_row = ds.buffer.storage == crate::storage::StorageFormat::F32
+            && !ds.transposed
+            && [ds.buffer.rows, ds.buffer.cols] == [1, rows];
+        if !words(&dq, d) || !words(&db, l) || !(words(&ds, 1) || sink_row) {
+            return None;
+        }
+        let key_t = float::float_transpose(key.clone());
+        let qk = float::batched_plan(query, &key_t)?;
+        let (vb, value_blocks) = float::operand_blocks(value, &qk.batch)?;
+        if qk.mkn != [m, d, l] || value_blocks.len() != qk.items.len() || qk.a != dq.buffer.id {
+            return None;
+        }
+        let items: Vec<Item> = qk
+            .items
+            .iter()
+            .zip(&value_blocks)
+            .enumerate()
+            .map(|(i, ((bq, bk), bv))| {
+                (!bq.transposed
+                    && bk.transposed
+                    && !bv.transposed
+                    && bq.at == [i * m, 0]
+                    && fits_with(dims, bq.at[0] % 32, kv, Softmax::BiasSink))
+                .then_some(Item::stacked(i, m, dv, bq.at, bk.at, bv.at))
+            })
+            .collect::<Option<_>>()?;
+        let mask_dram = plain_dram(mask);
+        if [mask_dram.buffer.rows, mask_dram.buffer.cols] != [1, l] {
+            return None;
+        }
+        let (id, out_dims) = crate::server::attention_rows(
+            device,
+            [qk.a, qk.b, vb, mask_dram.buffer.id],
+            items,
+            Placement::stacked(qk.items.len(), m, dv),
+            dims,
+            scale as f32,
+            Some([db.buffer.id, ds.buffer.id]),
+        );
+        let out = device_view(device, id, out_dims, None, DType::F32)
+            .to_dram()
+            .clone();
+        Some(TtTensor::view(
+            crate::views::Strided {
+                src: out,
+                base: [0, 0],
+                strides: vec![[0, qs[1] * m * dv], [0, m * dv], [0, dv], [0, 1]],
+            },
+            Shape::new([qs[0], qs[1], m, dv]),
+            DType::F32,
+            device,
+        ))
+    }
+
+    /// Where [`attention_rows`] reads each head's query rows: the first row of each index of
+    /// `batch` and the step from one row to the next.
+    struct PlacedRows {
+        origins: Vec<[usize; 2]>,
+        step: [usize; 2],
+    }
+
+    /// `query` (`[b, heads, m, d]`, F32) as rows of its buffer read where they lie, and its view,
+    /// where the context can be laid out as the queries are (`d == dv`): each row whole tiles of
+    /// columns at any row, and the rows covering the buffer once, so the context written there
+    /// is a whole matrix of the buffer's shape with no element left unwritten and no two heads'
+    /// rows on one place (no batch dimension broadcast). `None` otherwise: the heads' blocks are
+    /// then made plain and stacked (`batched_plan`).
+    fn placed_rows(
+        query: &TtTensor,
+        batch: &[usize],
+        [m, d]: [usize; 2],
+        dv: usize,
+    ) -> Option<(crate::views::Strided, PlacedRows)> {
+        let shape = query.shape().to_vec();
+        if d != dv || !query.is_stored_f32() || shape.len() != 4 || batch.len() != 2 {
+            return None;
+        }
+        let v = query.as_strided()?;
+        if v.strides[3] != [0, 1] || (0..2).any(|k| shape[k] != batch[k]) {
+            return None;
+        }
+        let [rows, cols] = [v.src.buffer.rows, v.src.buffer.cols];
+        let step = if m == 1 { [1, 0] } else { v.strides[2] };
+        let origins: Vec<[usize; 2]> = (0..batch[0] * batch[1])
+            .map(|flat| {
+                let [b0, b1] = [flat / batch[1], flat % batch[1]];
+                [
+                    v.base[0] + b0 * v.strides[0][0] + b1 * v.strides[1][0],
+                    v.base[1] + b0 * v.strides[0][1] + b1 * v.strides[1][1],
+                ]
+            })
+            .collect();
+        let mut at: Vec<[usize; 2]> = origins
+            .iter()
+            .flat_map(|o| (0..m).map(move |r| [o[0] + r * step[0], o[1] + r * step[1]]))
+            .collect();
+        at.sort_unstable();
+        let whole = at.len() * d == rows * cols
+            && at
+                .iter()
+                .all(|&[r, c]| r < rows && c % 32 == 0 && c + d <= cols)
+            && at
+                .windows(2)
+                .all(|w| w[0][0] != w[1][0] || w[0][1] + d <= w[1][1]);
+        whole.then_some((v, PlacedRows { origins, step }))
+    }
+
     /// `softmax(scale scores, masked)` over the last dimension as one op
     /// (`Session::softmax_rows`): bit for bit the scale and mask (`SCALE_MASK_FILL`), the clamped
     /// maximum, `SUB_EXP`, the clamped sum and `DIV` the composition runs, with the scores read
@@ -4771,8 +5868,9 @@ pub mod module {
     /// scores and a `Bool` mask, whole tiles, SFPU element-wise ops (not the matrix mode).
     fn softmax_rows(scores: &TtTensor, mask: &TtTensor, scale: f64) -> Option<TtTensor> {
         let device = scores.device;
-        let when = SOFTMAX_ROWS.load(std::sync::atomic::Ordering::Relaxed);
-        if when == SOFTMAX_ROWS_OFF
+        let when =
+            SoftmaxRows::from_stored(SOFTMAX_ROWS.load(std::sync::atomic::Ordering::Relaxed));
+        if when == SoftmaxRows::Off
             || !scores.is_storable()
             || !mask.is_storable()
             || scores.elem() != Some(Elem::F32)
@@ -4800,7 +5898,7 @@ pub mod module {
         }
         // Auto: only where the composition's clamped reductions would not run as one pass.
         let clamp = (kind_sfpu::CLAMP_MIN, (-f32::MAX).to_bits());
-        if when == SOFTMAX_ROWS_AUTO
+        if when == SoftmaxRows::Auto
             && tt_kernels::tensor::reduce_then_fits(
                 tt_kernels::sfpu::reduce::ReduceOp::Max,
                 tt_kernels::sfpu::reduce::Axis::Cols,
@@ -5046,7 +6144,7 @@ pub mod activation {
     /// backend's ops, so on a device-resident matrix every step runs on the
     /// device; unsupported inputs fail with metadata.
     pub fn softmax(tensor: FloatTensor<TtBackend>, dim: usize) -> FloatTensor<TtBackend> {
-        match device_softmax(&tensor, dim, false, false) {
+        match device_softmax(&tensor, dim, SoftmaxKind::Plain) {
             Some(t) => t,
             None => fail("softmax", format_args!("tensor=({})", context(&tensor))),
         }
@@ -5055,7 +6153,7 @@ pub mod activation {
     /// Burn's own composition (`ActivationOps::log_softmax`'s default: the
     /// max-shifted log-sum-exp), on the device; unsupported inputs fail.
     pub fn log_softmax(tensor: FloatTensor<TtBackend>, dim: usize) -> FloatTensor<TtBackend> {
-        match device_softmax(&tensor, dim, true, false) {
+        match device_softmax(&tensor, dim, SoftmaxKind::Log) {
             Some(t) => t,
             None => fail("log_softmax", format_args!("tensor=({})", context(&tensor))),
         }
@@ -5064,14 +6162,35 @@ pub mod activation {
     /// Burn's own composition (`ActivationOps::softmin`'s default: the
     /// softmax of `-x`), on the device -- the negation exact; unsupported inputs fail.
     pub fn softmin(tensor: FloatTensor<TtBackend>, dim: usize) -> FloatTensor<TtBackend> {
-        match device_softmax(&tensor, dim, false, true) {
+        match device_softmax(&tensor, dim, SoftmaxKind::Softmin) {
             Some(t) => t,
             None => fail("softmin", format_args!("tensor=({})", context(&tensor))),
         }
     }
 
-    /// Softmax (or log-softmax) of `t` along `dim` -- of its negation where
-    /// `negate` (softmin) -- every step on the device.
+    /// Which of the three softmax compositions [`device_softmax`] runs: the
+    /// plain softmax, the log-softmax (max-shifted log-sum-exp), or the
+    /// softmin (the softmax of the negation).
+    #[derive(Copy, Clone, Debug)]
+    enum SoftmaxKind {
+        Plain,
+        Log,
+        Softmin,
+    }
+
+    impl SoftmaxKind {
+        /// The `(log, negate)` pair the composition's steps take.
+        fn flags(self) -> (bool, bool) {
+            match self {
+                Self::Plain => (false, false),
+                Self::Log => (true, false),
+                Self::Softmin => (false, true),
+            }
+        }
+    }
+
+    /// Softmax (or log-softmax) of `t` along `dim` -- or the softmin, the
+    /// softmax of its negation -- every step on the device.
     ///
     /// A plain resident matrix goes straight to [`device_softmax_matrix`]. Any
     /// other float tensor on the device -- another rank (an attention score
@@ -5082,9 +6201,9 @@ pub mod activation {
     /// backend's own device op (a view where the strides allow it, else a
     /// native copy), so nothing visits the host. `None` for what the matrix
     /// path refuses: another dtype, an empty tensor, a device without GDDR.
-    fn device_softmax(t: &TtTensor, dim: usize, log: bool, negate: bool) -> Option<TtTensor> {
+    fn device_softmax(t: &TtTensor, dim: usize, kind: SoftmaxKind) -> Option<TtTensor> {
         if resident_matrix(t) && dim <= 1 {
-            return device_softmax_matrix(t, dim, log, negate);
+            return device_softmax_matrix(t, dim, kind);
         }
         let shape = t.shape().to_vec();
         let rank = shape.len();
@@ -5118,7 +6237,7 @@ pub mod activation {
         } else {
             matrix
         };
-        let out = device_softmax_matrix(&matrix, 1, log, negate)?;
+        let out = device_softmax_matrix(&matrix, 1, kind)?;
         let out = float::float_reshape(out, burn_backend::Shape::from(moved_shape));
         Some(if dim == last {
             out
@@ -5130,18 +6249,14 @@ pub mod activation {
     /// [`device_softmax`] of a plain resident rank-2 matrix along its own
     /// `dim` (0 or 1): decided once, on the whole input, so the small per-row
     /// statistics in the middle stay on the device too.
-    fn device_softmax_matrix(
-        t: &TtTensor,
-        dim: usize,
-        log: bool,
-        negate: bool,
-    ) -> Option<TtTensor> {
+    fn device_softmax_matrix(t: &TtTensor, dim: usize, kind: SoftmaxKind) -> Option<TtTensor> {
         use super::float::device_reduce_ungated as reduce;
         use tt_kernels::sfpu::ops::kind_sfpu;
         use tt_kernels::sfpu::reduce::ReduceOp;
         if !resident_matrix(t) || dim > 1 {
             return None;
         }
+        let (log, negate) = kind.flags();
         let neg;
         let t = if negate {
             neg = device_eltwise_ungated(kind_sfpu::NEG, 0.0, t, None)?;
@@ -6384,5 +7499,21 @@ pub mod transaction {
             }
             Ok(data)
         }
+    }
+}
+
+#[cfg(test)]
+mod softmax_rows_tests {
+    use super::SoftmaxRows;
+
+    #[test]
+    fn softmax_rows_stored_values_keep_the_env_contract() {
+        assert_eq!(SoftmaxRows::Off as u8, 0);
+        assert_eq!(SoftmaxRows::On as u8, 1);
+        assert_eq!(SoftmaxRows::Auto as u8, 2);
+        assert_eq!(SoftmaxRows::from_stored(0), SoftmaxRows::Off);
+        assert_eq!(SoftmaxRows::from_stored(1), SoftmaxRows::On);
+        assert_eq!(SoftmaxRows::from_stored(2), SoftmaxRows::Auto);
+        assert_eq!(SoftmaxRows::from_stored(u8::MAX), SoftmaxRows::Auto);
     }
 }

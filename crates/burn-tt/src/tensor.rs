@@ -234,6 +234,52 @@ impl TtTensor {
         }
     }
 
+    /// This tensor's GDDR image when it is stored BFP, `None` otherwise.
+    pub fn bfp_image(&self) -> Result<Option<tt_kernels::bfp::BfpImage>, crate::TtError> {
+        if !matches!(
+            self.storage_format(),
+            crate::storage::StorageFormat::Bfp8
+                | crate::storage::StorageFormat::Bfp4
+                | crate::storage::StorageFormat::Bfp2
+        ) {
+            return Ok(None);
+        }
+        let id = self.to_dram().buffer.id;
+        crate::server::download_bfp_image(self.device, id).map(Some)
+    }
+
+    /// A logical F32 matrix whose storage is `image`, the bytes left as they were packed.
+    pub fn from_bfp_image(
+        device: TtDevice,
+        image: tt_kernels::bfp::BfpImage,
+    ) -> Result<Self, crate::TtError> {
+        let storage = match image.format {
+            tt_kernels::bfp::BfpFormat::Bfp8 => crate::storage::StorageFormat::Bfp8,
+            tt_kernels::bfp::BfpFormat::Bfp4 => crate::storage::StorageFormat::Bfp4,
+            tt_kernels::bfp::BfpFormat::Bfp2 => crate::storage::StorageFormat::Bfp2,
+        };
+        let (rows, cols) = (image.rows, image.cols);
+        let (id, _) = crate::server::upload_bfp_image(device, image)?;
+        Ok(Self::on_device(
+            DramRef {
+                buffer: Arc::new(Buffer {
+                    id,
+                    device,
+                    rows,
+                    cols,
+                    parent: None,
+                    storage,
+                    plain: Default::default(),
+                }),
+                transposed: false,
+                generation: 0,
+            },
+            Shape::new([rows, cols]),
+            DType::F32,
+            device,
+        ))
+    }
+
     /// An F32 tensor of `shape` that is the view `v` of a device buffer: a
     /// plain device tensor if the view is one, else a strided view
     /// materialised when an op needs it as a matrix.
@@ -253,6 +299,52 @@ impl TtTensor {
             }),
             device,
         }
+    }
+
+    /// A tensor of `shape` and `dtype` on `device` whose data is not there yet: a collective's
+    /// result handed out before the collective completes ([`crate::distributed`]). It has
+    /// neither a host nor a device copy until [`TtTensor::fulfil`] gives it one; reading it
+    /// before then panics.
+    #[cfg(feature = "distributed")]
+    pub(crate) fn pending(shape: Shape, dtype: DType, device: TtDevice) -> Self {
+        crate::report::made(true);
+        TtTensor {
+            cell: Arc::new(Cell {
+                host: OnceLock::new(),
+                dram: Arc::new(OnceLock::new()),
+                strided: None,
+                shape,
+                dtype,
+                derived: Default::default(),
+            }),
+            device,
+        }
+    }
+
+    /// Give a [`TtTensor::pending`] tensor `from`'s device copy: every clone of it, wherever
+    /// it was stored, now reads `from`'s data. `from` must have its shape, dtype and device.
+    #[cfg(feature = "distributed")]
+    pub(crate) fn fulfil(&self, from: &TtTensor) -> Result<(), TtError> {
+        if from.device != self.device
+            || from.cell.shape != self.cell.shape
+            || from.cell.dtype != self.cell.dtype
+        {
+            return Err(TtError::Device(format!(
+                "a collective's result ({:?} {:?} on {}) does not fit its pending tensor \
+                 ({:?} {:?} on {})",
+                from.cell.shape.to_vec(),
+                from.cell.dtype,
+                from.device,
+                self.cell.shape.to_vec(),
+                self.cell.dtype,
+                self.device
+            )));
+        }
+        let dram = from.to_dram().clone();
+        self.cell
+            .dram
+            .set(dram)
+            .map_err(|_| TtError::Device("a pending tensor was fulfilled twice".into()))
     }
 
     /// The tensor `make` derives from this one, made once and kept beside it
@@ -633,6 +725,40 @@ impl TtTensor {
                     stored_dims(&self.cell.shape.to_vec()).expect("callers check the rank");
                 if let Some(v) = &self.cell.strided {
                     v.src.current();
+                    // A view of block-float tiles is made plain from its source decoded: the
+                    // moves and repacks below copy FP32 words.
+                    let decoded;
+                    let v = if v.src.buffer.storage != crate::storage::StorageFormat::F32
+                        && v.src.buffer.storage != crate::storage::StorageFormat::Bf16
+                    {
+                        let src = &v.src.buffer;
+                        let (id, dims) = server::cast_bfp(
+                            self.device,
+                            src.id,
+                            [src.rows, src.cols],
+                            None,
+                            false,
+                        );
+                        decoded = Strided {
+                            src: DramRef {
+                                buffer: Arc::new(Buffer {
+                                    id,
+                                    device: self.device,
+                                    rows: dims[0],
+                                    cols: dims[1],
+                                    parent: None,
+                                    storage: crate::storage::StorageFormat::F32,
+                                    plain: Default::default(),
+                                }),
+                                transposed: v.src.transposed,
+                                generation: 0,
+                            },
+                            ..v.clone()
+                        };
+                        &decoded
+                    } else {
+                        v
+                    };
                     let shape = self.cell.shape.to_vec();
                     if let Some(moves) = v.tile_moves(&shape, &shape) {
                         let (id, dims) =

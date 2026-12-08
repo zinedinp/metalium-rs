@@ -1519,6 +1519,10 @@ From decode-to-bandwidth.md Phase 10 (F27), `silicon_bench_memory::gddr_readers_
   tile-sized plain reads ~4% (8 a channel 428.6 -> 411.6 GB/s at cap 8, against HEAD's `profile` image the same session,
   `1793140610`, `1793138241`); counting each request's bytes in a `.local` word costs ~1%. Keep profiling work out of
   the loop and in cold functions ([log](performance-log.md#the-cards-gddr-reads-over-a-decode-step-2026-10-27-card-0)).
+- **B's per-record work is paid once a tile row at decode** (2026-11-28): a decode product's gather records are one or
+  two tiles long, so a 120-byte table looked up and copied out of L1 every record (B's L0 data cache is 64 bytes) cost
+  Inkling 2 Mini 0.4 ms a step that the per-tile reads it served had saved; made once in `.local` and read in place, the
+  step was back to its time before ([log](performance-log.md#bs-read-table-read-in-place-the-merges-04-ms-back-2026-11-28-card-1)).
 - **Past ~32 requests in flight a channel the card reads less** (`fast-reads`, 2026-10-28): 8 readers a channel at
   16 KiB, 500-506 GB/s at 8-24 a channel, 467 at 64, 452 at 128; by count, not bytes. **Reading across the chip costs
   ~15 GB/s more:** 120 tiles each on its own half's channels hold ~505 while every tile reads, on all eight ~485-490. With
@@ -1569,6 +1573,13 @@ From decode-to-bandwidth.md Phase 10 (F27), `silicon_bench_memory::gddr_readers_
   they took 113-154, and the product is ~20 us faster a layer; at 1 every unit is too slow. Latency-bound reads (few
   tiles a unit, few units) lose ~3% at 2, so only a weight stream's reads use it (`record::GATHER_STREAM`,
   `dm::STREAM_CAP`, default 2; [log](performance-log.md#the-weight-stream-metered-what-is-read-ahead-the-prefetchs-wait-and-each-units-own-time-2026-10-22-card-0)).
+- **The same order holds for the batched decode attention, and evening it does not pay there** (2026-11-24, card 0,
+  [log](performance-log.md#w3-attentions-read-rate-metered-the-mask-read-once-a-unit-2026-11-24-card-0)).
+  - With every unit reading its keys and values at once (120 units, tile requests at cap 8), a unit's issue time
+    falls with its translated row: 408 us at y = 2 to 194 at y = 11. It is flat by column (286-301) and by the
+    channel a unit reads most (284-299).
+  - A lower cap evens them (reads alone 457 -> 416 us at cap 2), but the whole op is no faster (480.6 -> 495.2). Its
+    units alternate reads and kernels, other units read meanwhile, and a lower cap only slows a unit's own reads.
 
 ## A credit between tiles: a NoC atomic after the mover's requests (2026-10-28, ttsim and cards 0 and 1)
 
@@ -1692,6 +1703,47 @@ the arena it plans in (`l1::arena`) only through the choices sized from it, and 
   run recorded the packed layout's need (684,352), not the probe's (938,112). `plan_in` now notes its floor on every
   call, without its probes (`matmul::plan_floor`).
 
+## At `K` = 2304 a region at `DATA`'s top leaves no room; the trace arena does (2026-11-27, card 1)
+
+`docs/plans/residency-region.md`. Inkling 2 Mini (hidden 2304, `kt` = 72):
+- **Its `K`-whole products leave 10,624 bytes,** not the 1.7B's 110,464: a block of 2 columns stands while the arena
+  ends at or above `DATA.base + 4160 ((kt + 1)(nc + 1) - 1)` = 1,037,952 (the probe charges `A` unpacked; the kernel runs
+  it packed, ~751 KB). Their pipelined plans' floor is `DATA.end` itself, and `pipelining_pays` notes both stagings'
+  floors, so 768 captured products need the whole arena. The embedding cast's and the head's soft cap's chunks are
+  sized from the arena too (1,152 and 51,072 bytes short). `residency::cap` is 0.
+- **A region at `DATA`'s top narrows them** (`TT_RESIDENCY_REGION`): 16 KiB 144.92 ms, 32 KiB 142.95, 64 KiB 140.08,
+  96 KiB 139.56, against 143.12 with none: past 32 KiB the residents outweigh the narrower blocks.
+- **The trace arena (P3) puts the region above `DATA`** and narrows nothing: 139.0 ms, ABBA against 143.1, with P3's
+  `B` rings past `DATA` or kept in it alike. Since this note a region with too little room at `DATA`'s top goes there
+  (`Session::plan_of`); the 1.7B and Qwen3.5-4B, with room, keep theirs at `DATA`'s top.
+- **A traced 1.7B's 128-token first token spreads 27.1-28.3 ms from process to process** with the programs a
+  generation restores from GDDR (1.2-2.2 MB): compare prefill across several processes, not one.
+
+## A routed BFP4 product is bound by its units' compute and its op's fixed costs (2026-11-27, card 1)
+
+`docs/plans/inkling-speed.md` phase 2. Inkling 2 Mini's routed expert products (`[1, 2304] @ 8 x [2304, 1152]`,
+BFP4, 96 units, `TT_PROFILE_DETAIL=full`, `1795802009`):
+- **While they read, they read at the card's rate** (~550 GB/s of issued reads), but each takes ~52 us for 13.3 MB:
+  on unit 0 its two indexed gathers take 11 us, then it waits 9.6 us for the kernel to free slots and 7.4 us for its
+  output, then 17 us at the barrier for the slowest unit (units' work ~20 to ~33 us an op).
+- **The math role pushes at ~185 cycles a word** for ~25 us of a slowest unit's ~33: it waits on the engine. A unit
+  unpacks and multiplies ~5 GB/s of BFP4 weights; 96 such units are the card's read rate, so more units cannot help a
+  product whose columns they do not divide (288 column tiles: 3 a unit at 96, and still 3 on the slowest at 120).
+- **Two products' jobs in one op break planned residency.** With `gate`'s and `up`'s jobs queued as one op (no
+  barrier between them), the toy model's residency-planned trace read stale data (logits off by up to 2.19, the
+  failing prompt changing from run to run); with `TT_RESIDENCY=0` it matched its eager schedule. An op's jobs on a
+  unit are, to the plan, one op: what it places in L1 and the barriers it prunes assume the op's reads all precede
+  its writes. Keep such products separate ops until residency models them.
+
+## A profiled run is the ops between two barriers, classed by its first op (2026-11-27, card 1)
+
+The profile mode stamps what runs between barriers: where barrier pruning (`barriers.rs`) drops a barrier, the ops on
+either side are one entry, labelled with their labels joined by ` + ` (`float_matmul + float_tanh + float_matmul + ...`).
+A table that classes an entry by its first label moves the joined ops' time into that class. Residency's dropped writes
+remove dependencies, so barriers go and runs regroup: on Inkling the products' classes gained 6.3 ms and the activation
+chain's lost 7.9 with residency on, while a product alone took what it took (24.0 against 24.4 us a run, a routed one
+67.9 against 67.7). Compare a change by the runs whose grouping held, or by the step's total.
+
 ## Trace sections: 64-byte alignment, not 32 (2026-10-15, ttsim and cards 0 and 1)
 
 - **What the code checks:** a `PAIR_CALL` entry's decode checks only that each section's offset is a multiple of
@@ -1811,6 +1863,61 @@ BF16 result's ties-even rounding is the SFPU quantize's alone (`bf16::quantize_c
 first, so the pack then moves exact bits. Without it 22-36% of the corpus's results changed (36 of 300 to 2,444
 of 6,700 per op). Not the rounding packer (`Round_10b_mant` and kin), which is unused.
 
+## RISCV NC's L1-to-L1 writes cost a request each; a row's multicast is two (2026-11-26, card 0)
+
+`silicon_probe_multicast_rate` (`Session::probe_multicast`, run `1795721120`, `1795721315`): unit 0 of a 10x12
+rectangle of the grid writes a 128 KiB strip from its `DATA` to other units' through NC (NoC #1), host-timed as the
+difference of two repeat counts, every receiver's copy checked.
+- **A request costs ~0.47 us, whatever its size up to 16 KiB** (`MAX_REQUEST_BYTES`): to one unit 15.3 / 7.6 / 3.8 us
+  a strip in 4 / 8 / 16 KiB requests, unicast or multicast alike; one NC stream tops out near ~34 GB/s.
+- **A multicast's request costs by its rectangles:** down a grid column (9 receivers, `y` contiguous, one rectangle)
+  0.65 us a 16 KiB request, 25 GB/s a receiver (227 delivered); along a grid row (11 receivers) 1.2 us, 13.7 GB/s.
+  A 12-column rectangle spans `x` 1-14 around Blackhole's non-Tensix columns, so a row's receivers are two rectangles
+  (`residency::rectangles` splits at every gap in `x`; a multicast may not cover the gap) and each piece two requests.
+  Which end of the row or column sends does not matter (row 9.55 / 9.60 us a strip, column 5.04 / 5.15).
+- **Settling a strip's acknowledgements once, not a request at a time,** saves ~40% (row 9.6 against 16.2 us a strip):
+  the form a product's sender uses (`dm::MCAST_RUN_ACKS`).
+
+## A model near the card's capacity: GDDR, the program cache and a capture (2026-11-25, card 1)
+
+What Inkling 2 Mini (26.4B parameters, 128 experts a layer, computed dense) met loading and tracing
+on one p150a ([inkling-2-mini.md](../plans/inkling-2-mini.md)); none of it is a hardware limit, all of it
+binds the next model this size:
+
+- **A stored matrix passes through GDDR as F32 first** (`with_storage` packs on the card), and a
+  channel's free space fragments around what was freed: after a layer's 1.36 GB F32 temporaries and
+  the non-expert weights' conversions, a channel had 668 MB free in runs of at most 125 MB, and the
+  next F32 matrix (170 MB a channel) found no run. Storing the large matrices first, each the same
+  size (the next temporary fits the hole the last left), in smaller pieces (340 MB, not 1.36 GB),
+  and uploading BF16 tables as BF16 (never F32) made the BFP4 model fit. A BF16 table took F32-sized
+  slots here (`[201024, 2304]`: 56,538 slots a channel at ~4.1 KB). Packing on the host would avoid
+  the F32 pass altogether.
+- **A trace's programs must fit a unit's program cache whole** (245,760 bytes), and a product's
+  programs grow with its width: one `[1, 2304] @ [2304, 147456]` product a layer filled it in two
+  layers (244 KB). Products of one shape share their programs across layers: chunks of 32 experts
+  fit the whole 24-layer model's step and chunk traces.
+- **A capture holds every intermediate until it ends** unless capture reuse is on
+  (`burn_tt::set_capture_reuse`), and a one-row decode tensor is whole 32-row tiles: a `[1, 36864]`
+  activation is 4.7 MB. A ~6,600-op step filled GDDR by its 301st op without reuse; with it the
+  step and an 8-row chunk trace hold 8.6 GB.
+- **A lazily initialised `Param` is never made on the card if its shape is read with
+  `lazy_shape()`**: reading `val().dims()` made a 1.85 GB random tensor that the checkpoint's then
+  replaced, and its hole fragmented the channels.
+- **Planned L1 residency's planner does not scale to a 17,000-op capture** (host-side, 2026-11-26,
+  `docs/completed-plans/sparse-moe.md`). The toy Inkling's decode capture has ~16,800 tensors; once every op
+  in it could be planned (the router's sort, which takes no residency, replaced by the top-k op),
+  `residency::Plan::make_inner` met 11,075 tensor classes needing a 258 KB region against a 98 KB
+  budget, and leaves one class out at a time, each time re-running the first fit (`assign`, ~160 ms
+  at that size, quadratic in the classes): minutes a capture, ~4 a plan, several plans a build. A
+  traced build that took 2-4 s with residency off timed out at 300 s with it on. The Inkling gates
+  turned residency off for their captures (`step278_inkling::traces_on`), which is what the model had
+  while its router sorted (a capture with an op that planned no L1 layout, the sort's, is not planned). Unexplained trace builds of other large captures (Qwen3.5's 644-1,487 s,
+  roadmap) are worth checking against this. **Fixed** (`docs/plans/residency-scaling.md`, 2026-11-26): the
+  leaving-out order sorted once, a live-bytes lower bound skipping the fits that cannot fit, a bucketed first
+  fit; the same plans. The toy capture plans in 0.21 s (675.8 s before); Qwen3.5-4B's build was 767 s of
+  planning in 905 s, now 3.2 s in 140 s. Inkling's captures are planned again, by default: 143.2 ms a step
+  against 146.2 without (card 1).
+
 ## Handling silicon runs
 
 Rules that held through the Phase 10 close-out; follow them for any new probe.
@@ -1826,6 +1933,15 @@ Rules that held through the Phase 10 close-out; follow them for any new probe.
   until the next session reset.
 - **Do not wait on a process with `until ! pgrep -f <pattern>`.** The loop's own command line matches
   the pattern, so it never ends and leaks shells; wait on the run's log or exit status instead.
+- **A run killed during a traced build wedges the cards' uploads until a reset** (2026-12-04, cards 0 and 1).
+  `SIGTERM` to `silicon_tp_inkling::probe_context_capacity_on_two_cards` (Inkling 2 Mini over both cards,
+  mid-capture) left card 0 refusing every host DMA upload in later processes: the 1.7B's load
+  (`upload [2048, 8192] on tt:0: descriptor 1 did not finish (last finished: 0)`) and
+  `step19_eltwise::a_denormal_result_is_flushed` alike (`queued list 1, host dma upload, on tile (3, 4) ...
+  descriptor 1 did not finish`). Session bring-up did not clear it; `tt-smi -r 0000:01:00.0 0000:02:00.0`
+  (`~/.tenstorrent-venv/bin/tt-smi`) did, and `step19_eltwise` passed 6 of 6 at once. Let a long run end, or
+  bound it with `--timeout-secs`; after killing one, reset the cards it opened before the next run. Do not
+  `pkill -f` a pattern from a shell whose own command line contains it: it kills that shell.
 - **A worktree needs `vendor/`.** It is git-ignored, so copy it from the main checkout before building
   there (`cargo xtask fetch-ttsim`/`fetch-spec` also work).
 
@@ -1886,3 +2002,114 @@ hang after "Opening subset of mmio devices" (the first attempt, killed by its 50
   "transfer 206 was not acknowledged (last acknowledged: 205)" (`1794522227`); every `--device all` rerun then failed
   at "transfer 1". `tt-smi -r 0000:01:00.0 0000:02:00.0`, and step147 passed 6 of 6 with the same build. The link can
   drop with no tt-metal involved; the remedy is the same.
+
+## E1 starting card-to-card transfers itself (2026-11-29, cards 0 and 1)
+
+The E1 image's queue mode (`tt_isa::eth::mover::queue`, `docs/plans/tensor-parallelism.md` T1), runs `1795960778` and
+`1795960810`:
+
+- **E1 reads a Tensix credit word over the NoC** (16 bytes into its own L1, then a `fence` before reading it), polling
+  it once a loop pass while its queue is loaded, and **adds to another tile's credit word by NoC atomic increment**
+  (response-marked, waited for before the acknowledgement goes): both worked on silicon, ~1 us more an exchange round
+  than a hop with E1's own doorbell. Over 100,000 transfers ran with them in the passing processes.
+- **Several NoC requests in flight from E1** (a 64 KiB transfer: four 16 KiB reads, then one wait; four writes on the
+  far side): worked. Vectored transfers (many pieces, a wait every 64 requests) are not yet run on silicon.
+- **E1 is store and forward: ~22 GB/s a byte** for Tensix -> Tensix (20.5 GB/s GDDR -> GDDR), the NoC-in, wire and
+  NoC-out stages in series, against the wire's 48-51.
+- **Never write, from the host, a word that an E1 or a mover adds to while an addition may be in flight.** A posted
+  write lands whenever it lands and overwrites any atomic add before it: `silicon_bench_eth_hop`'s `exchange` set
+  card 1's credit word to 1 just after ringing card 0, card 0's first half (one hop, ~1.4 us) added to it first in
+  one process of four, and the chain stopped one round short (run `1795962449`; ttsim negative control
+  `step290_eth_queue::a_host_write_after_an_arrival_loses_it_and_stops_the_chain`). Set such words before anything
+  can add to them, fenced, and never again; `Mover::load_queue` accepts a doorbell already rung.
+- **Lost additions and a hung E1, open** (`docs/plans/tensor-parallelism.md`, "E1 hangs and lost additions"). With the
+  host race fixed, an acknowledged NoC atomic addition from E1 to a Tensix credit word still went uncounted, mid-run
+  (`1795962800`, the first process, 8 KiB; `1795960810`, 64 KiB), and an E1 stopped in its receive with its heartbeat
+  frozen and no error (`1795962852`, two links each carrying 64 KiB halves into the same two Tensix tiles; no atomics
+  there). Each time two Ethernet tiles of one chip were issuing NoC requests at once; the serialized ping-pongs never
+  failed. Ethernet cores give no `pc`: the E1 image keeps a breadcrumb (`queue::PHASE`), bounds every NoC wait
+  (`error::NOC`) and checks each signal's returned old value; `Mover::niu` reads the tile's NIU from outside.
+  **After an E1 hangs, reset both cards before other Ethernet use:** a request that never completed may hold the NIU's
+  counter, which a restarted E1 inherits. A test whose child panics leaves `Mover`'s E1s running (a `Mover` owns no
+  device): the next `Mover::start` parks and restarts each, and the benches now park every E1 before they panic;
+  `Mesh` parks its E1s on drop.
+- **E1 must not use NoC #0 on Blackhole: confirmed 2026-11-29** (tt-metal's rule, `active_erisc.cc:239-244`,
+  `erisc_datamover_builder.hpp:250-253`; [tt-metal-ethernet-review.md](tt-metal-ethernet-review.md) H1;
+  `silicon_probe_eth_hang`, cards 0 and 1):
+  - **Base firmware uses NoC #0 all the time** (`1795964913`, after a reset): with E1 parked and with it idle, NIU #0's
+    counters moved on every Ethernet tile of both cards (counters 2-5 and 14 up 120 over 3 s, in 15 of 16 samples);
+    NIU #1's never moved.
+  - **On NoC #0, E1 broke** (`1795965023`, `-26`, `-29`: 3 of 3 runs of `two_links_shared_tiles_noc0`, 4 KiB, ~8,700
+    transfers in): card 0's X 13 end stopped with `error::NOC` in phase `LANDED` (6), one request still outstanding on
+    NIU #0's transaction ID 1 forever (`noc_stuck` 1, `outstanding[1]` 1), the initiator idle, the link healthy. A
+    request E1 issued on NoC #0 never completed. The earlier lost atomic additions and the frozen E1 are this.
+  - **On NoC #1, clean:** 40 of 40 processes back to back (`1795965201`-`1795965347`, the same two-link shared-tile
+    stress and the exchange through Tensix credit words), no error, no receiver anomaly.
+  - **And NoC #0 took a link down:** in `1795965092`, after `one_link_noc0` on the second process, card 0's X 3 read
+    `rx_link_up` 0 with its whole live-status block zeroed (base firmware's state gone), and X 3 stayed down through
+    ten more processes until `tt-smi -r`. Consistent with our requests garbling base firmware's own on the shared NIU.
+  - **So:** every E1 user starts on NoC #1 (`Mover::start`, `Mesh::new`, the Phase 8 `shard::Fabric` and
+    `Topology::Cards` through them); `Mover::start_on(.., Niu::Noc0)` is refused on silicon by name, and only the
+    probe's `_noc0` negative controls reach it (`Mover::start_noc0_negative_control`). Reset both cards after one.
+    Base firmware stays: it owns link training and retraining, and tt-metal never replaces it.
+  - **NoC #1 costs a hop nothing here:** `one_link_noc0` and `one_link_noc1` 2.97 / 2.96 us a round trip at 4 KiB, 8.49
+    both at 64 KiB (`1795965092`).
+- **Our cards' firmware (roadmap F18, 2026-11-29, both cards the same):** Ethernet 1.12.2 (ARC tag 24 `0x10c02` and every
+  link tile's boot-results `eth_fw_ver`, `major << 16 | minor << 8 | patch`, agree), so tt-metal's two-ERISC mode
+  (>= 1.7.0) is open to us; flash bundle 19.14.0 (tag 28 `0x130e0000`, `major << 24 | minor << 16`), DM app 0.30.0
+  (tag 26 `0x1e0000`), CM 0.36.0 (tag 29 `0x240000`). The probes print them on their conditions line.
+- **`link_flap_count` in base firmware's live status is not a fault signal as far as we can tell:** it counts from
+  boot (a reset took it from ~10,000 to ~200), rises while idle and under traffic, on either NoC, at rates that differ by
+  link (+3 to +11 a test), with `rx_link_up` 1 and no retrain throughout; nothing in tt-metal reads it. Retrains,
+  uncorrected codewords, TXQ2 resends and RXQ2 drops stayed 0 in every run.
+- **A link can be down when a test starts** (base firmware's, after a fault): Ethernet tests now wait up to 10 s for
+  both links (`tt_tests::bench::wait_for_links`) and then say to reset the cards, instead of failing their setup.
+- **No `pc` for Ethernet cores, and ttsim does not model their NIU counters:** a host read of an Ethernet tile's
+  `NIU_BASE + 0x20C` or `+ 0x210` ends a ttsim process (divergence row 106); on silicon the host reads them.
+
+## A Tensix writes an Ethernet tile's L1 on NoC #1 (2026-11-29, card 0)
+
+Z0 (d) of `docs/proposals/zero-copy.md`, gate `step297_eth_push` (runs `1795971933`, `-934`, `-936`, 6 of 6).
+- **An Ethernet tile's name on NoC #1 is its translated coordinate, `(20 + rank, 25)`**, `rank` its place among the
+  enabled endpoints in index order (`EthTile::translated`): both NIUs' `NOC_ID_LOGICAL` read it on every enabled tile
+  of card 0, as the documented `Y = 25` diagram (which is our cards' harvest, E5 and E8) shows. The raw row-1
+  coordinate is NoC #0's only: `Y < 2` keeps raw `X`, which runs the other way on NoC #1. A harvested endpoint has no
+  translated coordinate and cannot be named (`Ethernet::tile`).
+- **NC's `WRITE_L1` (64 B-16 KiB, three skews) and `CREDIT` into an enabled Ethernet tile's L1 on NoC #1 land byte for
+  byte**, a bystander tile untouched, no hang. The card's decode admits only the E1 ring's TX slots and doorbell, NC
+  only, NoC #1 only, writes not alternating; each refusal was checked on ttsim before the run, and the 13 raw
+  refusals held on silicon with nothing written.
+
+- **Credits into an Ethernet tile's L1 are safe; the two "hangs" were a bench deadlock (2026-11-29).** Isolated, every
+  stream passed (`credit_probe_*` at `b88c5e5`: 200 credits alone 140 us; 200 x (16-KiB write, credit) 270 us; the same
+  credits into a Tensix word 277 us), E1 live and consuming nothing. The stalls of `1795977270` and `1795977504` were
+  each the first list too long for one enqueue (513 entries: a credit a page) **behind a start gate**: the mover's list
+  ring holds 512 entries, so the host's second chunk waited for the gated first list to finish, which waited for the
+  gate the host opens after enqueueing. **A list held at a gate, with whatever is queued behind it, must fit the
+  mover's 512-entry ring** (`tt_isa::dm::LIST_MAX`); the bench asserts it now.
+
+## Qwen4-35B-A3B on two cards: GDDR, the cache's placement and the distance from burn-flex (2026-12-05, cards 0 and 1)
+
+`silicon_tp_qwen4` ([plan](../plans/qwen4-35b-a3b.md) phase 5):
+- **The setup.** All 40 layers on `Topology::TensorParallel { cards: [0, 1] }`, the routed experts BFP8 and dealt by expert id (`[E0..127, Z]` / `[E128..255, Z]`, `burn_tt::tp::place_experts` as each layer's F32 matrices reach the card), everything else replicated, performance contract, traced, Shapes `(64, [8, 16])`.
+- **GDDR.** `gddr_free_bytes` reads 13.25 GB free after loading (1.66 GB on the fullest channel) and 7.55 GB after tracing (0.84 GB). The plan's budget (~21.5 GB of weights and state a card) holds, with room for longer captures.
+- **Load and build.** Loading takes 394-406 s, because each layer's three F32 expert matrices (1.6 GB) are dequantised from FP8 on the host and pass through the card once. Building the traces takes 458-461 s.
+
+**A KV cache placed by heads is refused at a prompt chunk's attention.**
+- **What failed.** `FixedCache::zeros_in` places a cache by heads on a tensor-parallel device. Qwen4's gated attention (16 query heads over 2 KV heads, folded into a chunk's rows) then holds the context as each card's rows (`Rows`). A later `repack` of that context was refused by name: "buffer … holds each card's rows of attention by head …, not by repack" (`1796430918`, first attempt). A refusal, not a hang.
+- **The fix.** Qwen4 keeps its cache whole on each card (`FixedCache::zeros_whole_in`, `HybridCache::new`'s `whole`) and runs attention replicated, as Inkling does. The cache is 20 KB a token. Four layers on two cards then equal four layers on card 0, bit for bit (`1796430918`'s retry).
+- **Not yet known.** Splitting Qwen4's attention by heads needs the context's copy out of rows a card to be a block copy, not a repack.
+
+**The card is ~0.993 PCC from burn-flex's emulation at 40 layers, under either contract.**
+- **The measurement.** Teacher-forced over the prompt set, mean logit PCC against burn-flex's model holding the same stored values (`Qwen4::emulating`) is:
+  - 0.993082 under the performance contract (`1796434790`);
+  - 0.992340 with the same stored values and the reference contract's arithmetic (`1796436451`).
+
+  Both runs have the same low positions, to four digits: 0.9838 / 0.9839 and 0.9710 / 0.9709. Each run is bit-reproducible.
+- **The per-layer meter** (`step305_qwen4::probe_streams_by_layer_against_the_emulation`, card 0, eager, 24 layers, `1796438444`):
+  - Layer 0 moves the four streams by ~9.5e-4 relative. The n-gram layer (1) and the first attention layer (3) add ~4e-5 each.
+  - The distance then grows in held steps at layers 5, 17-19 and 21-23, reaching 3.5e-2 by layer 24, where the logits' PCC is 0.99963.
+
+  This is the shape of routing near-ties flipping (top 8 of 256 experts, 320 choices a token), not of a wrong layer. With BFP8 weights the two contracts' products apparently agree, so the same ties flip either way.
+- **Exact F32 products cannot be measured at this scale.** `TT_EXACT_MATMUL=1` timed out at 3000 s even with 6 layers on every tile (`1796438824`, `1796441854`), so the exact products' share is unmeasured.
+- **What it means for gates.** A model with many routed choices needs its PCC floor derived from its own reference-arithmetic run (ADR 0006), not carried over from another model: Inkling reaches 0.9994.

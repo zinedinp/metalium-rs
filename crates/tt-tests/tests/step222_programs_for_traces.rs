@@ -1,5 +1,5 @@
 //! The program slots are trace data while a trace runs (`docs/completed-plans/decode-to-bandwidth.md` Phase 8,
-//! "Room for a second job's `B`", P2): a trace's capture plans into `tt_isa::l1::TRACE_ARENA`,
+//! "Room for a second job's `B`", P2): a trace's capture plans into `tensix_isa::l1::TRACE_ARENA`,
 //! which takes in `PROGRAMS`, since a traced kernel runs from the program cache.
 //!
 //! The claims:
@@ -9,9 +9,10 @@
 //!   poisoned before a plan pass and a planned capture of a layer, every poisoned word is intact
 //!   after both, and the replays equal the layer run fresh, bit for bit.
 //! - **A capture in the trace arena replays as the ops run fresh** (P3, `Session::set_trace_arena`):
-//!   its persistent region at the top of the trace arena, above `DATA`, its products' `B` rings
-//!   reaching up to it past `DATA`, a plan pass and a planned capture of the layer replay bit for
-//!   bit as it runs fresh and as the same captures outside the trace arena.
+//!   a region past the room at `DATA`'s top goes to the top of the trace arena, above `DATA`, every
+//!   layout in `DATA`; one the room holds stays at `DATA`'s top; a plan pass and a planned capture
+//!   of the layer replay bit for bit as it runs fresh and as the same captures outside the trace
+//!   arena (`docs/plans/residency-region.md`).
 //! - **After a capture the eager runtime writes its fixed slots again.** A fixed-slot kernel
 //!   (`Session::matmul`) whose programs the runtime last wrote, run again after its slots were
 //!   overwritten and a capture ended, gives its own result bit for bit: the capture made the
@@ -22,9 +23,9 @@
 //! kernel after the capture runs the overwritten words, a shorter program then zeros, which ttsim
 //! refuses (`tensix_decode_and_execute: opcode=0x0`).
 
+use tensix_isa::l1::PROGRAMS;
+use tensix_isa::noc::{Noc0, NocCoord};
 use tt_device::tlb::WindowKind;
-use tt_isa::l1::PROGRAMS;
-use tt_isa::noc::{Noc0, NocCoord};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Eltwise};
@@ -232,7 +233,7 @@ fn captured<T: tt_device::Transport>(
 
 #[test]
 fn a_capture_in_the_trace_arena_replays_as_the_ops_run_fresh() {
-    use tt_isa::l1::{DATA, TRACE_ARENA};
+    use tensix_isa::l1::{DATA, TRACE_ARENA};
     with_session(TileChoice::Count(8), |s| {
         let seeds = [10u64, 20, 21];
         let a = s.upload(&values(2, K), 1, K).unwrap();
@@ -251,7 +252,10 @@ fn a_capture_in_the_trace_arena_replays_as_the_ops_run_fresh() {
         let (outside, base, top) = captured(s, [&x, &a, &gamma, &w], &seeds, "outside");
         assert_eq!(outside, fresh, "outside the trace arena");
         assert!(base < DATA.end && top <= base, "{base:#x} {top:#x}");
+        // A region past the room at `DATA`'s top (the layer's product leaves ~96 KiB) goes above
+        // `DATA`, every layout in it as outside a capture.
         s.set_trace_arena(true);
+        s.set_residency(192 << 10);
         let (inside, base, top) = captured(s, [&x, &a, &gamma, &w], &seeds, "inside");
         assert_eq!(inside, fresh, "in the trace arena");
         assert!(
@@ -259,8 +263,16 @@ fn a_capture_in_the_trace_arena_replays_as_the_ops_run_fresh() {
             "the region at {base:#x}"
         );
         assert!(
-            top > DATA.end && top <= base,
-            "the products' rings reach {top:#x}, the region at {base:#x}"
+            top <= DATA.end,
+            "every layout in `DATA` ({top:#x}), the region at {base:#x}"
+        );
+        // One the room holds stays at `DATA`'s top.
+        s.set_residency(32 << 10);
+        let (room, base, top) = captured(s, [&x, &a, &gamma, &w], &seeds, "with room");
+        assert_eq!(room, fresh, "a region with room at `DATA`'s top");
+        assert!(
+            base == DATA.end - (32 << 10) && top <= base,
+            "the region at {base:#x}, the ops below {top:#x}"
         );
         s.set_trace_arena(false);
         for t in [x, w, gamma, a] {

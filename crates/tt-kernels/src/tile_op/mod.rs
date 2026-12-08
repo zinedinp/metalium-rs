@@ -17,10 +17,10 @@
 
 use std::sync::Arc;
 
-use tt_isa::dm::record::TensorRef;
-use tt_isa::format::TileFormat;
-use tt_isa::frontend::mop::MopConfig;
-use tt_isa::isa::Instruction;
+use tensix_isa::dm::record::TensorRef;
+use tensix_isa::format::TileFormat;
+use tensix_isa::frontend::mop::MopConfig;
+use tensix_isa::isa::Instruction;
 
 use crate::runtime::SemaphoreInit;
 use crate::tensor::{DramAlloc, DramTensor, Elem, Overlap, Result, TensorError, Work};
@@ -41,8 +41,51 @@ pub(crate) use matmul::matmul;
 pub use reduce::reduce;
 pub use sfpu::{cast, eltwise, eltwise_as};
 
+/// Apply a decision of the L2 graph's passes ([`crate::graph::Decision`]). G0 has none to apply.
+fn apply(d: crate::graph::Decision) {
+    match d {
+        #[cfg(test)]
+        crate::graph::Decision::Mark => {}
+    }
+}
+
 #[cfg(test)]
 mod golden;
+
+/// A kernel's role programs and the half of its double-buffered pair ([`kernels_of`]).
+#[cfg(test)]
+pub(crate) type KernelOf = (std::sync::Arc<[Vec<Instruction>; 3]>, Option<u8>);
+
+/// A product's kernels (each one's role programs and half) as a multiset, for tests comparing a
+/// product before and after an operand-reuse pass: ordered by a hash of each one's instruction
+/// words, once a shared program, and compared as the kernels themselves. Ordering by their text
+/// (`{:?}`) held 7.7 GB of it at once on H1's product (15.5 GB a test, both products), which took
+/// CI's runners down (2026-12-05).
+#[cfg(test)]
+pub(crate) fn kernels_of(jobs: &[crate::tensor::Job]) -> Vec<KernelOf> {
+    let mut k: Vec<_> = jobs
+        .iter()
+        .flatten()
+        .filter_map(|s| match s {
+            crate::tensor::Step::Kernel { roles, half, .. } => Some((roles.clone(), *half)),
+            _ => None,
+        })
+        .collect();
+    let mut seen = std::collections::HashMap::new();
+    k.sort_by_cached_key(|(roles, half)| {
+        let at = std::sync::Arc::as_ptr(roles) as *const () as usize;
+        let h = *seen.entry(at).or_insert_with(|| {
+            let mix = |h: u64, w: u64| (h ^ w).wrapping_mul(0x0100_0000_01b3);
+            roles.iter().fold(0xcbf2_9ce4_8422_2325, |h, role| {
+                role.iter().fold(mix(h, role.len() as u64), |h, i| {
+                    mix(h, u64::from(i.word()))
+                })
+            })
+        });
+        (h, *half)
+    });
+    k
+}
 
 /// What a reduction's partial results are carried through (`ReductionContract`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -161,7 +204,7 @@ pub struct Access {
     pub map: TileMap,
     pub elem: Elem,
     /// A ragged last tile row is read only to the rows that hold data, where the mover can
-    /// (`tt_isa::dm::record::gather_rows`); otherwise whole tiles.
+    /// (`tensix_isa::dm::record::gather_rows`); otherwise whole tiles.
     pub live_rows: bool,
 }
 
@@ -328,6 +371,11 @@ pub struct TileOp {
     /// GDDR, the others copy it from a holder's L1 ([`distribute::Shared`], [`reuse`]). `None`:
     /// each unit reads its own.
     pub share: Option<Share>,
+    /// The tensors its operands are blocks of, and what it writes besides its result (a packed
+    /// twin): what the L2 graph's node names ([`crate::graph::OpDesc`]). The result is added
+    /// where it is placed ([`TileOp::build`]); a product's are its caller's to declare.
+    pub reads: Vec<crate::graph::Declared>,
+    pub writes: Vec<crate::graph::Declared>,
 }
 
 /// How an op's units share their reads ([`TileOp::share`]).
@@ -343,6 +391,10 @@ pub struct Share {
     /// Shared by multicast over the units' grid instead of pulled, `(A, B)`
     /// ([`crate::tensor::Reuse::Multicast`], [`multicast`]); `None`: pulled ([`reuse`]).
     pub multicast: Option<(bool, bool)>,
+    /// Pulled with `A` early ([`reuse::pull`]): a holder gathers `A` alone and credits its
+    /// readers before it gathers `B`, and a reader gathers its `B` before it waits for and copies
+    /// `A`. Only where `B` is not shared (a one-tile-row product, `tensor::thin_share`).
+    pub early: bool,
 }
 
 impl TileOp {
@@ -399,19 +451,70 @@ impl TileOp {
     /// The op's work: its result allocated, its items dealt over `units` ([`distribute::deal`])
     /// and each run lowered to a job ([`lower::jobs`]).
     pub fn build(&mut self, alloc: &mut DramAlloc, units: usize, overlap: Overlap) -> Result<Work> {
+        self.build_into(alloc, units, overlap, None)
+    }
+
+    /// [`TileOp::build`] with its result written into `into` where given (a tensor the caller
+    /// holds, or a view of one: [`DramTensor::cols_view`]), of the result's shape and element;
+    /// the work's `out` then names `into`'s slots and owns none of them.
+    pub fn build_into(
+        &mut self,
+        alloc: &mut DramAlloc,
+        units: usize,
+        overlap: Overlap,
+        into: Option<&DramTensor>,
+    ) -> Result<Work> {
         self.check()?;
         let ([rows, cols], elem) = self.out;
-        let out = DramTensor::alloc_elem(alloc, rows, cols, elem)?;
+        let out = match into {
+            Some(t) => {
+                if [t.rows, t.cols] != [rows, cols] || t.elem != elem {
+                    return Err(TensorError::Shape(format!(
+                        "a [{rows}, {cols}] {elem:?} result into a [{}, {}] {:?} tensor",
+                        t.rows, t.cols, t.elem
+                    )));
+                }
+                t.alias()
+            }
+            None => DramTensor::alloc_elem(alloc, rows, cols, elem)?,
+        };
         if let Some(first) = self.results.first_mut() {
             first.layout = Layout::Tiles(out.tensor_ref());
         }
-        let built = self.jobs(units, overlap);
+        let built = self.jobs_described(units, overlap, 0);
         match built {
-            Ok(jobs) => Ok(Work { out, jobs }),
+            Ok((jobs, tile)) => {
+                let mut writes = self.writes.clone();
+                writes.push(crate::graph::Declared::of_tensor(&out));
+                let desc = crate::graph::OpDesc {
+                    name: "tile op",
+                    reads: self.reads.clone(),
+                    writes,
+                    tiles: Vec::new(),
+                    agent: None,
+                }
+                .with_tile(tile);
+                Ok(Work { out, jobs, desc })
+            }
             Err(e) => {
                 alloc.free(&out.placement);
                 Err(e)
             }
+        }
+    }
+
+    /// The op as the L2 graph describes it, dealt as `deal` ([`crate::graph::TileDesc`]).
+    pub fn describe(&self, deal: &distribute::Deal) -> crate::graph::TileDesc {
+        let edge = |a: &Access| crate::graph::EdgeDesc {
+            map: a.map,
+            format: a.format(),
+            live_rows: a.live_rows,
+        };
+        crate::graph::TileDesc {
+            domain: self.domain.clone(),
+            operands: self.operands.iter().map(edge).collect(),
+            results: self.results.iter().map(edge).collect(),
+            deal: deal.clone(),
         }
     }
 
@@ -422,6 +525,27 @@ impl TileOp {
         self.jobs_from(units, overlap, 0)
     }
 
+    /// [`TileOp::jobs_from`], and the op as it was dealt ([`TileOp::describe`]).
+    pub fn jobs_described(
+        &self,
+        units: usize,
+        overlap: Overlap,
+        first: usize,
+    ) -> Result<(Vec<crate::tensor::Job>, crate::graph::TileDesc)> {
+        self.check()?;
+        let deal = distribute::deal(self, units, overlap)?;
+        let tile = self.describe(&deal);
+        // In a planned capture, what the L2 graph's passes decided for this tile op, held to its
+        // layout in the plan pass (`crate::graph::Decisions`): a moved layout refuses the capture.
+        let decided = crate::graph::decision_for(tile.layout_hash())
+            .map_err(|e| TensorError::Trace(crate::trace::TraceError::Planned(e.to_string())))?;
+        if let Some(d) = decided {
+            apply(d);
+        }
+        let jobs = self.lower_dealt(&deal, units, first)?;
+        Ok((jobs, tile))
+    }
+
     /// [`TileOp::jobs`], the first job the `first`-th of its work: job `j` runs on unit
     /// `j % units`, so a unit's runs and halves continue from the jobs before.
     pub fn jobs_from(
@@ -430,14 +554,23 @@ impl TileOp {
         overlap: Overlap,
         first: usize,
     ) -> Result<Vec<crate::tensor::Job>> {
-        self.check()?;
-        let deal = distribute::deal(self, units, overlap)?;
-        let depth = channels::check(self, &deal)?;
-        let mut jobs = lower::jobs(self, &deal, units, first)?;
+        self.jobs_described(units, overlap, first)
+            .map(|(jobs, _)| jobs)
+    }
+
+    /// Lower the op as `deal` dealt it.
+    fn lower_dealt(
+        &self,
+        deal: &distribute::Deal,
+        units: usize,
+        first: usize,
+    ) -> Result<Vec<crate::tensor::Job>> {
+        let depth = channels::check(self, deal)?;
+        let mut jobs = lower::jobs(self, deal, units, first)?;
         if let (Some(shared), Some(share)) = (&deal.shared, &self.share) {
             match share.multicast {
                 Some(_) => multicast::push(&mut jobs, units, first, shared, &share.tiles)?,
-                None => reuse::pull(&mut jobs, units, first, shared, &share.tiles)?,
+                None => reuse::pull(&mut jobs, units, first, shared, &share.tiles, share.early)?,
             }
         }
         // The streams are as deep as the session will make them: two where a job's kernels are

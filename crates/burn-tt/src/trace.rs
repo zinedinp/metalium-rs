@@ -38,9 +38,9 @@ pub struct Trace {
 
 /// Ends a capture that did not end normally (an op's panic in `f`), so the
 /// session is not left capturing.
-struct Capturing {
+pub(crate) struct Capturing {
     device: TtDevice,
-    open: bool,
+    pub(crate) open: bool,
     /// A training step's capture ([`TracedTrainingStep`]), counted in
     /// [`TRAINING`].
     training: bool,
@@ -64,7 +64,7 @@ pub(crate) fn capturing_training(device: TtDevice) -> bool {
 }
 
 impl Capturing {
-    fn new(device: TtDevice, training: bool) -> Self {
+    pub(crate) fn new(device: TtDevice, training: bool) -> Self {
         if training {
             TRAINING
                 .lock()
@@ -190,6 +190,14 @@ pub fn set_state_in_place(on: bool) {
     STATE_IN_PLACE.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Whether a state tensor's storage may be written in place by a trace: unpacked, or block-float
+/// (a block-float KV cache, `docs/plans/block-float-kv.md`: written by row scatters, copied back
+/// by `copy_into` slot for slot).
+fn state_storage(t: &TtTensor) -> bool {
+    use crate::storage::StorageFormat as S;
+    matches!(t.storage_format(), S::F32 | S::Bfp8 | S::Bfp4 | S::Bfp2)
+}
+
 /// The buffers a capture owns as its state while its step runs ([`server::donate`]), given
 /// back when it is dropped, so an error or a panic inside the step cannot leave one donated.
 #[derive(Default)]
@@ -241,6 +249,9 @@ pub struct TracedInference {
 enum Pass {
     /// A plain capture (`Session::begin_trace`).
     Plain,
+    /// A plain capture of a training step's part ([`TracedInference::capture_training`]):
+    /// nothing derived from a buffer is kept, since the replays write the parameters.
+    Training,
     /// A plain capture that plans the next (`Session::begin_trace_plan_pass`).
     Planning,
     /// One that applies that plan, kept under the key if it holds
@@ -272,6 +283,19 @@ impl TracedInference {
         f: impl FnOnce() -> (Vec<TtTensor>, Vec<(TtTensor, TtTensor)>),
     ) -> Result<(Self, Vec<server::OutputPayload>), TtError> {
         Self::capture_donating(inputs, &[], f)
+    }
+
+    /// [`TracedInference::capture_with_state`] of part of a training step whose replays write
+    /// the parameters in place, here or in another trace (a data-parallel step's backward pass
+    /// and, after the all-reduce, its update): captured as [`TracedTrainingStep`] captures, so no
+    /// copy derived from a parameter (a kept transpose, a convolution's relaid weights) is kept
+    /// and read stale by a later replay.
+    pub fn capture_training(
+        inputs: &[&TtTensor],
+        f: impl FnOnce() -> (Vec<TtTensor>, Vec<(TtTensor, TtTensor)>),
+    ) -> Result<(Self, Vec<server::OutputPayload>), TtError> {
+        Self::capture_pass(inputs, &[], f, Pass::Training)
+            .map(|c| c.expect("a training capture always begins"))
     }
 
     /// [`TracedInference::capture_with_state`] of a step whose state is named before it runs:
@@ -309,14 +333,14 @@ impl TracedInference {
         key: u64,
         mut f: impl FnMut() -> (Vec<TtTensor>, Vec<(TtTensor, TtTensor)>),
     ) -> Result<(Self, Vec<server::OutputPayload>), TtError> {
-        match Self::capture_pass(inputs, state, &mut f, Pass::Cached(key)) {
+        match Self::capture_pass_packed(inputs, state, &mut f, Pass::Cached(key)) {
             Ok(Some(cached)) => return Ok(cached),
             Ok(None) => {}
             Err(e) => {
                 eprintln!("burn-tt: the cached residency plan was refused; planning again: {e}")
             }
         }
-        let (plain, first) = Self::capture_pass(inputs, state, &mut f, Pass::Planning)?
+        let (plain, first) = Self::capture_pass_packed(inputs, state, &mut f, Pass::Planning)?
             .expect("a plan pass always begins");
         if !server::run(plain.device, |e, _| e.has_pending_plan())? {
             return Ok((plain, first));
@@ -326,7 +350,7 @@ impl TracedInference {
         // once filled the program cache of a model on 12 tiles. A refused planned capture is
         // captured plainly again (`f` runs a third time, as it may run twice).
         drop(plain);
-        match Self::capture_pass(inputs, state, &mut f, Pass::Planned(key)) {
+        match Self::capture_pass_packed(inputs, state, &mut f, Pass::Planned(key)) {
             Ok(Some(planned)) => Ok(planned),
             refused => {
                 if let Err(e) = refused {
@@ -334,9 +358,44 @@ impl TracedInference {
                         "burn-tt: the residency-planned capture was refused; capturing plainly: {e}"
                     );
                 }
-                Ok(Self::capture_pass(inputs, state, &mut f, Pass::Plain)?
-                    .expect("a plain capture always begins"))
+                Ok(
+                    Self::capture_pass_packed(inputs, state, &mut f, Pass::Plain)?
+                        .expect("a plain capture always begins"),
+                )
             }
+        }
+    }
+
+    /// [`Self::capture_pass`], taken once more if refused because its programs lay scattered in a
+    /// unit's program cache ([`TtError::ProgramsScattered`]): every unit's cache cleared first,
+    /// so its programs pack from the base; the traces kept put theirs back when replayed. Seen
+    /// building the 1.7B's batch-32 traces: a chunk's capture beside four steps' refused a
+    /// 13 KB list with 95 KB free in runs of at most 11 KB (runs `1795456764`, `1795474286`).
+    fn capture_pass_packed(
+        inputs: &[&TtTensor],
+        state: &[&TtTensor],
+        f: &mut impl FnMut() -> (Vec<TtTensor>, Vec<(TtTensor, TtTensor)>),
+        pass: Pass,
+    ) -> Result<Option<(Self, Vec<server::OutputPayload>)>, TtError> {
+        let device = inputs
+            .first()
+            .ok_or_else(|| TtError::Device("a trace needs at least one input tensor".into()))?
+            .device;
+        // The refused capture's own failures (the op refused, and any after it) are forgotten
+        // with it: the retry takes the whole graph again.
+        let before = server::run(device, |_, ids| ids.first_failure());
+        match Self::capture_pass(inputs, state, &mut *f, pass) {
+            // Typed at the capture's end, or under a later op that read the failure.
+            Err(e) if matches!(e.root(), TtError::ProgramsScattered { .. }) => {
+                let detail = e.to_string();
+                eprintln!("burn-tt: {detail}; the program caches cleared, capturing again");
+                server::run(device, move |e, ids| {
+                    ids.forget_failures_since(before);
+                    e.clear_unprotected_programs()
+                })?;
+                Self::capture_pass(inputs, state, f, pass)
+            }
+            other => other,
         }
     }
 
@@ -385,9 +444,10 @@ impl TracedInference {
                     "state tensors must belong to the trace device".into(),
                 ));
             }
-            if !t.is_storable() || t.storage_format() != crate::storage::StorageFormat::F32 {
+            if !t.is_storable() || !state_storage(t) {
                 return Err(TtError::Device(
-                    "state written in place must be storable, unpacked tensors".into(),
+                    "state written in place must be storable tensors, unpacked or block-float"
+                        .into(),
                 ));
             }
             let d = t.to_dram();
@@ -414,9 +474,9 @@ impl TracedInference {
                 }
             }
             Pass::Planning => server::run(device, |e, _| e.begin_trace_plan_pass())?,
-            Pass::Plain => server::run(device, |e, _| e.begin_trace())?,
+            Pass::Plain | Pass::Training => server::run(device, |e, _| e.begin_trace())?,
         }
-        let mut guard = Capturing::new(device, false);
+        let mut guard = Capturing::new(device, pass == Pass::Training);
         // A graph is captured under one contract (ADR 0006): `f` may not switch to another.
         let contract = crate::numerics::Capture::open(numerics);
         let (outs, updates) = f();
@@ -710,9 +770,9 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
                     "shared state must belong to one device".into(),
                 ));
             }
-            if !t.is_storable() || t.storage_format() != crate::storage::StorageFormat::F32 {
+            if !t.is_storable() || !state_storage(t) {
                 return Err(TtError::Device(
-                    "shared state must be storable, unpacked tensors".into(),
+                    "shared state must be storable tensors, unpacked or block-float".into(),
                 ));
             }
             t.ensure_resident();
@@ -744,6 +804,126 @@ impl<K: Ord + Copy + std::fmt::Debug> SharedStateTraces<K> {
     /// The state every trace reads and writes back, in the order given to [`Self::new`].
     pub fn state(&self) -> &[TtTensor] {
         &self.state
+    }
+
+    /// Overwrite the state with `values`, one for each state tensor in its order, of its shape and
+    /// dtype, copied on the card into the state's own buffers (what every later replay reads): a
+    /// batch of sequences' caches, each prefilled on its own, put in place before the batch's steps
+    /// (`tt_models::batched`). Each value owns its buffer (not a view or a transposed one).
+    pub fn write_state(&self, values: &[TtTensor]) -> Result<(), TtError> {
+        if values.len() != self.state.len() {
+            return Err(TtError::Device(format!(
+                "{} values for {} state tensors",
+                values.len(),
+                self.state.len()
+            )));
+        }
+        for (i, (value, state)) in values.iter().zip(&self.state).enumerate() {
+            if value.device != self.device
+                || value.shape() != state.shape()
+                || value.dtype() != state.dtype()
+                || !value.is_storable()
+                || value.storage_format() != state.storage_format()
+            {
+                return Err(TtError::Device(format!(
+                    "state value {i}: {:?} {:?} on {:?} for a state of {:?} {:?}",
+                    value.shape(),
+                    value.dtype(),
+                    value.device,
+                    state.shape(),
+                    state.dtype()
+                )));
+            }
+            value.ensure_resident();
+            let d = value.to_dram();
+            if d.transposed || d.buffer.parent.is_some() {
+                return Err(TtError::Device(format!(
+                    "state value {i} must own its buffer: not a transposed or row view"
+                )));
+            }
+            server::copy_into(self.device, d.buffer.id, state.to_dram().buffer.id)?;
+        }
+        Ok(())
+    }
+
+    /// Overwrite block `index` of each state tensor along its first dimension with `values`, one
+    /// for each state tensor in its order: of its shape with a first dimension of 1, its dtype and
+    /// its storage. Each value is copied on the card into a row view of the state's own buffer,
+    /// and every other block is left as it is.
+    ///
+    /// A batch's sequence put in its slot of the batch's cache after its prefill
+    /// (`tt_models::batched`): the copy moves only the sequence's block. A block of whole tile
+    /// rows of the state's matrix is a tile copy into a row view of it; any other (a cache of
+    /// fewer positions than a tile row) is the in-place row scatter of a decode step's cache
+    /// write (`Session::scatter_rows_into`), its rows' indices uploaded. Each value must own its
+    /// buffer (not a view or a transposed one).
+    pub fn write_state_block(&self, index: usize, values: &[TtTensor]) -> Result<(), TtError> {
+        if values.len() != self.state.len() {
+            return Err(TtError::Device(format!(
+                "{} values for {} state tensors",
+                values.len(),
+                self.state.len()
+            )));
+        }
+        for (i, (value, state)) in values.iter().zip(&self.state).enumerate() {
+            let (vs, ss) = (value.shape().to_vec(), state.shape().to_vec());
+            let blocks = ss.first().copied().unwrap_or(0);
+            if value.device != self.device
+                || vs.len() != ss.len()
+                || vs.first() != Some(&1)
+                || vs[1..] != ss[1..]
+                || index >= blocks
+                || value.dtype() != state.dtype()
+                || !value.is_storable()
+                || value.storage_format() != state.storage_format()
+            {
+                return Err(TtError::Device(format!(
+                    "state value {i}: {vs:?} {:?} on {:?} for block {index} of a state of {ss:?} {:?}",
+                    value.dtype(),
+                    value.device,
+                    state.dtype()
+                )));
+            }
+            value.ensure_resident();
+            let (d, s) = (value.to_dram(), state.to_dram());
+            if d.transposed || d.buffer.parent.is_some() {
+                return Err(TtError::Device(format!(
+                    "state value {i} must own its buffer: not a transposed or row view"
+                )));
+            }
+            let (rows, cols) = (d.buffer.rows, d.buffer.cols);
+            if s.transposed || s.buffer.rows != blocks * rows || s.buffer.cols != cols {
+                return Err(TtError::Device(format!(
+                    "state {i}: a block of {rows} x {cols} for a matrix of {} x {} in {blocks} blocks",
+                    s.buffer.rows, s.buffer.cols
+                )));
+            }
+            if rows % 32 == 0 {
+                let (view, _) = server::slice_rows(self.device, s.buffer.id, index * rows, rows);
+                let copied = server::copy_into(self.device, d.buffer.id, view);
+                server::free(self.device, view);
+                // What is kept on the host from the state (a plain transpose, derived tensors) is
+                // stale: the view's write is its parent's.
+                server::written_in_place(s.buffer.id);
+                copied?;
+            } else {
+                let at: Vec<i32> = (index * rows..(index + 1) * rows)
+                    .map(|r| r as i32)
+                    .collect();
+                let indices = crate::ops::int::int_from_data(
+                    burn_backend::TensorData::new(at, [rows, 1]),
+                    &self.device,
+                );
+                let indices = crate::ops::plain_dram(&indices);
+                let values = server::BlockArg {
+                    id: d.buffer.id,
+                    at: [0, 0],
+                    dims: [rows, cols],
+                };
+                server::write_state_rows(self.device, s.buffer.id, indices.buffer.id, values)?;
+            }
+        }
+        Ok(())
     }
 
     /// Capture the step keyed `key` over `inputs`: `f` reads [`Self::state`] and returns
@@ -950,6 +1130,17 @@ pub fn probe_captures(device: TtDevice) -> Result<u64, TtError> {
 #[doc(hidden)]
 pub fn probe_restored_bytes(device: TtDevice) -> Result<(u64, u64), TtError> {
     server::run(device, |e, _| e.probe_restored_bytes())
+}
+
+/// What every unit's program cache on `device` recorded since the last call, in unit order, and
+/// logging on or off from here (`tt_kernels::program_cache::Event`): what a failed build's
+/// program caches did. Dev-facing.
+#[doc(hidden)]
+pub fn probe_program_log(
+    device: TtDevice,
+    on: bool,
+) -> Result<Vec<Vec<tt_kernels::program_cache::Event>>, TtError> {
+    server::run(device, move |e, _| e.probe_program_log(on))
 }
 
 /// Every unit's NC waits since they were last taken, in tile cycles, zeroed: what B's waits for

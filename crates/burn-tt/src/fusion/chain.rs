@@ -14,11 +14,10 @@
 use burn_backend::DType;
 use burn_fusion::{FuserProperties, FuserStatus, OperationFuser};
 use burn_ir::{
-    BaseOperationIr, BinaryOpIr, CastOpIr, FloatOperationIr, NumericOperationIr, OperationIr,
-    ReduceDimOpIr, ScalarIr, ScalarOpIr, TensorId, TensorIr, TensorStatus, UnaryOpIr,
+    BaseOperationIr, BinaryOpIr, CastOpIr, FloatOperationIr, MaskFillOpIr, NumericOperationIr,
+    OperationIr, ReduceDimOpIr, ScalarIr, ScalarOpIr, TensorId, TensorIr, TensorStatus, UnaryOpIr,
 };
 
-use crate::ops::norm::{fused_eps, FUSED_ID};
 use serde::{Deserialize, Serialize};
 
 use super::TtOptimization;
@@ -58,12 +57,16 @@ pub(crate) enum Step {
     Sqrt,
     /// The mean over the last dimension.
     MeanLast,
+    /// The sum over the last dimension.
+    SumLast,
+    Recip,
+    /// `chain > scalar`, a `Bool`.
+    GreaterElem(Expect),
+    /// `mask ? scalar : tensor` (`tensor`, `mask`).
+    MaskFill(Arg, Arg, Expect),
     Mul(Arg, Arg),
     Add(Arg, Arg),
     Div(Arg, Arg),
-    /// `burn_tt::rms_norm`'s custom operation (`x`, `gamma`): RMSNorm with its scale, `eps`
-    /// bound from the operation's id.
-    ScaledNorm(Arg, Arg),
 }
 
 /// What a complete match computes.
@@ -79,11 +82,8 @@ pub enum ChainKind {
     RmsNorm,
     /// `a b + c d`, both products dying in the sum (RoPE's `x cos + rotate(x) sin`).
     MulAdd,
-    /// `s = a + b` and Burn's `RmsNorm` of `s` up to its scale, `s` kept: a residual sum and the
-    /// norm after it.
-    AddRmsNorm,
-    /// `s = a + b` and `burn_tt::rms_norm(s, gamma)`, `s` kept.
-    AddRmsNormScaled,
+    /// `x min(t / (|x| + eps), cap)`, `|x|` the L2 norm over the last dimension: an L2 clip.
+    L2Clip,
 }
 
 impl ChainKind {
@@ -95,8 +95,7 @@ impl ChainKind {
             ChainKind::SiluMul => "tt_silu_mul",
             ChainKind::RmsNorm => "tt_rms_norm",
             ChainKind::MulAdd => "tt_mul_add",
-            ChainKind::AddRmsNorm => "tt_add_rms_norm",
-            ChainKind::AddRmsNormScaled => "tt_add_rms_norm_scaled",
+            ChainKind::L2Clip => "tt_l2_clip",
         }
     }
 }
@@ -168,31 +167,25 @@ pub(crate) const MUL_ADD: Pattern = Pattern {
     keep: &[],
 };
 
-/// A residual sum and Burn's `RmsNorm` of it up to its scale ([`RMS_NORM`] reading the sum),
-/// the sum kept for the next residual: one op (`Session::add_rms_norm`) where the sum and the
-/// norm were two. Any pre-norm model's `x + f(x)` then norm.
-pub(crate) const ADD_RMS_NORM: Pattern = Pattern {
+/// An L2 clip as Burn composes it on `Tt`: `x * (sum(x x) over the last dimension).sqrt()
+/// .add_scalar(eps).recip().mul_scalar(t).clamp_max(cap)`, the `clamp_max` lowered by
+/// burn-fusion to `greater_elem(cap)` and `mask_fill(cap)` (Inkling's `Inkling2LoopL2Clip`, a
+/// QK-clip). The factor as one op (`Session::l2_clip_factor`), then the product: two where nine
+/// were.
+pub(crate) const L2_CLIP: Pattern = Pattern {
     steps: &[
-        Step::Add(Arg::Input(0), Arg::Input(1)),
-        Step::Mul(Arg::Chain, Arg::Chain),
-        Step::MeanLast,
-        Step::AddScalar(Expect::Bind),
+        Step::Mul(Arg::Input(0), Arg::Input(0)),
+        Step::SumLast,
         Step::Sqrt,
-        Step::Div(Arg::Step(0), Arg::Chain),
+        Step::AddScalar(Expect::Bind),
+        Step::Recip,
+        Step::MulScalar(Expect::Bind),
+        Step::GreaterElem(Expect::Bind),
+        Step::MaskFill(Arg::Step(5), Arg::Chain, Expect::Bind),
+        Step::Mul(Arg::Input(0), Arg::Chain),
     ],
-    ends: &[(6, ChainKind::AddRmsNorm)],
-    keep: &[0],
-};
-
-/// A residual sum and `burn_tt::rms_norm` of it (the norm with its scale, a model's call), the
-/// sum kept.
-pub(crate) const ADD_RMS_NORM_SCALED: Pattern = Pattern {
-    steps: &[
-        Step::Add(Arg::Input(0), Arg::Input(1)),
-        Step::ScaledNorm(Arg::Chain, Arg::Input(2)),
-    ],
-    ends: &[(2, ChainKind::AddRmsNormScaled)],
-    keep: &[0],
+    ends: &[(9, ChainKind::L2Clip)],
+    keep: &[],
 };
 
 /// Most operations a block may hold before a chain begins. burn-fusion groups an operation
@@ -262,6 +255,15 @@ impl ChainMatch {
             }
         }
         Some(bound)
+    }
+}
+
+/// A scalar operand as the stream carries it: a relative id, or a literal.
+fn scalar_ref(scalar: &ScalarIr) -> Option<ScalarRef> {
+    match scalar {
+        ScalarIr::UInt(id) => Some(ScalarRef::Id(*id)),
+        ScalarIr::Float(v) => Some(ScalarRef::Value(*v)),
+        _ => None,
     }
 }
 
@@ -357,10 +359,8 @@ impl ChainFuser {
                     NumericOperationIr::AddScalar(ScalarOpIr { lhs, rhs, out }),
                 ),
             ) => {
-                let scalar = match rhs {
-                    ScalarIr::UInt(id) => ScalarRef::Id(*id),
-                    ScalarIr::Float(v) => ScalarRef::Value(*v),
-                    _ => return false,
+                let Some(scalar) = scalar_ref(rhs) else {
+                    return false;
                 };
                 if !p.read(Arg::Chain, lhs) {
                     return false;
@@ -368,7 +368,59 @@ impl ChainFuser {
                 p.scalars.push((scalar, expect));
                 out
             }
-            (Step::Exp, OperationIr::Float(_, FloatOperationIr::Exp(UnaryOpIr { input, out })))
+            (
+                Step::SumLast,
+                OperationIr::NumericFloat(
+                    _,
+                    NumericOperationIr::SumDim(ReduceDimOpIr {
+                        input, out, axis, ..
+                    }),
+                ),
+            ) if *axis + 1 == input.shape.rank() => {
+                if !p.read(Arg::Chain, input) {
+                    return false;
+                }
+                out
+            }
+            (
+                Step::GreaterElem(expect),
+                OperationIr::NumericFloat(
+                    _,
+                    NumericOperationIr::GreaterElem(ScalarOpIr { lhs, rhs, out }),
+                ),
+            ) => {
+                let Some(scalar) = scalar_ref(rhs) else {
+                    return false;
+                };
+                if !p.read(Arg::Chain, lhs) {
+                    return false;
+                }
+                p.scalars.push((scalar, expect));
+                out
+            }
+            (
+                Step::MaskFill(tensor_arg, mask_arg, expect),
+                OperationIr::BaseFloat(BaseOperationIr::MaskFill(MaskFillOpIr {
+                    tensor,
+                    mask,
+                    value,
+                    out,
+                })),
+            ) => {
+                let Some(scalar) = scalar_ref(value) else {
+                    return false;
+                };
+                if !p.read(tensor_arg, tensor) || !p.read(mask_arg, mask) {
+                    return false;
+                }
+                p.scalars.push((scalar, expect));
+                out
+            }
+            (
+                Step::Recip,
+                OperationIr::Float(_, FloatOperationIr::Recip(UnaryOpIr { input, out })),
+            )
+            | (Step::Exp, OperationIr::Float(_, FloatOperationIr::Exp(UnaryOpIr { input, out })))
             | (Step::Log, OperationIr::Float(_, FloatOperationIr::Log(UnaryOpIr { input, out })))
             | (
                 Step::Sqrt,
@@ -409,20 +461,6 @@ impl ChainFuser {
                     return false;
                 }
                 out
-            }
-            (Step::ScaledNorm(x, gamma), OperationIr::Custom(desc))
-                if desc.id.starts_with(FUSED_ID)
-                    && desc.inputs.len() == 2
-                    && desc.outputs.len() == 1 =>
-            {
-                let Some(eps) = fused_eps(&desc.id) else {
-                    return false;
-                };
-                if !p.read(x, &desc.inputs[0]) || !p.read(gamma, &desc.inputs[1]) {
-                    return false;
-                }
-                p.scalars.push((ScalarRef::Value(eps as f64), Expect::Bind));
-                &desc.outputs[0]
             }
             _ => return false,
         };
@@ -505,6 +543,13 @@ impl Progress {
             }
         }
         true
+    }
+}
+
+impl ChainFuser {
+    /// The longest complete match so far.
+    pub(crate) fn best(&self) -> Option<&ChainMatch> {
+        self.best.as_ref()
     }
 }
 
@@ -825,6 +870,93 @@ mod tests {
         ops.extend(sigmoid(RW, F32, false));
         let f = run(&ops);
         assert!(!f.properties().ready && f.status() == FuserStatus::Closed);
+    }
+
+    /// Inkling's L2 clip of tensor 1 as burn-fusion records it (`clamp_max` as `GreaterElem` and
+    /// `MaskFill`), ending in tensor 29; `x_last` is `x`'s status at the product.
+    fn l2_clip(x_last: TensorStatus) -> Vec<OperationIr> {
+        let numeric = |op| OperationIr::NumericFloat(F32, op);
+        let float = |op| OperationIr::Float(F32, op);
+        let bool8 = DType::Bool(burn_backend::BoolStore::Native);
+        vec![
+            mul(t(1, RO, F32), t(1, RO, F32), t(20, NEW, F32)),
+            numeric(NumericOperationIr::SumDim(ReduceDimOpIr {
+                input: t(20, RW, F32),
+                out: t(21, NEW, F32),
+                axis: 1,
+                accumulator_len: 1,
+            })),
+            float(FloatOperationIr::Sqrt(UnaryOpIr {
+                input: t(21, RW, F32),
+                out: t(22, NEW, F32),
+            })),
+            scalar(true, t(22, RW, F32), 0, t(23, NEW, F32)),
+            float(FloatOperationIr::Recip(UnaryOpIr {
+                input: t(23, RW, F32),
+                out: t(24, NEW, F32),
+            })),
+            scalar(false, t(24, RW, F32), 1, t(25, NEW, F32)),
+            numeric(NumericOperationIr::GreaterElem(ScalarOpIr {
+                lhs: t(25, RO, F32),
+                rhs: ScalarIr::UInt(2),
+                out: t(26, NEW, bool8),
+            })),
+            OperationIr::BaseFloat(BaseOperationIr::MaskFill(MaskFillOpIr {
+                tensor: t(25, RW, F32),
+                mask: t(26, RW, bool8),
+                value: ScalarIr::UInt(3),
+                out: t(27, NEW, F32),
+            })),
+            mul(t(1, x_last, F32), t(27, RW, F32), t(29, NEW, F32)),
+        ]
+    }
+
+    /// An L2 clip is one match over `x`, its four scalars bound in order (`eps`, the threshold,
+    /// the comparison's bound and the fill's); a sum over another axis, a factor read again, or
+    /// the fill on another tensor is not.
+    #[test]
+    fn an_l2_clip_is_one_match() {
+        let fuse = |ops: &[OperationIr]| {
+            let mut f = ChainFuser::new(&L2_CLIP);
+            for op in ops {
+                f.fuse(op);
+            }
+            f
+        };
+        let f = fuse(&l2_clip(RW));
+        let m = f.best.clone().unwrap();
+        assert_eq!((m.kind, m.num_ops), (ChainKind::L2Clip, 9));
+        assert_eq!(
+            m.inputs.iter().map(|t| t.id.value()).collect::<Vec<_>>(),
+            [1]
+        );
+        assert_eq!(m.inputs[0].status, RW, "`x` as last read");
+        assert_eq!(m.out.id, TensorId::new(29));
+        assert_eq!(
+            m.scalars.iter().map(|(_, e)| *e).collect::<Vec<_>>(),
+            [Expect::Bind; 4]
+        );
+        let bind = |v: [f64; 4]| m.bind(|id| v.get(id as usize).map(|v| ScalarIr::Float(*v)));
+        assert_eq!(bind([1e-6, 8.0, 1.0, 1.0]), Some(vec![1e-6, 8.0, 1.0, 1.0]));
+        // Kept: `x` read again after the clip.
+        assert!(fuse(&l2_clip(RO)).properties().ready);
+
+        let mut ops = l2_clip(RW);
+        if let OperationIr::NumericFloat(_, NumericOperationIr::SumDim(r)) = &mut ops[1] {
+            r.axis = 0;
+        }
+        assert!(fuse(&ops).best.is_none(), "a sum over the first axis");
+        let mut ops = l2_clip(RW);
+        if let OperationIr::BaseFloat(BaseOperationIr::MaskFill(m)) = &mut ops[7] {
+            m.tensor.status = RO;
+        }
+        assert!(fuse(&ops).best.is_none(), "the factor read again");
+        let mut ops = l2_clip(RW);
+        if let OperationIr::BaseFloat(BaseOperationIr::MaskFill(m)) = &mut ops[7] {
+            m.tensor = t(24, RW, F32);
+        }
+        assert!(fuse(&ops).best.is_none(), "the fill on the reciprocal");
+        assert!(fuse(&l2_clip(RW)[..8]).best.is_none(), "no product");
     }
 
     #[test]

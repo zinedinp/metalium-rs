@@ -13,8 +13,11 @@ pub mod flash_oracle;
 pub mod harness;
 pub mod matrix_unit;
 pub mod mnist;
+#[cfg(feature = "silicon")]
+pub mod pipeline_meter;
 #[cfg(not(feature = "silicon"))]
 pub mod topology;
+pub mod tp;
 
 /// The kernels moved to `tt-kernels`, which ships; re-exported so the gates
 /// that established them still read `tt_tests::datapath`.

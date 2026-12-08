@@ -113,6 +113,39 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Opts, String> {
 /// Gates that need longer than the default limit, by `binary::test`, with the least time each
 /// is given unless `--timeout-secs` says otherwise: about 1.7x its last measured run.
 const LONG: &[(&str, u64)] = &[
+    // 184 s on card 0 (`1795030814`): Qwen3.5-4B (8 layers) loaded twice, whole and streamed.
+    (
+        "streamed_load::streamed_load_equals_the_whole_model_load_bit_for_bit",
+        320,
+    ),
+    // 134 s on card 0 (`1795040827`): two traced generators of a 4-layer Qwen3.5, table on the
+    // card and on the host.
+    (
+        "host_embedding::a_host_table_generates_what_the_device_table_does",
+        320,
+    ),
+    // Data-parallel training on cards 0 and 1 (docs/plans/data-parallel-training.md): not yet run;
+    // generous until measured, so a slow first run is not killed holding both cards.
+    (
+        "step294_dp_mnist::the_mlp_trains_data_parallel_on_two_cards",
+        600,
+    ),
+    (
+        "step294_dp_mnist::the_traced_data_parallel_run_is_the_eager_one",
+        600,
+    ),
+    (
+        "step294_dp_mnist::the_transformer_trains_data_parallel_traced_as_eager",
+        600,
+    ),
+    (
+        "step294_dp_mnist::training_over_ethernet_is_the_host_staged_run",
+        600,
+    ),
+    (
+        "step294_dp_mnist::resident_batches_train_as_the_written_ones",
+        600,
+    ),
     // 2,138 s on card 0, 1,472 of it burn-flex's 8,192-position reference (`1792941361`).
     (
         "step188_smollm2_1_7b::the_native_context_agrees_with_flex",
@@ -127,16 +160,78 @@ const LONG: &[(&str, u64)] = &[
     // 116-135 s on card 0 (`1793030672`, `1793123716`): about the default, so it timed out at
     // 120.16 s in a run that otherwise passed (`1793216912`).
     ("step188_smollm2_1_7b::device_agrees_with_flex", 240),
-    // The performance contract's model gate: 357 s on card 0 for all eight prompts
-    // (`1794287910`), 287 s for the smoke run's two (`1794287596`), burn-flex's F32 run and three
-    // traced 1.7B builds each.
+    // 120.01 s passing on card 0 (a tp-mesh checkout, 2026-11-29) and a timeout at 120.41 s in a
+    // smoke run that otherwise passed (`1795979110`, `w9-replay-start` `62970fd`): at the default.
+    ("step168_smollm2_mixed_precision::f16_weights", 240),
+    // The performance contract's model gate: burn-flex's F32 run and six traced 1.7B builds (three
+    // until F32 activations, the untied head and the F32 KV cache were added). The smoke run's two
+    // prompts: 678 s on card 0 (`1795961753`; it timed out at the old 500 s, `1795961127`). All
+    // eight prompts: 357 s with three builds (`1794287910`), not re-measured with six; its limit
+    // scales the smoke run's by the same ratio.
     (
         "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_under_each_contract",
-        660,
+        1400,
     ),
     (
         "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke",
-        500,
+        1150,
+    ),
+    // The withheld gather waits out the mesh's deadline before it is reported.
+    // Tensor parallelism's model gate (T4 item 14, cards 0 and 1): three 1.7B loads and traced
+    // builds (the oracle and the default on card 0, Megatron over both), burn-flex's
+    // teacher-forced run twice, and the controls' two-layer runs. Passed on `598b418`.
+    (
+        "silicon_tp_decode::the_megatron_decode_is_the_one_card_oracles_bit_for_bit",
+        1200,
+    ),
+    (
+        "silicon_tp_decode::a_withheld_gather_is_reported_not_hung",
+        600,
+    ),
+    // Serving (`docs/plans/serving.md`): the 1.7B loaded and traced on card 0, the server's
+    // requests and the generator's own replies; on two cards after the one-card oracle; Inkling 2
+    // Mini on two cards (not in `SMOKE`), its load and its traces at the served context.
+    (
+        "silicon_serve::smollm2_serves_its_own_greedy_reply_on_one_card",
+        1200,
+    ),
+    (
+        "silicon_serve::smollm2_serves_on_two_cards_its_sampled_choices_the_one_card_oracles",
+        1800,
+    ),
+    ("silicon_serve::inkling_serves_on_two_cards", 9000),
+    // T5 (cards 0 and 1): Inkling 2 Mini loaded and traced twice (BFP4 on card 0, then on both),
+    // or with BFP8 experts on both after burn-flex's emulated teacher-forced run.
+    (
+        "silicon_tp_inkling::bfp4_experts_on_two_cards_are_the_one_card_oracles_bit_for_bit",
+        7200,
+    ),
+    (
+        "silicon_tp_inkling::bfp8_experts_on_two_cards_agree_with_transformers",
+        7200,
+    ),
+    // Qwen4-35B-A3B (cards 0 and 1; `step305_qwen4` on card 0): the first four layers loaded and
+    // traced on both cards then on card 0 (309 s, `1796430918`'s retry), or the whole model after
+    // burn-flex's emulated teacher-forced run.
+    (
+        "silicon_tp_qwen4::four_layers_on_two_cards_are_the_one_card_oracles_bit_for_bit",
+        1800,
+    ),
+    ("silicon_tp_qwen4::the_whole_model_on_two_cards_agrees_with_transformers", 7200),
+    ("step305_qwen4::the_first_four_layers_run_eagerly_on_the_card_as_on_flex", 1200),
+    (
+        "step305_qwen4::the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_them",
+        1200,
+    ),
+    // G0's model-scale gate: the 1.7B's traced build (~10 min on card 0, `1795884839`'s first build
+    // 635 s) and Qwen3.5-4B's first four layers, each capture's graph checked against its oracle.
+    (
+        "step283_l2_graph::models::the_1_7b_s_captures_agree_with_the_oracle",
+        1200,
+    ),
+    (
+        "step283_l2_graph::models::qwen3_5_s_first_layers_captures_agree_with_the_oracle",
+        1200,
     ),
     // 383 s on card 0 (`1793550834`), beside a bench on card 1: it timed out at the default 120 s,
     // and its child, still holding the card, failed the next gate's attach (`1793550535`).
@@ -144,11 +239,30 @@ const LONG: &[(&str, u64)] = &[
         "step224_long_context::traced_generation_equals_the_eager_one_at_long_context",
         660,
     ),
+    // Pretrained gates that timed out at the default 120 s on card 0 (2026-12-05, `1796445023`,
+    // `1796445147`, `1796445369`), measured alone: Inkling's whole model routed and dense 596 s
+    // (`1796448371`), Qwen3.5-4B traced 473 s (`1796448967`), in F32 226 s and BF16 245 s
+    // (`1796449441`). Inkling's prelude (89 s, near the default) and its whole model traced against
+    // HuggingFace (1,047 s) on card 0 (`1796449918`, `1796450009`).
+    (
+        "step278_inkling::the_model_s_routed_experts_are_its_dense_form_bit_for_bit",
+        1200,
+    ),
+    ("step278_inkling::the_pretrained_prelude_runs_on_the_card_as_on_flex", 300),
+    (
+        "step278_inkling::the_model_traced_under_the_performance_contract_agrees_with_transformers",
+        2400,
+    ),
+    (
+        "step263_qwen35_traced::traced_generation_equals_the_eager_one_and_agrees_with_flex",
+        1000,
+    ),
+    ("step260_qwen35::qwen35_in_f32_on_the_device_agrees_with_flex", 500),
+    ("step260_qwen35::qwen35_with_bf16_weights_on_the_device_agrees_with_flex", 500),
 ];
 
 pub const SMOKE: &[&str] = &[
-    // The B mover's read mode, whichever way the firmware was built: the safe image's
-    // refusals, or with `--feature fast-reads` the encoded reads' (step172).
+    // The retired host-encoded read is refused as an unknown op (step172).
     "step172_encoded_reads::",
     "step173_mover_differential::",
     "step19_eltwise::",
@@ -384,9 +498,6 @@ pub const SMOKE: &[&str] = &[
     // F5: `Dst` subblocks under half-sync (the default product kernel) are the one-tile kernel
     // bit for bit, every format and model shape; clearing both halves or overlapping them fails.
     "step246_dst_subblocks::",
-    // F4a.1: kept barriers lowered to per-edge credits (opt-in); sparse ops and a SmolLM2-135M
-    // decode replay bit for bit, a dropped edge and an unbalanced credit refused.
-    "step265_edge_credits::",
     // Roadmap 2b, Phase C1: weights laid by column (the default for stored weights); one-row
     // products read by column and blocks a tile at a time, bit for bit against interleaved,
     // eager and replayed; the weight holds what was stored; its channels rotated give other bits.
@@ -398,11 +509,40 @@ pub const SMOKE: &[&str] = &[
     // Roadmap W1, defect 5: `expand` of a trailing axis of one past the 65,536 column tiles a
     // record names (3.1M rows) goes in chunks, every element its source's.
     "step271_wide_expand::",
+    // A row's top-k indices as one native op, a MoE router's choice (sparse-moe.md phase 1).
+    "step279_topk::",
+    // A wide row folded into dense rows as one op (serving.md: a sampled token's logits).
+    "step304_fold_row::",
+    // `gather` as row lookups of single elements (serving.md), the out-of-range refusal included.
+    "step303_flat_gather::",
+    // A routed product: the blocks of a weight the top-k ids name, read by `GATHER_INDEXED` (sparse-moe.md).
+    "step280_routed_matmul::",
+    // Attention with a bias and sinks as one op (inkling-speed.md phase 3).
+    "step281_attention_sinks::",
+    // An L2 clip as one op on `Tt` (inkling-speed.md phase 4b).
+    "step282_l2_clip::",
+    // Element-wise chains as single ops on `Tt` (kernel-ceiling-and-l2-graph.md G2.1).
+    "step285_element_wise_chains::",
     "step167_smollm2::smollm2_in_f32",
     "step168_smollm2_mixed_precision::",
+    // Batched decode: a batch of sequences decoded together, each bit for bit its own batch-1 run
+    // (roadmap W3, `docs/plans/batched-decode.md` P1).
+    "step277_batched_decode::",
     // ADR 0006, roadmap W1: the performance contract's model gate on its first two prompts
     // (the 1.7B traced under each contract, teacher-forced against HuggingFace).
     "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke",
+    // Serving (`docs/plans/serving.md`): OpenAI's chat API on the 1.7B, card 0, each streamed
+    // greedy reply the traced generator's own.
+    "silicon_serve::smollm2_serves_its_own_greedy_reply_on_one_card",
+    // Tensor parallelism (`docs/plans/tensor-parallelism.md` T4): the 1.7B's decode over cards 0
+    // and 1 in the Megatron layout (item 14), bit for bit its one-card oracle
+    // (`TT_ROW_PARALLEL=halves` on card 0 alone; it opens both cards whatever `--device` says).
+    "silicon_tp_decode::the_megatron_decode_is_the_one_card_oracles_bit_for_bit",
+    // G0 (`docs/plans/kernel-ceiling-and-l2-graph.md` Phase G): the L2 graph agrees with the
+    // residency graph, op by op, for single ops and for the 1.7B's traced captures.
+    "step283_l2_graph::an_",
+    "step283_l2_graph::a_",
+    "step283_l2_graph::models::the_1_7b_s_captures_agree_with_the_oracle",
     "step165_resnet18::",
     "step166_vit_tiny::",
     "step170_checkpoint_round_trip::",
@@ -417,6 +557,16 @@ pub const SMOKE: &[&str] = &[
     // routine run is this one.
     "step12_mnist::compare_all_four_execution_modes",
     "step12_mnist::the_mlp_trains_sharded_over_two_chips",
+    // Data-parallel training (docs/plans/data-parallel-training.md): the all-reduce across cards 0
+    // and 1, the MNIST MLP and the small transformer trained on both, each a replica, eager and
+    // traced (two cards, as the mesh gates).
+    "step293_dp_all_reduce::",
+    "step294_dp_mnist::",
+    "step295_dp_traced::",
+    // ... and over the cards' Ethernet, one trace a card (`burn_tt::mesh_pair`).
+    "step296_dp_ethernet::",
+    // A batch selected on the card from a resident dataset (`burn_tt::resident`).
+    "step300_resident_batch::",
     "step34_batching::several_lists_per_unit_queued",
     "step40_burn_trace::transformer_traced_training",
     "step174_trace_footprint::",
@@ -568,9 +718,7 @@ usage: cargo xtask silicon [options]
   --timeout-secs N      per-test wall-clock limit (default 120; the few gates listed
                         in `LONG` get at least theirs unless this is given)
   --feature NAME        also build `tt-tests` with this feature (repeatable): the opt-in
-                        experiment `ttinsn-experiment`, or the B mover's read mode,
-                        `fast-reads` (host-encoded reads) or `encoded-guard` (and the card's
-                        guard); the default is the safe mode
+                        experiment `ttinsn-experiment`
   --release             build the suite optimised; every timing worth quoting
                         comes from this, since the dev build is not a baseline
   --profile             run each test in burn-tt's profile mode (`TT_PROFILE`): where the
@@ -609,6 +757,9 @@ pub const BENCH: &[&str] = &[
     "silicon_bench_path::",
     "silicon_eth_clock::",
     "silicon_bench_eth::",
+    // F2: a hop and a two-card exchange driven by the E1s (`docs/plans/tensor-parallelism.md`).
+    "silicon_bench_eth_hop::",
+    "silicon_bench_mesh_exchange::",
     "silicon_perf::pcie_l1",
     "silicon_perf::pcie_dram",
     // `tt-mnist`'s training as the binary runs it (MNIST at both sizes, the transformer), beside

@@ -6,7 +6,7 @@ use crate::{
     tensor::{DramAlloc, DramTensor, Elem, Job, Pad, Placement, Result, Step, TensorError, Work},
 };
 use std::sync::Arc;
-use tt_isa::{
+use tensix_isa::{
     backend::{self, Before, ConfigWords},
     cfg::generated::{alu, thcon},
     dm::{op, TILE_DATA},
@@ -55,6 +55,21 @@ impl BfpFormat {
             _ => None,
         }
     }
+}
+
+/// One weight as it lies in GDDR after [`crate::session::Session::store_bfp`]: each channel's
+/// whole extent (`slots * slot_bytes`), in the allocator's channel order, including a by-column
+/// layout's empty columns and each slot's alignment tail. Uploading it
+/// ([`crate::session::Session::upload_bfp_image`]) allocates the same layout and writes these
+/// bytes back. The tails past a tile image are whatever the packer left; a product reads the
+/// image, and a round trip keeps both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BfpImage {
+    pub rows: usize,
+    pub cols: usize,
+    pub format: BfpFormat,
+    pub layout: crate::tensor::Layout,
+    pub channels: Vec<Vec<u8>>,
 }
 
 /// A matrix of resident packed tiles, each four 16x16 faces. Every consecutive
@@ -247,7 +262,7 @@ pub(crate) fn compress(
                         true,
                         0,
                         layout.a_at,
-                        tt_isa::dm::TILE_SLOT as u32,
+                        tensix_isa::dm::TILE_SLOT as u32,
                     )],
                 },
                 kernel_step(&layout, &roles),
@@ -331,7 +346,8 @@ pub(crate) fn expand(alloc: &mut DramAlloc, input: &BfpTensor) -> Result<Work> {
         jobs.push(job);
     }
     out.set_pad(Pad::Zero);
-    Ok(Work { out, jobs })
+    let desc = crate::graph::OpDesc::placed("bfp expand", [&input.placement], [&out.placement]);
+    Ok(Work { out, jobs, desc })
 }
 
 pub(crate) fn copy_into(src: &BfpTensor, dst: &BfpTensor) -> Result<Vec<Job>> {
