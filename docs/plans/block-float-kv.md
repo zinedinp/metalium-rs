@@ -16,6 +16,10 @@ read where they lie; a trace holds it as its state (block-float state is written
 slot). Gate `qwen35_block_float_kv` (card 0): traced equals the eager fixed schedule bit for bit for BFP8 and BFP4,
 and the logits differ from the BF16 cache's.
 
+A conversation's kept prompts (`TracedGenerator::keep_on_host`, `keep_sequences`) hold a block-float cache's tiles as they
+lie, and their room is counted in its slots. Gate `a_block_float_conversation_goes_on_from_what_was_kept`: gone on with
+from the cache, the host's memory and the card, the logits are the whole prompt's bit for bit for BF16, BFP8 and BFP4.
+
 ## Not done
 
 BFP2, per-layer formats.

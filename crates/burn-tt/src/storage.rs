@@ -41,6 +41,12 @@ impl StorageFormat {
             Self::Bfp2 => Some(BfpFormat::Bfp2),
         }
     }
+
+    /// The GDDR bytes of a tile's slot in a block format; `None` for the others, whose datums are
+    /// their dtype's.
+    pub fn slot_bytes(self) -> Option<usize> {
+        self.packed().map(|f| f.slot_bytes() as usize)
+    }
 }
 impl TtTensor {
     /// The whole of the card's buffer `id`, `[rows, cols]` in `format`.

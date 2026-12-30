@@ -137,3 +137,73 @@ fn through_fusion_a_block_float_cache_generates_traced_as_eager() {
         }
     });
 }
+
+/// A conversation's next prompt gone on with where the last one left the cache, and, once another was
+/// read over it, from what is kept in the host's memory or on the card: the logits of the whole prompt
+/// read from position 0, bit for bit, for each way the keys and values are stored.
+///
+/// Negative control: the same new tokens over the other conversation's cache give other logits.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask silicon --release --filter qwen35_block_float_kv"
+)]
+fn a_block_float_conversation_goes_on_from_what_was_kept() {
+    use tt_models::generate::{Draws, Sampler, TracedGenerator};
+    let shapes = Shapes::new(256, &[32]).with_prefixes(&[]);
+    let first = ladder_support::prompt(140, CONFIG.vocab);
+    let next = [&first[..], &ladder_support::prompt(37, 999)].concat();
+    let other: Vec<i32> = first.iter().map(|t| (t + 5) % 4096).collect();
+    let config = Config {
+        tiles: Some(burn_tt::TileChoice::All),
+        ..Config::default()
+    };
+    with_device(config, |d| {
+        let model = Qwen35::<burn_tt::Tt>::new(&CONFIG, &d);
+        for kv in [None, Some(BfpFormat::Bfp8), Some(BfpFormat::Bfp4)] {
+            let m = model.clone().for_inference(
+                Numerics::Performance,
+                WeightOptions {
+                    kv_block_float: kv,
+                    ..WeightOptions::default()
+                },
+            );
+            let g = TracedGenerator::<_, burn_tt::Tt>::new(&m, &shapes, &d).unwrap();
+            // The logits of three steps after `next`, read from `at` on.
+            let read = |tokens: &[i32], at: usize| -> Vec<Vec<u32>> {
+                let pick = Some((&Sampler::Greedy, &mut Draws::new(0)));
+                g.prefill_on(&tokens[at..], at, pick).unwrap();
+                let steps = tokens.len()..tokens.len() + 3;
+                steps
+                    .map(|p| ladder_support::bits(&g.decode(77, p).unwrap()))
+                    .collect()
+            };
+            let want = read(&next, 0);
+            read(&first, 0);
+            let at = g.resumes(first.len());
+            assert_eq!(at, 128, "{kv:?}: the last whole chunk");
+            assert!(read(&next, at) == want, "{kv:?}: from the cache");
+            read(&other, 0);
+            assert_eq!(g.resumes(0), 0, "{kv:?}: nothing in common");
+            assert!(read(&next, 128) != want, "{kv:?}: over the other's cache");
+            for host in [true, false] {
+                let kept = match host {
+                    true => g.keep_on_host(2 << 30),
+                    false => {
+                        g.keep_on_host(0).unwrap();
+                        g.keep_sequences(1 << 30)
+                    }
+                };
+                let what = if host { "the host" } else { "the card" };
+                assert!(kept.unwrap() >= 512, "{kv:?}: room on {what}");
+                read(&first, 0);
+                read(&other, 0);
+                let last = next.len() - 1;
+                assert_eq!(g.recalls(&next, last), 128, "{kv:?}: kept on {what}");
+                assert_eq!(g.recall(&next, last).unwrap(), 128);
+                assert!(read(&next, 128) == want, "{kv:?}: from {what}");
+            }
+            eprintln!("{kv:?}: gone on with from the cache, the host and the card, bit for bit");
+        }
+    });
+}

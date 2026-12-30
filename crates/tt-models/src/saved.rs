@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use burn::tensor::DType;
+use burn_tt::storage::{StorageFormat, TensorStorageExt};
 use burn_tt::{SharedStateTraces, TileRows, TtDevice, TtTensor};
 
 use crate::generate::{float_input, FixedShapeCache, GenerateError, Kept, Key, TracedBackend};
@@ -40,6 +41,8 @@ pub(crate) struct Pages {
 pub(crate) struct PageShapes {
     lies: Vec<Lies>,
     page: Vec<([usize; 4], DType)>,
+    /// How each of `page`'s tensors is stored: as its dtype says, but for a block-float cache.
+    stored: Vec<StorageFormat>,
     mark: Vec<([usize; 4], DType)>,
 }
 
@@ -49,10 +52,14 @@ impl PageShapes {
         cache: &C,
         chunk: usize,
     ) -> Option<Self> {
-        let state = cache.state();
-        let state: Vec<_> = state.iter().map(|t| (t.dims(), t.dtype())).collect();
+        let tensors = cache.state();
+        let state: Vec<_> = tensors.iter().map(|t| (t.dims(), t.dtype())).collect();
         let (running, passing) = (cache.running(), cache.passing());
-        Self::of_state(&state, &running, &passing, cache.max_len(), chunk)
+        let mut of = Self::of_state(&state, &running, &passing, cache.max_len(), chunk)?;
+        for (l, stored) in of.lies.iter().zip(&mut of.stored) {
+            *stored = tensors[l.i].storage_format();
+        }
+        Some(of)
     }
 
     /// [`Self::of`] a cache whose state tensors are `state`, those in `running` replaced or written
@@ -83,19 +90,25 @@ impl PageShapes {
             page.push(([1, heads, a_chunk, cols], dtype));
         }
         let mark = running.iter().map(|&i| state[i]).collect();
-        Some(Self { lies, page, mark })
+        let stored = vec![StorageFormat::F32; page.len()];
+        Some(Self {
+            lies,
+            page,
+            stored,
+            mark,
+        })
     }
 
     /// GDDR bytes of a page and of a mark, whole tiles.
     pub(crate) fn bytes(&self) -> [usize; 2] {
-        [&self.page, &self.mark].map(|of| {
-            of.iter()
-                .map(|([a, b, r, c], dtype)| {
-                    let rows = (a * b * r).next_multiple_of(32);
-                    rows * c.next_multiple_of(32) * dtype.size()
-                })
-                .sum()
-        })
+        let tiles = |[a, b, r, c]: [usize; 4]| (a * b * r).div_ceil(32) * c.div_ceil(32);
+        let plain = |&(d, dtype): &([usize; 4], DType)| tiles(d) * 32 * 32 * dtype.size();
+        let page = self.page.iter().zip(&self.stored);
+        let page = page.map(|(t, stored)| match stored.slot_bytes() {
+            Some(slot) => tiles(t.0) * slot,
+            None => plain(t),
+        });
+        [page.sum(), self.mark.iter().map(plain).sum()]
     }
 
     /// `pages` pages and `marks` marks on `device`, there once this returns: a request does not wait for
@@ -107,19 +120,24 @@ impl PageShapes {
     ) -> Result<Pages, GenerateError> {
         // One of each shape is uploaded and the rest made from it on the card: nothing of them is held on
         // the host, where `zeros` leaves its values.
-        let made = |of: &[([usize; 4], DType)], n: usize| {
+        let made = |of: &[([usize; 4], DType)], stored: &[StorageFormat], n: usize| {
             let mut all: Vec<Vec<TtTensor>> = (0..n).map(|_| Vec::new()).collect();
-            for &(d, t) in of {
+            for (i, &(d, t)) in of.iter().enumerate() {
                 let zeros = burn::tensor::Tensor::<B, 4>::zeros(d, (device, t));
+                let packed = stored.get(i).filter(|s| s.slot_bytes().is_some());
                 for one in &mut all {
-                    one.push(float_input(&(zeros.clone() + zeros.clone())));
+                    let zeros = zeros.clone() + zeros.clone();
+                    one.push(float_input(&match packed {
+                        Some(&s) => zeros.with_row_storage(s),
+                        None => zeros,
+                    }));
                 }
             }
             all
         };
         let made = Pages {
-            pages: made(&self.page, pages),
-            marks: made(&self.mark, marks),
+            pages: made(&self.page, &self.stored, pages),
+            marks: made(&self.mark, &[], marks),
             lies: self.lies,
         };
         B::sync(device).map_err(|e| GenerateError::Refused(e.to_string()))?;
