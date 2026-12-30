@@ -2,8 +2,6 @@
 //! accident. Conversions run on Tensix; B/NC only copy the packed payload.
 //! Conversion rounds ties-even, quiets NaNs and flushes BF16 subnormals to
 //! signed zero, matching Blackhole late pack narrowing.
-use std::sync::Arc;
-
 use tensix_isa::{
     backend::{self, Before, ConfigWords},
     cfg::generated::{global, thcon},
@@ -14,8 +12,14 @@ use tensix_isa::{
 };
 
 use crate::{
+    code::Programs,
     datapath,
-    sfpu::{kernel, Cond, Format, LReg, Program},
+    matmul::{late_math, LateMath},
+    memo::KeptPrograms,
+    sfpu::{
+        kernel::{self, LayoutKey},
+        Cond, Format, LReg, Program, Scope,
+    },
     tensor::{DramAlloc, DramTensor, Elem, Job, Pad, Placement, Result, Step, TensorError, Work},
 };
 
@@ -32,6 +36,27 @@ pub struct Bf16Tensor {
 }
 
 impl Bf16Tensor {
+    /// As `DramTensor::write_to`.
+    #[doc(hidden)]
+    pub fn write_to(&self, w: &mut crate::codec::Writer) {
+        w.len(self.rows);
+        w.len(self.cols);
+        self.placement.write_to(w);
+    }
+
+    /// As `DramTensor::read_from`.
+    #[doc(hidden)]
+    pub fn read_from(
+        r: &mut crate::codec::Reader,
+        of: &crate::lease::Restored,
+    ) -> Option<Bf16Tensor> {
+        Some(Bf16Tensor {
+            rows: r.size()?,
+            cols: r.size()?,
+            placement: of.placement(r)?,
+        })
+    }
+
     pub fn rows_view(&self, first_row: usize, rows: usize) -> Result<Self> {
         let end = first_row
             .checked_add(rows)
@@ -62,6 +87,10 @@ impl Bf16Tensor {
     pub fn slot(&self, tile: usize) -> DramRange {
         self.placement.slot(tile)
     }
+
+    pub fn placement(&self) -> &Placement {
+        &self.placement
+    }
 }
 
 pub(crate) fn transfer(range: DramRange, read: bool, l1: u64, bytes: u32) -> [u32; 8] {
@@ -80,15 +109,15 @@ pub(crate) fn transfer(range: DramRange, read: bool, l1: u64, bytes: u32) -> [u3
 /// Exact ties-even BF16 conversion on raw FP32 bits. Quiet NaNs retain their
 /// sign/high payload and cannot become infinity when the payload is discarded.
 fn quantize() -> Vec<Instruction> {
-    quantize_code(0).expand()
+    quantize_code(0, Scope::TILE).expand()
 }
 
 /// [`quantize`] of the tile in `Dst` rows `row..row + 64`, in place, as a role's slot holds it:
 /// the rounding every BF16 result takes once, before its pack (`sfpu::kernel::Out::Bf16`; roadmap
-/// W1, native BF16 arithmetic). Built for the rows [`crate::sfpu::with_rows`] names, as the op's
+/// W1, native BF16 arithmetic). Of what `scope` holds of it, as the op's
 /// own program before it is.
-pub(crate) fn quantize_code(row: u32) -> crate::code::Code {
-    let mut p = Program::new();
+pub(crate) fn quantize_code(row: u32, scope: Scope) -> crate::code::Code {
+    let mut p = Program::over(scope);
     p.for_each_row_group(64, |p, o| {
         let row = row + o;
         p.load(LReg::L0, Format::Int32, row);
@@ -126,15 +155,11 @@ pub(crate) fn quantize_code(row: u32) -> crate::code::Code {
 }
 
 /// [`quantize_code`] of `Dst` rows `row..row + 64`, its first `rows` tensor rows
-/// (`sfpu::with_rows`), as loop items for a role program the loop planner lowers
+/// (all from 32 on), as loop items for a role program the loop planner lowers
 /// (`loops::items_of`): a product's math role, which quantizes each BF16 output once its `K`
 /// chain is done (roadmap W1). From `Dst` row counter zero, as its row loops step it.
 pub(crate) fn quantize_items(row: u32, rows: u32) -> Vec<crate::loops::Item> {
-    let code = if rows >= 32 {
-        quantize_code(row)
-    } else {
-        crate::sfpu::with_rows(rows, || quantize_code(row))
-    };
+    let code = quantize_code(row, Scope::rows(rows.min(32)));
     let mut items = vec![crate::loops::Item::I(
         tensix_isa::isa::generated::encode::Setrwc::ZERO
             .dst(1)
@@ -145,11 +170,11 @@ pub(crate) fn quantize_items(row: u32, rows: u32) -> Vec<crate::loops::Item> {
     items
 }
 
-fn roles(layout: &kernel::Layout, compress: bool) -> [Vec<Instruction>; 3] {
+fn roles(layout: &kernel::Layout, compress: bool, late: LateMath) -> [Vec<Instruction>; 3] {
     let s = layout.sems;
     let mut unpack = datapath::thread_config();
     unpack.extend(datapath::clear_unpacker0_adcs());
-    let mut math = crate::matmul::math_prelude();
+    let mut math = crate::matmul::conversion_math(compress, late);
     if compress {
         unpack.extend(sync::take(s.free, Before::UNPACKER));
         let mut words = ConfigWords::new();
@@ -244,7 +269,12 @@ fn roles(layout: &kernel::Layout, compress: bool) -> [Vec<Instruction>; 3] {
 fn jobs(input: &Placement, output: &Placement, compress: bool) -> Result<Vec<Job>> {
     let layout = kernel::plan_layout(1, kernel::Operands::Unary)
         .map_err(|e| TensorError::Shape(e.to_string()))?;
-    let roles = Arc::new(roles(&layout, compress));
+    static KEPT: KeptPrograms<(LayoutKey, bool, LateMath), Programs> =
+        KeptPrograms::new("BF16 conversion programs");
+    let key = (layout.key(), compress, late_math());
+    let programs = KEPT.get_or_build(key, &layout, |keep, &(_, compress, late), layout| {
+        keep.plain(roles(layout, compress, late))
+    });
     Ok((0..input.tiles())
         .map(|t| {
             vec![
@@ -261,13 +291,7 @@ fn jobs(input: &Placement, output: &Placement, compress: bool) -> Result<Vec<Job
                         },
                     )],
                 },
-                Step::Kernel {
-                    roles: roles.clone(),
-                    init: layout.init.clone(),
-                    mop: Box::new([None; 3]),
-                    loops: Default::default(),
-                    half: None,
-                },
+                Step::kernel(programs.clone(), layout.init.clone(), None),
                 Step::List {
                     what: "BF16 scatter",
                     entries: vec![transfer(
@@ -334,13 +358,8 @@ pub(crate) fn repack_padded(
         cols,
         placement: alloc.alloc_slots(rows.div_ceil(32) * cols.div_ceil(32), TILE_SLOT)?,
     };
-    match repack_padded_into(input, sources, &output, padding) {
-        Ok((jobs, desc)) => Ok((output, jobs, desc)),
-        Err(error) => {
-            alloc.free(&output.placement);
-            Err(error)
-        }
-    }
+    let (jobs, desc) = repack_padded_into(input, sources, &output, padding)?;
+    Ok((output, jobs, desc))
 }
 
 /// Reuse a bounded staging allocation. Every output tile is initialized before
@@ -371,13 +390,8 @@ pub(crate) fn repack_many(
         placement: alloc.alloc_slots(rows.div_ceil(32) * cols.div_ceil(32), TILE_SLOT)?,
     };
     let mapping: Vec<_> = sources.iter().copied().map(Some).collect();
-    match repack_many_into(inputs, &mapping, &output, 0) {
-        Ok((jobs, desc)) => Ok((output, jobs, desc)),
-        Err(error) => {
-            alloc.free(&output.placement);
-            Err(error)
-        }
-    }
+    let (jobs, desc) = repack_many_into(inputs, &mapping, &output, 0)?;
+    Ok((output, jobs, desc))
 }
 
 pub(crate) fn zeros(
@@ -393,13 +407,8 @@ pub(crate) fn zeros(
         cols,
         placement: alloc.alloc_slots(rows.div_ceil(32) * cols.div_ceil(32), TILE_SLOT)?,
     };
-    match repack_many_into(&[], &vec![None; count], &output, 0) {
-        Ok((jobs, desc)) => Ok((output, jobs, desc)),
-        Err(error) => {
-            alloc.free(&output.placement);
-            Err(error)
-        }
-    }
+    let (jobs, desc) = repack_many_into(&[], &vec![None; count], &output, 0)?;
+    Ok((output, jobs, desc))
 }
 
 /// `src`'s bits copied into `dst`, an existing allocation of the same shape (whose identity a
@@ -475,7 +484,9 @@ fn repack_many_into(
 }
 
 /// The halfword repack of `output`'s `tiles` (a job each, in that order): element `i` (row-major
-/// over `output`) from `source(i)`, padding where `None`. The mapping is already checked.
+/// over `output`) from `source(i)`, padding where `None`. The mapping is already checked. An output
+/// tile that is one source tile ([`crate::tensor::whole_source_tile`]) is read and written, no
+/// halfword copied.
 /// Returns the jobs and what they touch: the inputs a source names, and `output`, which a tile
 /// of more than one batch reads back too.
 fn repack_tiles(
@@ -502,6 +513,20 @@ fn repack_tiles(
     let ct = cols.div_ceil(32);
     let mut jobs = Vec::new();
     for &tile in tiles {
+        let at = [tile / ct, tile % ct];
+        if let Some((i, [r, c])) = crate::tensor::whole_source_tile(source, [rows, cols], at) {
+            let from = inputs[i].slot(r * inputs[i].cols.div_ceil(32) + c);
+            used.insert(i);
+            jobs.push(vec![Step::Transfer {
+                what: "BF16 bit repack",
+                depth: 1,
+                batches: vec![TransferBatch {
+                    read: vec![transfer(from, true, dst, TILE_SLOT as u32)],
+                    write: vec![transfer(output.slot(tile), false, dst, 2048)],
+                }],
+            }]);
+            continue;
+        }
         let mut by_tile = std::collections::BTreeMap::<(usize, usize), Vec<(usize, usize)>>::new();
         for r in 0..32.min(rows - tile / ct * 32) {
             for c in 0..32.min(cols - tile % ct * 32) {
@@ -545,7 +570,17 @@ fn repack_tiles(
         for ((source, source_tile), pairs) in by_tile {
             let input = inputs[source];
             used.insert(source);
-            for chunk in pairs.chunks(200) {
+            // Consecutive datums on both sides as one run, and single datums a constant step apart
+            // one strided copy (`crate::tensor::fold_copies`), the datums' order kept.
+            let mut runs = Vec::<(usize, usize, usize)>::new();
+            for &(from, to) in &pairs {
+                match runs.last_mut() {
+                    Some((f, t, n)) if (*f + *n, *t + *n) == (from, to) => *n += 1,
+                    _ => runs.push((from, to, 1)),
+                }
+            }
+            let copies = crate::tensor::fold_copies(&runs, 2);
+            for chunk in copies.chunks(200) {
                 let mut read = Vec::new();
                 if !batches.is_empty() {
                     read.push(transfer(out_range, true, dst, TILE_SLOT as u32));
@@ -559,18 +594,11 @@ fn repack_tiles(
                     src,
                     TILE_SLOT as u32,
                 ));
-                read.extend(chunk.iter().map(|&(from, to)| {
-                    [
-                        op::COPY_HALFWORDS,
-                        (src + TILE_DATA + from as u64 * 2) as u32,
-                        (dst + TILE_DATA + to as u64 * 2) as u32,
-                        1,
-                        2,
-                        2,
-                        0,
-                        0,
-                    ]
-                }));
+                read.extend(
+                    chunk
+                        .iter()
+                        .map(|c| c.entry((src + TILE_DATA) as u32, (dst + TILE_DATA) as u32)),
+                );
                 batches.push(TransferBatch {
                     read,
                     write: vec![transfer(out_range, false, dst, 2048)],
@@ -599,6 +627,16 @@ fn repack_tiles(
 
 #[cfg(test)]
 mod tests {
+    /// The unpacker writes `Dst` with nothing ordering it after the math role's start
+    /// (`step94_bfp_storage`'s late math thread): that role must not clear it.
+    #[test]
+    fn a_math_role_whose_tile_is_unpacked_to_dst_does_not_clear_it() {
+        let layout = crate::sfpu::kernel::plan_layout(1, crate::sfpu::kernel::Operands::Unary);
+        let layout = layout.unwrap();
+        let clear = tensix_isa::isa::generated::encode::zeroacc(3, 0, 0, 0).unwrap();
+        assert!(!super::roles(&layout, true, Default::default())[1].contains(&clear));
+    }
+
     #[test]
     fn quantization_preserves_zero_and_rounds_ties_even() {
         let values: Vec<_> = (0..1024)
@@ -671,11 +709,7 @@ mod tests {
     fn quantize_items_are_the_quantize() {
         use crate::loops::{frontend_stream, lower_with, Item};
         for rows in [32, 16, 8, 1] {
-            let code = if rows == 32 {
-                super::quantize_code(128)
-            } else {
-                crate::sfpu::with_rows(rows, || super::quantize_code(128))
-            };
+            let code = super::quantize_code(128, crate::sfpu::Scope::rows(rows));
             let want = frontend_stream(&code.expand(), None).unwrap();
             let items = super::quantize_items(128, rows);
             assert_eq!(Item::unrolled(&items[1..]), want, "{rows} rows");

@@ -11,6 +11,7 @@ use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
+use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
@@ -31,7 +32,7 @@ fn with_tiles(count: usize, test: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_
             .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/plans/prefill-operand-reuse.md`; `step229` gates those).
+        // (`docs/guide/matmul.md`; `step229` gates those).
         session.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         session.set_pipeline(true);
         test(&mut session);
@@ -52,7 +53,7 @@ fn with_tiles(count: usize, test: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
             .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/plans/prefill-operand-reuse.md`; `step229` gates those).
+        // (`docs/guide/matmul.md`; `step229` gates those).
         session.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         session.set_pipeline(true);
         test(&mut session);
@@ -271,12 +272,9 @@ fn streaming_matmul_and_reduction_match_flex() {
             let run = |session: &mut Session<_>| {
                 let product = session
                     .matmul_dram(
+                        Operand::transposed(&input),
                         &input,
-                        true,
-                        &input,
-                        false,
-                        SrcRoute::Tf32FromFp32,
-                        Fidelity::HiFi4,
+                        (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                         BUDGET,
                     )
                     .unwrap();
@@ -299,12 +297,9 @@ fn streaming_matmul_and_reduction_match_flex() {
             session.begin_trace().unwrap();
             let product = session
                 .matmul_dram(
+                    Operand::transposed(&input),
                     &input,
-                    true,
-                    &input,
-                    false,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                     BUDGET,
                 )
                 .unwrap();
@@ -362,7 +357,12 @@ fn streaming_matmul_matches_flex_at_every_fidelity_and_source_format() {
                 for overlap in [false, true] {
                     session.set_pipeline(overlap);
                     let output = session
-                        .matmul_dram(&input, false, &input, true, route, fidelity, BUDGET)
+                        .matmul_dram(
+                            &input,
+                            Operand::transposed(&input),
+                            (route, fidelity),
+                            BUDGET,
+                        )
                         .unwrap();
                     assert_eq!(
                         bits(&session.download(&output).unwrap()),
@@ -472,7 +472,7 @@ fn firmware_configuration_is_fixed_and_rejected_during_capture() {
             .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/plans/prefill-operand-reuse.md`; `step229` gates those).
+        // (`docs/guide/matmul.md`; `step229` gates those).
         session.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         session.set_pipeline(true);
     });
@@ -1168,11 +1168,8 @@ fn streaming_performance_sweep() {
                             session
                                 .matmul_dram(
                                     &input,
-                                    false,
                                     &input,
-                                    false,
-                                    SrcRoute::Tf32FromFp32,
-                                    Fidelity::HiFi4,
+                                    (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                                     BUDGET,
                                 )
                                 .unwrap()
@@ -1246,12 +1243,9 @@ fn streaming_stress() {
             let run = |session: &mut Session<_>| {
                 let product = session
                     .matmul_dram(
+                        Operand::transposed(&input),
                         &input,
-                        true,
-                        &input,
-                        false,
-                        SrcRoute::Tf32FromFp32,
-                        Fidelity::HiFi4,
+                        (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                         BUDGET,
                     )
                     .unwrap();

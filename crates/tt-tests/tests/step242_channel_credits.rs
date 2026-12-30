@@ -1,6 +1,6 @@
 //! Cross-core channels: a producer tile hands pages to consumer tiles through a ring, each page
 //! granted by a NoC atomic credit (`op::CREDIT`) and each slot freed by one back, every wait a
-//! fenced poll of a credit word (`op::WAIT_CREDIT`) (`docs/completed-plans/dataflow-compiler.md` F2,
+//! fenced poll of a credit word (`op::WAIT_CREDIT`) (`docs/learnings/dataflow-compiler.md` §7,
 //! `tt_kernels::channel::Ring`).
 //!
 //! The claims:
@@ -390,7 +390,7 @@ fn a_malformed_credit_is_refused() {
         let outside = [op::CREDIT, x, y, window().start as u32 - 16, 1, 0, 0, 0];
         for e in [not_ours, outside] {
             match rig.producer.enqueue(d, &w, &[e]) {
-                Err(DmError::Invalid(code)) => assert_eq!(code, dm::error::RANGE, "{e:x?}"),
+                Err(DmError::Invalid(code)) => assert_eq!(code, dm::MoverError::RANGE, "{e:x?}"),
                 other => panic!("the host took {e:x?}: {other:?}"),
             }
         }

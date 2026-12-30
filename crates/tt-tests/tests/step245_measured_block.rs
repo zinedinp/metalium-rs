@@ -1,4 +1,4 @@
-//! A measured block choice (`docs/completed-plans/dataflow-compiler.md` F4b.2, H9;
+//! A measured block choice (`docs/learnings/dataflow-compiler.md`, H9;
 //! `tensor::BlockStream::Measured`): the first time a product's question is planned
 //! (`tensor::BlockQuestion`), the session times its candidates (`tensor::block_stream_candidates`:
 //! `Auto`'s block, unpulled and pulled, and the blocks measured fastest at prefill shapes), climbs
@@ -25,6 +25,9 @@
 //!   capture applying its plan holds (it refuses a pass whose ops or tensors are not its own).
 //! - **A measurement times its copies stored whole**, under a capture stored as layer sub-traces
 //!   (silicon only).
+//! - **Another build of the kernels times an earlier one's fastest alone** (`tt_kernels::shortlist`),
+//!   and chooses as a full search does; one candidate off the time it took, or another key, and it
+//!   searches in full.
 //! - **The negative control:** a pause that does not move the capture's barrier targets and
 //!   generations past what ran in it (`session::probe_pause_unrebased`) makes the paused plan
 //!   pass's replay fail or differ.
@@ -35,7 +38,7 @@ use std::sync::Mutex;
 
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, MEASURE_MOST, MEASURE_ROUNDS, MEASURE_STARTS};
-use tt_kernels::tensor::{self, BlockChoice, BlockStream, DramTensor, Reuse};
+use tt_kernels::tensor::{self, BlockChoice, BlockSource, BlockStream, DramTensor, Reuse};
 use tt_kernels::tile_op::reuse::AUTO_HOLDERS;
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
@@ -143,15 +146,7 @@ fn product<T: tt_device::Transport>(
     b: &DramTensor,
 ) -> Vec<f32> {
     let out = s
-        .matmul_dram(
-            a,
-            false,
-            b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            BUDGET * 40,
-        )
+        .matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET * 40)
         .unwrap();
     let v = s.download(&out).unwrap();
     s.free(out).unwrap();
@@ -166,15 +161,7 @@ fn traced_product<T: tt_device::Transport>(
 ) -> Vec<f32> {
     s.begin_trace().unwrap();
     let out = s
-        .matmul_dram(
-            a,
-            false,
-            b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            BUDGET * 40,
-        )
+        .matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET * 40)
         .unwrap();
     let id = s.end_trace().unwrap();
     s.replay(id).unwrap();
@@ -195,9 +182,7 @@ fn measuring<T: tt_device::Transport>(
     s.set_block_stream(BlockStream::Measured);
     s.set_operand_reuse(Reuse::Auto).unwrap();
     s.probe_block_scores(Some(score));
-    let q = s
-        .block_question_of((a, false), (b, false), Fidelity::HiFi4)
-        .unwrap()?;
+    let q = s.block_question_of(a, b, Fidelity::HiFi4).unwrap()?;
     let listed = tensor::block_stream_candidates(&q, Some(pulled()));
     *LISTED.lock().unwrap() = listed.clone();
     Some((q, listed))
@@ -219,9 +204,74 @@ const SHAPES: [[usize; 3]; 4] = [
     [64, 512, 512],
 ];
 
-/// [`chain`]'s product: blocked with four candidates on eight units, and the residency planner
+/// Products of few tiles with several candidates on eight units, for what is claimed of the choice
+/// rather than of a product: the second fastest listed (by the gate's order) of each has a
+/// neighbour that is none of the fastest's, the first's the same block with `A` pulled, the
+/// second's a lower block.
+const SMALL: [[usize; 3]; 2] = [[128, 128, 128], [300, 128, 128]];
+
+/// [`chain`]'s product: blocked with several candidates on eight units, and the residency planner
 /// keeps some of the chain in L1 (it keeps nothing of `SHAPES[0]`'s).
-const CHAIN: [usize; 3] = [128, 768, 512];
+const CHAIN: [usize; 3] = [128, 256, 128];
+
+/// [`CHAIN`] for a capture in segments, larger: in one of `CHAIN`, a unit that sets its state again
+/// after the pause also reads from GDDR once more (`op::READ`), which [`same_but_setup`] does not
+/// allow for.
+const SEGMENTED_CHAIN: [usize; 3] = [128, 768, 512];
+
+/// Who a capture of `a @ b` says chose its block.
+fn source<T: tt_device::Transport>(
+    s: &mut Session<T>,
+    a: &DramTensor,
+    b: &DramTensor,
+) -> BlockSource {
+    s.set_count_trace_bytes(true);
+    s.begin_trace().unwrap();
+    let out = s
+        .matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET * 40)
+        .unwrap();
+    let id = s.end_trace().unwrap();
+    let products: Vec<_> = s
+        .trace_ops(id)
+        .unwrap()
+        .iter()
+        .flat_map(|op| op.products.clone())
+        .collect();
+    s.set_count_trace_bytes(false);
+    s.free(out).unwrap();
+    s.release_trace(id).unwrap();
+    assert_eq!(products.len(), 1, "one product: {products:?}");
+    products[0].by
+}
+
+/// With measuring off a product set to be measured runs the planner's block, and its record says
+/// nothing was timed. **Controls:** the same product measured, modelled and forced, each named so.
+#[test]
+fn a_product_says_who_chose_its_block() {
+    with_session(|s| {
+        let [m, k, n] = SMALL[0];
+        let a = s.upload(&values(m * k, m), m, k).unwrap();
+        let b = s.upload(&values(k * n, n), k, n).unwrap();
+        measuring(s, &a, &b).expect("a blocked product");
+        s.set_measurement(false);
+        let before = scored().len();
+        assert_eq!(source(s, &a, &b), BlockSource::Unmeasured);
+        assert_eq!(scored().len(), before, "nothing is timed");
+        assert_eq!(tensor::measured().len(), 1, "the planner's pick was kept");
+        // Asked again, the kept pick is still nobody's measurement.
+        assert_eq!(source(s, &a, &b), BlockSource::Unmeasured);
+
+        s.set_measurement(true);
+        let (_, listed) = measuring(s, &a, &b).expect("a blocked product");
+        assert_eq!(source(s, &a, &b), BlockSource::Measured);
+        modelled(s);
+        assert_eq!(source(s, &a, &b), BlockSource::Planner);
+        s.set_block_stream(BlockStream::Fixed(listed[0].block));
+        assert_eq!(source(s, &a, &b), BlockSource::Forced);
+        s.free(a).unwrap();
+        s.free(b).unwrap();
+    });
+}
 
 #[test]
 fn a_measured_product_runs_its_chosen_candidate_bit_for_bit_and_times_once() {
@@ -345,8 +395,7 @@ fn measured_under<T: tt_device::Transport>(
 #[test]
 fn a_measured_choice_climbs_from_more_than_the_fastest_listed() {
     with_session(|s| {
-        let mut tested = 0;
-        for [m, k, n] in SHAPES {
+        for [m, k, n] in SMALL {
             let what = format!("[{m},{k}]@[{k},{n}]");
             let a = s.upload(&values(m * k, m), m, k).unwrap();
             let b = s.upload(&values(k * n, n), k, n).unwrap();
@@ -354,30 +403,22 @@ fn a_measured_choice_climbs_from_more_than_the_fastest_listed() {
             let want = product(s, &a, &b);
             let (q, listed) = measuring(s, &a, &b).expect("a blocked product");
             let p = Some(pulled());
-            let far = match listed[..] {
-                [.., second, last] => {
-                    let by_last = tensor::block_stream_neighbours(&q, last, p);
-                    tensor::block_stream_neighbours(&q, second, p)
-                        .into_iter()
-                        .find(|n| !listed.contains(n) && !by_last.contains(n))
-                }
-                _ => None,
+            let [.., second, last] = listed[..] else {
+                panic!("{what}: two candidates wanted: {listed:?}");
             };
-            if let Some(far) = far {
-                // The fastest listed scores 10, the second 20; `far`, one step from the second
-                // and none from the fastest, 5.
-                let (choice, _) = measured_under(s, &a, &b, &want, vec![(far, vec![5.0])], &what);
-                eprintln!("{what}: chose {choice:?}, the far peak {far:?}");
-                assert_eq!(choice, Some(far), "{what}: the second start's peak");
-                tested += 1;
-            }
+            let by_last = tensor::block_stream_neighbours(&q, last, p);
+            let far = tensor::block_stream_neighbours(&q, second, p)
+                .into_iter()
+                .find(|n| !listed.contains(n) && !by_last.contains(n))
+                .unwrap_or_else(|| panic!("{what}: no peak one step from the second start alone"));
+            // The fastest listed scores 10, the second 20; `far`, one step from the second
+            // and none from the fastest, 5.
+            let (choice, _) = measured_under(s, &a, &b, &want, vec![(far, vec![5.0])], &what);
+            eprintln!("{what}: chose {choice:?}, the far peak {far:?}");
+            assert_eq!(choice, Some(far), "{what}: the second start's peak");
             s.free(a).unwrap();
             s.free(b).unwrap();
         }
-        assert!(
-            tested > 0,
-            "no shape had a peak one step from the second start alone"
-        );
     });
 }
 
@@ -386,7 +427,7 @@ fn a_measured_choice_climbs_from_more_than_the_fastest_listed() {
 #[test]
 fn a_near_tie_is_timed_again_and_the_median_decides() {
     with_session(|s| {
-        let [m, k, n] = SHAPES[0];
+        let [m, k, n] = SMALL[0];
         let what = format!("[{m},{k}]@[{k},{n}]");
         let a = s.upload(&values(m * k, m), m, k).unwrap();
         let b = s.upload(&values(k * n, n), k, n).unwrap();
@@ -431,11 +472,8 @@ fn chain<T: tt_device::Transport>(
     let y = s
         .matmul_dram(
             &e,
-            false,
             b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
+            (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
             BUDGET * 40,
         )
         .unwrap();
@@ -615,4 +653,399 @@ fn a_pause_that_does_not_rebase_the_capture_is_caught() {
         };
         assert!(caught, "an unrebased pause replayed as the chain");
     });
+}
+
+/// Distinct SFPU ops, each its own programs: what fills a unit's program cache before a product.
+fn prefix<T: tt_device::Transport>(s: &mut Session<T>, x: &DramTensor) {
+    use tt_kernels::sfpu::ops::kind_sfpu::*;
+    for kind in [LOG, SQRT, EXP, TANH, SIGMOID, SIN, COS, ATAN] {
+        let op = tensor::Eltwise {
+            kind,
+            scalar: 0.0,
+            scalar2: 0.0,
+        };
+        let y = s.eltwise(op, x, None).unwrap();
+        s.free(y).unwrap();
+    }
+}
+
+/// What the trace `id`'s fullest unit keeps in its cache, bytes.
+fn program_bytes<T: tt_device::Transport>(s: &Session<T>, id: tt_kernels::trace::TraceId) -> u64 {
+    let feet = s.trace_footprint(id).unwrap();
+    feet.iter()
+        .flatten()
+        .map(|f| f.program_bytes)
+        .max()
+        .unwrap()
+}
+
+/// Programs past any cache the gates cut: a capture that begins with these begins segments.
+fn long_prefix<T: tt_device::Transport>(s: &mut Session<T>, x: &DramTensor) {
+    use tt_kernels::sfpu::ops::kind_sfpu::*;
+    prefix(s, x);
+    for scalar in [0.5, 1.5, 2.5, 3.5] {
+        for kind in [
+            CLAMP_MIN, CLAMP_MAX, LEAKY_RELU, DIV_SCALAR, EQ_S, GT_S, LT_S,
+        ] {
+            let op = tensor::Eltwise {
+                kind,
+                scalar,
+                scalar2: 0.0,
+            };
+            let y = s.eltwise(op, x, None).unwrap();
+            s.free(y).unwrap();
+        }
+    }
+    prefix(s, x);
+}
+
+/// The largest program footprint of `listed`'s candidates for `a @ b`, each captured alone.
+fn largest_candidate<T: tt_device::Transport>(
+    s: &mut Session<T>,
+    (a, b): (&DramTensor, &DramTensor),
+    listed: &[BlockChoice],
+) -> u64 {
+    let mut largest = 0;
+    for c in listed {
+        s.set_block_stream(BlockStream::Fixed(c.block));
+        s.set_operand_reuse(c.reuse).unwrap();
+        s.begin_trace().unwrap();
+        let (route, f) = (SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
+        let y = s.matmul_dram(a, b, (route, f), BUDGET * 40);
+        let y = y.unwrap();
+        let id = s.end_trace().unwrap();
+        largest = largest.max(program_bytes(s, id));
+        s.free(y).unwrap();
+        s.release_trace(id).unwrap();
+    }
+    largest
+}
+
+/// `before`, then [`chain`], captured as a plan pass and replayed twice: the record, the copies
+/// in its streams, and whether the run and each replay equal `want`.
+fn full_pass<T: tt_device::Transport>(
+    s: &mut Session<T>,
+    before: impl Fn(&mut Session<T>),
+    (a, b): (&DramTensor, &DramTensor),
+    want: &[f32],
+) -> (Recorded, u64, Vec<bool>) {
+    s.begin_trace_plan_pass().unwrap();
+    before(s);
+    let z = chain(s, a, b);
+    let id = s.end_trace().unwrap_or_else(|e| panic!("{e}"));
+    let rec = recorded(s, id);
+    let feet = s.trace_footprint(id).unwrap();
+    let copied = feet.iter().flatten().map(|f| f.stream_restore_bytes).sum();
+    let equal = |v: Vec<f32>| v.iter().zip(want).all(|(x, y)| x.to_bits() == y.to_bits());
+    let mut same = vec![s.download(&z).is_ok_and(equal)];
+    for _ in 0..2 {
+        same.push(s.replay(id).is_ok() && s.download(&z).is_ok_and(equal));
+    }
+    s.free(z).unwrap();
+    s.release_trace(id).unwrap();
+    (rec, copied, same)
+}
+
+/// A measurement in a cache the capture has nearly filled: with the capture's programs set aside
+/// (`Session::programs_aside`) every candidate captures, the programs come back word for word
+/// (read back from L1), the capture is the one taken with the choice kept, copies and all, and a
+/// trace replayed before the measurement replays right after it. The control: beside the
+/// capture's programs candidates do not capture.
+#[test]
+fn a_measurement_in_a_full_cache_times_every_candidate() {
+    use tt_kernels::session::{probe_unrepaired, probe_verify_aside, UNREPAIRED_ROOM};
+    with_session(|s| {
+        let [m, k, n] = CHAIN;
+        let a = s.upload(&values(m * k, 1), m, k).unwrap();
+        let b = s.upload(&values(k * n, 2), k, n).unwrap();
+        let x = s.upload(&values(256 * 256, 3), 256, 256).unwrap();
+        modelled(s);
+        let z = chain(s, &a, &b);
+        let want = s.download(&z).unwrap();
+        s.free(z).unwrap();
+
+        // The cache cut to the largest candidate's programs and a little more, less than the
+        // prefix takes: alone that candidate fits, beside the prefix it does not.
+        s.begin_trace().unwrap();
+        prefix(s, &x);
+        let id = s.end_trace().unwrap();
+        let filled = program_bytes(s, id);
+        s.release_trace(id).unwrap();
+        let (_, listed) = measuring(s, &a, &b).expect("a blocked product");
+        let largest = largest_candidate(s, (&a, &b), &listed);
+        let cache = (largest + 1024).next_multiple_of(16);
+        eprintln!(
+            "the prefix holds {filled} bytes, the largest candidate {largest}; cache {cache}"
+        );
+        assert!(
+            filled > 2048,
+            "the prefix leaves the largest candidate room"
+        );
+        s.limit_program_cache(cache).unwrap();
+        let verified = probe_verify_aside(true);
+
+        // A trace of its own, replayed on either side of the measurement.
+        modelled(s);
+        s.begin_trace().unwrap();
+        let kept = chain(s, &a, &b);
+        let kept_id = s.end_trace().unwrap();
+        for i in 0..2 {
+            s.replay(kept_id).unwrap();
+            same(&s.download(&kept).unwrap(), &want, &format!("replay {i}"));
+        }
+
+        measuring(s, &a, &b).unwrap();
+        let before = scored().len();
+        let (paused, copied, ok) = full_pass(s, |s| prefix(s, &x), (&a, &b), &want);
+        let timed = scored()[before..].to_vec();
+        for c in &listed {
+            assert!(timed.contains(c), "{c:?} did not capture");
+        }
+        let (_, Some(choice), Some(_)) = tensor::measured()[0] else {
+            panic!("the product was not measured");
+        };
+        assert_eq!(Some(&choice), listed.last(), "the gate's order chooses");
+        assert!(ok.iter().all(|&x| x), "the paused pass, replayed: {ok:?}");
+        let verified = probe_verify_aside(true) - verified;
+        assert!(verified > 0, "no program was read back");
+        s.replay(kept_id).unwrap();
+        same(&s.download(&kept).unwrap(), &want, "the replay after it");
+
+        // The choice kept: nothing paused, the same capture.
+        let before = scored().len();
+        let (unpaused, copied_u, ok) = full_pass(s, |s| prefix(s, &x), (&a, &b), &want);
+        assert_eq!(scored().len(), before, "measured again");
+        assert!(ok.iter().all(|&x| x), "the unpaused pass, replayed: {ok:?}");
+        same_but_setup(&paused, &unpaused);
+        assert_eq!(copied, copied_u, "the streams copy other program bytes");
+        eprintln!(
+            "{} candidates timed, {verified} programs read back, {copied} bytes copied a replay",
+            timed.len()
+        );
+
+        // Beside the capture's programs.
+        probe_unrepaired(UNREPAIRED_ROOM);
+        measuring(s, &a, &b).unwrap();
+        let before = scored().len();
+        let _ = full_pass(s, |s| prefix(s, &x), (&a, &b), &want);
+        let timed = scored()[before..].to_vec();
+        let missing = listed.iter().filter(|c| !timed.contains(c)).count();
+        eprintln!(
+            "beside the capture's programs {missing} of {} did not capture",
+            listed.len()
+        );
+        assert!(missing > 0, "the cache was not full: the control passed");
+        probe_unrepaired(0);
+    });
+}
+
+/// The same in a capture whose own programs are more than a cache holds, as a model's chunk: it
+/// has begun program segments when the product is measured. Every candidate captures, none of them
+/// in segments, and the capture's segments and copies are those of the pass with the choice kept.
+/// The control: measured beside the capture's programs, and let begin segments there, a product
+/// is left unmeasured or its candidates skipped.
+#[test]
+fn a_measurement_in_a_segmented_capture_times_every_candidate() {
+    use tt_kernels::session::{probe_unrepaired, UNREPAIRED_ROOM, UNREPAIRED_SEGMENTS};
+    with_session(|s| {
+        let [m, k, n] = SEGMENTED_CHAIN;
+        let a = s.upload(&values(m * k, 1), m, k).unwrap();
+        let b = s.upload(&values(k * n, 2), k, n).unwrap();
+        let x = s.upload(&values(256 * 256, 3), 256, 256).unwrap();
+        modelled(s);
+        let z = chain(s, &a, &b);
+        let want = s.download(&z).unwrap();
+        s.free(z).unwrap();
+        let (_, listed) = measuring(s, &a, &b).expect("a blocked product");
+        let cache = (largest_candidate(s, (&a, &b), &listed) + 1024).next_multiple_of(16);
+        s.limit_program_cache(cache).unwrap();
+
+        // A segmented trace of its own (in the block the measurement will choose), replayed until
+        // its program records are kept: the measurement must end them.
+        let chosen = *listed.last().unwrap();
+        modelled(s);
+        s.set_block_stream(BlockStream::Fixed(chosen.block));
+        s.set_operand_reuse(chosen.reuse).unwrap();
+        s.begin_trace().unwrap();
+        long_prefix(s, &x);
+        let own = chain(s, &a, &b);
+        let own_id = s.end_trace().unwrap();
+        let replayed = |s: &mut Session<_>, what: &str| {
+            let kept = s.kept_replays();
+            s.replay(own_id).unwrap();
+            same(&s.download(&own).unwrap(), &want, what);
+            s.kept_replays() - kept
+        };
+        replayed(s, "the first replay");
+        replayed(s, "the second");
+        assert!(replayed(s, "the third") > 0, "no record was kept");
+
+        measuring(s, &a, &b).unwrap();
+        let before = scored().len();
+        let (paused, copied, ok) = full_pass(s, |s| long_prefix(s, &x), (&a, &b), &want);
+        assert!(
+            copied > 0,
+            "the capture began no segment: nothing is tested"
+        );
+        let after = replayed(s, "the replay after a measurement");
+        assert_eq!(after, 0, "a record from before the measurement was used");
+        let timed = scored()[before..].to_vec();
+        for c in &listed {
+            assert!(timed.contains(c), "{c:?} did not capture");
+        }
+        assert!(tensor::measured()[0].2.is_some(), "not measured");
+        assert!(ok.iter().all(|&x| x), "the paused pass, replayed: {ok:?}");
+        let (unpaused, copied_u, ok) = full_pass(s, |s| long_prefix(s, &x), (&a, &b), &want);
+        assert!(ok.iter().all(|&x| x), "the unpaused pass, replayed: {ok:?}");
+        same_but_setup(&paused, &unpaused);
+        assert_eq!(copied, copied_u, "the streams copy other program bytes");
+        eprintln!(
+            "cache {cache}: {} timed, {copied} bytes copied a replay",
+            timed.len()
+        );
+
+        probe_unrepaired(UNREPAIRED_ROOM | UNREPAIRED_SEGMENTS);
+        measuring(s, &a, &b).unwrap();
+        let before = scored().len();
+        let _ = full_pass(s, |s| long_prefix(s, &x), (&a, &b), &want);
+        probe_unrepaired(0);
+        let timed = scored()[before..].to_vec();
+        let missing = listed.iter().filter(|c| !timed.contains(c)).count();
+        let unmeasured = tensor::measured()[0].2.is_none();
+        eprintln!(
+            "beside its programs, segments allowed: {missing} skipped, unmeasured {unmeasured}"
+        );
+        assert!(
+            unmeasured || missing > 0,
+            "measured beside the capture: the control passed"
+        );
+    });
+}
+
+/// One build's process measuring `shape`'s product under `scores`: what it timed, in order, its
+/// choice, and the product's bits the same as the eager one's. `build` names the block choices'
+/// file and `key` the shortlists', both under `dir`.
+fn build_measures(
+    dir: &std::path::Path,
+    (build, key): (u32, u32),
+    [m, k, n]: [usize; 3],
+    scores: tt_kernels::session::BlockScores,
+) -> (Vec<String>, String) {
+    use tt_kernels::cache::Fingerprint;
+    let what = format!("[{m},{k}]@[{k},{n}], build {build}, key {key}");
+    let out = dir.join("timed");
+    with_session(|s| {
+        std::env::set_var("TT_CACHE_DIR", dir);
+        let a = s.upload(&values(m * k, m), m, k).unwrap();
+        let b = s.upload(&values(k * n, n), k, n).unwrap();
+        modelled(s);
+        let want = product(s, &a, &b);
+        // One tile row asks no block question: its candidates are the session's own.
+        let _ = measuring(s, &a, &b);
+        s.probe_block_scores(Some(scores));
+        tensor::use_block_cache(Fingerprint::new("gate-build", build)).expect("caches are on");
+        tt_kernels::shortlist::use_file(Fingerprint::new("gate-key", key)).unwrap();
+        same(&traced_product(s, &a, &b), &want, &what);
+        let choice = match (&tensor::measured()[..], &tensor::thin_measured()[..]) {
+            ([(_, choice, _)], []) => format!("{choice:?}"),
+            ([], [(_, choice, _)]) => format!("{choice:?}"),
+            other => panic!("{what}: one question: {other:?}"),
+        };
+        let mut lines = vec![choice];
+        lines.extend(scored().iter().map(|c| format!("{c:?}")));
+        std::fs::write(&out, lines.join("\n")).unwrap();
+        s.free(a).unwrap();
+        s.free(b).unwrap();
+    });
+    let text = std::fs::read_to_string(&out).unwrap();
+    let mut lines = text.lines().map(str::to_string);
+    let choice = lines.next().unwrap();
+    let timed: Vec<String> = lines.collect();
+    eprintln!("{what}: {} timed, chose {choice}", timed.len());
+    (timed, choice)
+}
+
+/// [`score`], its fastest candidate a fifth slower: still the fastest.
+fn score_moved(block: [usize; 3], reuse: Reuse, us: f64) -> f64 {
+    let s = score(block, reuse, us);
+    if s == 1.0 {
+        1.2
+    } else {
+        s
+    }
+}
+
+/// A one-tile-row candidate's score: another for each, none within a tenth of the next.
+fn thin_score(block: [usize; 3], reuse: Reuse, _us: f64) -> f64 {
+    let c = BlockChoice { block, reuse };
+    SCORED.lock().unwrap().push(c);
+    // The blocks' `K` chunks are powers of two and none is over ten columns wide; eight units
+    // are too few for any candidate to pull `A`.
+    let [_, kq, nb] = block;
+    1.2f64.powi((kq.checked_ilog2().unwrap_or(0) as usize * 11 + nb) as i32)
+}
+
+/// [`thin_score`], every candidate that is no block a fifth faster: the kind changed.
+fn thin_score_moved(block: [usize; 3], reuse: Reuse, us: f64) -> f64 {
+    let s = thin_score(block, reuse, us);
+    if block == [0; 3] {
+        s / 1.2
+    } else {
+        s
+    }
+}
+
+/// A build of the kernels that has not measured a product times what another build timed fastest,
+/// and no more, where each takes the time it took; its choice is the full search's, and so are the
+/// product's bits. **Controls:** one candidate off its time, and it searches in full and keeps the
+/// new times for the next build; another key (other product code, firmware or knobs), and it
+/// searches in full.
+#[test]
+#[cfg_attr(
+    feature = "silicon",
+    ignore = "the gate's own scores, which a card keeps no list of: simulator only"
+)]
+fn another_build_times_an_earlier_one_s_fastest_alone() {
+    let dir = std::env::temp_dir().join(format!("tt-step245-lists-{}", std::process::id()));
+    type Scores = tt_kernels::session::BlockScores;
+    // A one-tile-row product, wide enough that blocks of a unit's whole share are candidates too,
+    // and a short chunk's: each full search is many captures.
+    let all: [([usize; 3], Scores, Scores); 2] = [
+        ([8, 512, 2560], thin_score, thin_score_moved),
+        (SHAPES[3], score, score_moved),
+    ];
+    for (i, (shape, scores, moved)) in all.into_iter().enumerate() {
+        let dir = dir.join(i.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let (full, choice) = build_measures(&dir, (1, 1), shape, scores);
+        let (short, chosen) = build_measures(&dir, (2, 1), shape, scores);
+        assert_eq!(chosen, choice, "{shape:?}: the full search's choice");
+        assert!(
+            short.iter().all(|c| full.contains(c)),
+            "{shape:?}: {short:?}"
+        );
+        // Eight units leave few candidates: the chunk's search is 18 here, a prefill chunk's on a
+        // card about 45.
+        assert!(
+            3 * short.len() <= 2 * full.len(),
+            "{shape:?}: {} timed of {}",
+            short.len(),
+            full.len()
+        );
+        // The same build again asks nothing.
+        let (again, chosen) = build_measures(&dir, (2, 1), shape, scores);
+        assert_eq!((again.len(), chosen), (0, choice.clone()), "{shape:?}");
+
+        let (searched, _) = build_measures(&dir, (3, 1), shape, moved);
+        assert!(
+            full.iter().all(|c| searched.contains(c)),
+            "{shape:?}: a candidate off its time, and not searched in full: {searched:?}"
+        );
+        let (short, _) = build_measures(&dir, (4, 1), shape, moved);
+        assert!(short.len() < searched.len(), "{shape:?}: the new times");
+
+        let (other, _) = build_measures(&dir, (5, 2), shape, scores);
+        assert_eq!(other, full, "{shape:?}: another key's list was read");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

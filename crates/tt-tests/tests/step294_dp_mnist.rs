@@ -1,7 +1,7 @@
 //! Data-parallel training, the model: Burn's MNIST MLP on two cards, a replica on each, each card
 //! training half of every batch, the gradients averaged across the cards by
 //! `burn_tt::distributed::all_reduce` (host-staged), through `tt_mnist::dp`
-//! (`docs/plans/data-parallel-training.md`, Phase 2).
+//! (`docs/guide/multi-card.md`).
 //!
 //! A model workload: silicon only, both cards, which the gate opens itself (`cargo xtask silicon
 //! --release --device 0 --filter step294_dp_mnist`), never on the simulator (`docs/learnings/test-tiers.md`).
@@ -660,7 +660,7 @@ fn train_dp_traced_from(
     (losses, weights_of())
 }
 
-/// Phase 3 at model scale: the traced data-parallel run (two traces a card, the host-staged
+/// At model scale: the traced data-parallel run (two traces a card, the host-staged
 /// all-reduce between them) is the eager one bit for bit: every step's loss, and both
 /// replicas' final weights. `step295_dp_traced` is the same claim on one layer on the simulator.
 #[test]
@@ -717,8 +717,8 @@ fn the_transformer_trains_data_parallel_traced_as_eager() {
     );
     with_devices(Config::default(), RANKS, |devices: &[TtDevice]| {
         let eager = tf::train_dp::<Autodiff<TtBackend>, _>(&weights, STEPS, devices, &TtReducer);
-        let traced =
-            tf::train_dp_traced(&weights, STEPS, devices, false).unwrap_or_else(|e| panic!("{e}"));
+        let traced = tf::train_dp_traced(&weights, STEPS, devices, dp::Link::Host)
+            .unwrap_or_else(|e| panic!("{e}"));
         for (i, ((e, t), h)) in eager
             .losses
             .iter()
@@ -747,7 +747,7 @@ fn the_transformer_trains_data_parallel_traced_as_eager() {
     });
 }
 
-/// Stage 2 at model scale: the MNIST MLP trained over the cards' Ethernet as one trace a card
+/// At model scale: the MNIST MLP trained over the cards' Ethernet as one trace a card
 /// (`tt_mnist::dp::TracedDpMesh`) is the host-staged eager run bit for bit, every step's loss and
 /// both replicas' weights; and the transformer likewise over 12 steps.
 #[test]
@@ -785,7 +785,8 @@ fn training_over_ethernet_is_the_host_staged_run() {
         const STEPS: usize = 12;
         let w = tf::init(59);
         let staged = tf::train_dp::<Autodiff<TtBackend>, _>(&w, STEPS, &d, &TtReducer);
-        let eth = tf::train_dp_traced(&w, STEPS, &d, true).unwrap_or_else(|e| panic!("{e}"));
+        let eth = tf::train_dp_traced(&w, STEPS, &d, dp::Link::Ethernet)
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(
             bits(&eth.losses),
             bits(&staged.losses),
@@ -799,7 +800,7 @@ fn training_over_ethernet_is_the_host_staged_run() {
     });
 }
 
-/// Stage 4 at model scale: the traced data-parallel MNIST run reading its batches from the training
+/// At model scale: the traced data-parallel MNIST run reading its batches from the training
 /// set kept on each card (`burn_tt::resident`, a replay writing row indices) is the run with its
 /// batches written, bit for bit, every step's loss and both replicas' weights: host-staged (two
 /// traces a card) and over Ethernet (one trace a card).

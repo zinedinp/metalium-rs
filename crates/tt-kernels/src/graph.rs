@@ -1,7 +1,7 @@
-//! The L2 graph (G0, `docs/plans/kernel-ceiling-and-l2-graph.md` Phase G): a capture's ops as
+//! The L2 graph (`docs/guide/traced-execution.md`): a capture's ops as
 //! nodes, each with what it is ([`OpDesc`]: a [`TileOp`]'s domain, maps, edge formats and deal, or
 //! an opaque op's name), and its edges from tensor identity, the allocation serial a tensor and
-//! its views share (`tensor::Placement`). Built from the enriched [`OpRecord`]s as a capture ends
+//! its views share (`tensor::Slots`). Built from the enriched [`OpRecord`]s as a capture ends
 //! (`Session`'s plan pass), above the lowered words: the graph later passes (G1's sharded edges,
 //! G2's epilogues) decide over, applied at [`TileOp::jobs_from`] keyed by op index and checked by
 //! the op's [`OpDesc::layout_hash`] ([`Decisions`]).
@@ -33,19 +33,27 @@ use std::sync::{Arc, Mutex};
 
 use tensix_isa::format::TileFormat;
 
-use crate::tensor::{DramTensor, Placement};
+use crate::tensor::{DramTensor, Placement, Slots};
 use crate::tile_op::distribute::Deal;
 use crate::tile_op::{Iter, TileMap};
 use crate::trace::OpRecord;
 
 /// A tensor's identity: the serial of the allocation it is, or is a view of
-/// (`tensor::Placement`), unique for the session's life.
+/// (`tensor::Slots`), unique for the session's life.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TensorId(u64);
 
 impl TensorId {
-    pub(crate) fn of(p: &Placement) -> TensorId {
+    /// GDDR of the session's own that is no tensor's: a saved trace's regions.
+    const NO_TENSOR: TensorId = TensorId(u64::MAX);
+
+    pub(crate) fn of(p: &Slots) -> TensorId {
         TensorId(p.serial())
+    }
+
+    /// The serial of its allocation.
+    pub(crate) fn serial(self) -> u64 {
+        self.0
     }
 
     /// The identity of `t`, or of the tensor `t` is a view of.
@@ -94,7 +102,7 @@ impl TileDesc {
 }
 
 /// A tensor an op declares ([`OpDesc`]): its identity, and the GDDR its allocation lies in, as
-/// `(channel, base, bytes)` a channel ([`Placement`]'s extents; a view names its allocation's).
+/// `(channel, base, bytes)` a channel ([`Slots`]'s extents; a view names its allocation's).
 /// A tensor known only by its identity (a unit test's) has none, and nothing checks it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Declared {
@@ -103,7 +111,7 @@ pub struct Declared {
 }
 
 impl Declared {
-    pub(crate) fn of(p: &Placement) -> Declared {
+    pub(crate) fn of(p: &Slots) -> Declared {
         Declared {
             id: TensorId::of(p),
             gddr: p.extents().collect(),
@@ -113,6 +121,15 @@ impl Declared {
     /// The declaration of `t`, or of the tensor `t` is a view of.
     pub fn of_tensor(t: &DramTensor) -> Declared {
         Declared::of(&t.placement)
+    }
+
+    /// GDDR of the session's own, which is no tensor's.
+    fn of_ranges(ranges: &[tensix_isa::dram::DramRange]) -> Declared {
+        let gddr = |r: &tensix_isa::dram::DramRange| (r.channel().index(), r.offset(), r.len());
+        Declared {
+            id: TensorId::NO_TENSOR,
+            gddr: ranges.iter().map(gddr).collect(),
+        }
     }
 
     /// A tensor known by its identity alone: nothing checks where it lies.
@@ -137,6 +154,16 @@ impl Declared {
 /// What a captured op is ([`crate::trace::OpRecord::desc`]): its name, every tensor it touches,
 /// and the tile ops it was built from, if any (none for an op not yet built as one). A tensor it
 /// updates in place is in both lists.
+///
+/// **A joined op** (several submitted as one, [`OpDesc::ordered`], [`OpDesc::join`]) keeps its
+/// parts in order ([`OpDesc::parts`]), each with its own tensors. Nothing inside one op is a
+/// barrier: its units run their shares of it at once, each unit its share of each part in turn.
+/// So a part may follow an earlier one only on the same unit, and the barrier analysis and the
+/// residency plan, which both take an op's boundary as what orders, are right for a joined op only
+/// where no part reads or overwrites what an earlier part wrote (or overwrites what it read) on
+/// another unit. Parts that need that are separate ops, with a barrier between them. Two checks
+/// hold it (`docs/guide/mixture-of-experts.md`): the declarations at submission
+/// ([`OpDesc::part_conflict`]) and the moves at the capture's end (`crate::barriers::check_parts`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpDesc {
     pub name: &'static str,
@@ -146,6 +173,47 @@ pub struct OpDesc {
     /// The agent outside the session's movers that moves its tensors, if any
     /// ([`OpDesc::moved_by`]): its lists only signal and wait for it.
     pub agent: Option<&'static str>,
+    /// A joined op's parts, in order, each its own tensors (their union is `reads` and `writes`);
+    /// empty for an op of one part.
+    pub parts: Vec<Part>,
+    /// How its products were cut into work, while a capture counts its ops.
+    pub products: Vec<crate::tensor::ProductPlan>,
+}
+
+/// One part of a joined op ([`OpDesc::parts`]): its name and the tensors it reads and writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub name: &'static str,
+    pub reads: Vec<Declared>,
+    pub writes: Vec<Declared>,
+}
+
+/// Why a joined op's parts cannot share one op ([`OpDesc::part_conflict`]): part `later` touches
+/// `tensor`, which part `earlier` wrote (or, for a write, read).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartConflict {
+    pub earlier: usize,
+    pub later: usize,
+    pub tensor: TensorId,
+    /// What `later` does to it: `"reads"` or `"writes"`.
+    pub how: &'static str,
+}
+
+impl std::fmt::Display for PartConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "part {} {} {:?}, which part {} {}: the two need a barrier between them (separate ops)",
+            self.later,
+            self.how,
+            self.tensor,
+            self.earlier,
+            match self.how {
+                "reads" => "writes",
+                _ => "reads or writes",
+            }
+        )
+    }
 }
 
 impl OpDesc {
@@ -161,6 +229,8 @@ impl OpDesc {
             writes: writes.into_iter().map(Declared::of_tensor).collect(),
             tiles: Vec::new(),
             agent: None,
+            parts: Vec::new(),
+            products: Vec::new(),
         }
     }
 
@@ -172,16 +242,30 @@ impl OpDesc {
     ) -> OpDesc {
         OpDesc {
             name,
-            reads: reads.into_iter().map(Declared::of).collect(),
-            writes: writes.into_iter().map(Declared::of).collect(),
+            reads: reads.into_iter().map(|p| Declared::of(p)).collect(),
+            writes: writes.into_iter().map(|p| Declared::of(p)).collect(),
             tiles: Vec::new(),
             agent: None,
+            parts: Vec::new(),
+            products: Vec::new(),
         }
     }
 
     /// It also reads `t`.
     pub fn reading(mut self, t: &DramTensor) -> OpDesc {
         self.reads.push(Declared::of_tensor(t));
+        self
+    }
+
+    /// It also reads `ranges`, the session's own GDDR, which is no tensor's.
+    pub(crate) fn reading_ranges(mut self, ranges: &[tensix_isa::dram::DramRange]) -> OpDesc {
+        self.reads.push(Declared::of_ranges(ranges));
+        self
+    }
+
+    /// It also writes `ranges`, the session's own GDDR, which is no tensor's.
+    pub(crate) fn writing_ranges(mut self, ranges: &[tensix_isa::dram::DramRange]) -> OpDesc {
+        self.writes.push(Declared::of_ranges(ranges));
         self
     }
 
@@ -218,13 +302,86 @@ impl OpDesc {
         self
     }
 
-    /// One op of several submitted as one (`other`'s tensors and tile ops joined to its own).
+    /// One op of several submitted as one (`other`'s tensors and tile ops joined to its own), its
+    /// parts in order: its own (or its parts), then `other`'s ([`OpDesc::parts`]).
     pub fn join(mut self, other: OpDesc) -> OpDesc {
+        let mut parts = self.take_parts();
+        let mut other = other;
+        parts.extend(other.take_parts());
         self.reads.extend(other.reads);
         self.writes.extend(other.writes);
         self.tiles.extend(other.tiles);
         self.agent = self.agent.or(other.agent);
+        self.products.extend(other.products);
+        self.parts = parts;
         self
+    }
+
+    /// Op `name` made of `parts` in order, one joined op ([`OpDesc::parts`]): their tensors, tile
+    /// ops and agent together, each part's own kept.
+    pub fn ordered(name: &'static str, parts: impl IntoIterator<Item = OpDesc>) -> OpDesc {
+        let mut out = OpDesc {
+            name,
+            reads: Vec::new(),
+            writes: Vec::new(),
+            tiles: Vec::new(),
+            agent: None,
+            parts: Vec::new(),
+            products: Vec::new(),
+        };
+        for p in parts {
+            out = out.join(p);
+        }
+        out.name = name;
+        out
+    }
+
+    /// Its parts, its own tensors as its one part where it has none, emptied.
+    fn take_parts(&mut self) -> Vec<Part> {
+        match self.parts.is_empty() {
+            true if self.reads.is_empty() && self.writes.is_empty() && self.tiles.is_empty() => {
+                Vec::new()
+            }
+            true => vec![Part {
+                name: self.name,
+                reads: self.reads.clone(),
+                writes: self.writes.clone(),
+            }],
+            false => std::mem::take(&mut self.parts),
+        }
+    }
+
+    /// The first pair of its parts that cannot share one op by what they declare: a later part
+    /// reading a tensor an earlier one writes, or writing one an earlier one reads or writes (a
+    /// view is its tensor). `None` for an op of fewer than two parts, or one an agent moves (the
+    /// mesh's folded exchanges, which its E1 runs in order).
+    pub fn part_conflict(&self) -> Option<PartConflict> {
+        if self.parts.len() < 2 || self.agent.is_some() {
+            return None;
+        }
+        for (later, q) in self.parts.iter().enumerate().skip(1) {
+            for (earlier, p) in self.parts[..later].iter().enumerate() {
+                let writes = |d: &Declared| p.writes.iter().any(|w| w.id == d.id);
+                let reads = |d: &Declared| p.reads.iter().any(|r| r.id == d.id);
+                if let Some(d) = q.reads.iter().find(|d| writes(d)) {
+                    return Some(PartConflict {
+                        earlier,
+                        later,
+                        tensor: d.id,
+                        how: "reads",
+                    });
+                }
+                if let Some(d) = q.writes.iter().find(|d| writes(d) || reads(d)) {
+                    return Some(PartConflict {
+                        earlier,
+                        later,
+                        tensor: d.id,
+                        how: "writes",
+                    });
+                }
+            }
+        }
+        None
     }
 
     /// An op of a test's hand-made capture, which touches nothing.
@@ -236,6 +393,8 @@ impl OpDesc {
             writes: Vec::new(),
             tiles: Vec::new(),
             agent: None,
+            parts: Vec::new(),
+            products: Vec::new(),
         }
     }
 
@@ -260,6 +419,24 @@ fn fnv(bytes: &[u8]) -> u64 {
     })
 }
 
+static PARTS_UNDECLARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A negative control for [`OpDesc::part_conflict`]: a joined op whose parts declare a dependency
+/// is submitted as one op all the same, left to the capture's check of the moves
+/// (`crate::barriers::check_parts`). **Results may be wrong.** Process-wide; never for real work.
+#[doc(hidden)]
+pub fn probe_parts_undeclared(on: bool) {
+    PARTS_UNDECLARED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Why `desc`'s parts cannot be submitted as one op ([`OpDesc::part_conflict`]), unless the probe
+/// [`probe_parts_undeclared`] is on.
+pub(crate) fn submitted_conflict(desc: &OpDesc) -> Option<PartConflict> {
+    match PARTS_UNDECLARED.load(std::sync::atomic::Ordering::Relaxed) {
+        true => None,
+        false => desc.part_conflict(),
+    }
+}
 /// A tensor as the graph names it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Tensor {
@@ -300,7 +477,7 @@ pub struct Graph {
 
 impl Graph {
     /// The graph of a capture's `ops`, whose tensors allocated during it are `allocs`, in order.
-    pub(crate) fn from_records(ops: &[OpRecord], allocs: &[Placement]) -> Graph {
+    pub(crate) fn from_records(ops: &[OpRecord], allocs: &[Slots]) -> Graph {
         let serials: HashMap<TensorId, usize> = allocs
             .iter()
             .enumerate()
@@ -538,6 +715,20 @@ pub(crate) fn leave_planned() {
     PLANNED.with(|p| *p.borrow_mut() = None);
 }
 
+/// Set the planned capture's place aside while it pauses for an op that is not its own
+/// (`Session::paused_as`), for [`resume_planned`]. Nothing outside one.
+pub(crate) fn suspend_planned() -> Suspended {
+    Suspended(PLANNED.with(|p| p.borrow_mut().take()))
+}
+
+/// Take the planned capture up again where [`suspend_planned`] left it.
+pub(crate) fn resume_planned(at: Suspended) {
+    PLANNED.with(|p| *p.borrow_mut() = at.0);
+}
+
+/// What [`suspend_planned`] set aside.
+pub(crate) struct Suspended(Option<Planned>);
+
 /// The planned capture queued its op `next - 1`: the tile ops lowered from now on are op `next`'s.
 pub(crate) fn op_queued(next: usize) {
     PLANNED.with(|p| {
@@ -564,13 +755,11 @@ pub(crate) fn decision_for(layout: u64) -> Result<Option<Decision>, StaleDecisio
 
 static PROBE: Mutex<Option<Vec<(Graph, crate::residency::Graph)>>> = Mutex::new(None);
 
-static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
 /// A development probe: `TT_PROBE_L2_GRAPH=1` checks every unplanned capture's graph against its
 /// oracle as the capture ends and panics on a disagreement, naming the op (the diff in
 /// `target/l2_graph/`): a whole suite's captures checked in one run.
 pub(crate) fn checking() -> bool {
-    *CHECK.get_or_init(|| std::env::var_os("TT_PROBE_L2_GRAPH").is_some_and(|v| v == "1"))
+    crate::config::process().check_l2_graphs
 }
 
 /// A development probe: with it on, every capture that ends keeps its L2 graph beside its
@@ -624,9 +813,12 @@ mod tests {
         OpRecord {
             what: "w",
             label: "l",
+            section: "",
+            sections_crossed: 0,
             entries: Vec::new(),
             barrier: true,
-            stamps: [0; 3],
+            stamps: [0; crate::profile_mode::DETAILS],
+            stamps_over: [0; crate::profile_mode::DETAILS],
             bytes: Default::default(),
             unit_bytes: Vec::new(),
             ahead: Vec::new(),
@@ -636,7 +828,14 @@ mod tests {
             shape: 0,
             allocs: 0,
             writes_unread: Vec::new(),
+            programs: Vec::new(),
+            distinct: [0; 2],
+            reuse: Default::default(),
+            traffic: Default::default(),
+            made_by: Vec::new(),
+            products: Vec::new(),
             desc: Arc::new(desc),
+            cost: Default::default(),
         }
     }
 
@@ -653,6 +852,8 @@ mod tests {
                 .collect(),
             tiles: Vec::new(),
             agent: None,
+            parts: Vec::new(),
+            products: Vec::new(),
         }
     }
 
@@ -688,7 +889,7 @@ mod tests {
 
     /// [`Graph::from_records`] over allocations known only by serial.
     fn from_serials(ops: &[OpRecord], serials: &[u64]) -> Graph {
-        let allocs: Vec<Placement> = serials.iter().map(|&s| Placement::with_serial(s)).collect();
+        let allocs: Vec<Slots> = serials.iter().map(|&s| Slots::with_serial(s)).collect();
         Graph::from_records(ops, &allocs)
     }
 
@@ -739,6 +940,10 @@ mod tests {
         assert_eq!(decision_for(7), Ok(None), "op 0's first");
         op_queued(1);
         assert_eq!(decision_for(7), Ok(None), "op 1's first");
+        let at = suspend_planned();
+        assert_eq!(decision_for(7), Ok(None), "an op while it is paused");
+        op_queued(9);
+        resume_planned(at);
         assert_eq!(decision_for(7), Ok(Some(Decision::Mark)), "op 1's second");
         op_queued(2);
         assert_eq!(decision_for(7), Ok(None));

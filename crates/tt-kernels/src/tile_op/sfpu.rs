@@ -1,12 +1,15 @@
 //! The pointwise SFPU family as a [`TileOp`]: every kind of `sfpu::ops` (`Eltwise`), unary,
 //! binary with any broadcast, and ternary, over blocks of resident tensors.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use super::{
     allocate, Access, At, Dim, Iter, Layout, Microkernel, NumericContract, RunCode, TileMap, TileOp,
 };
+use crate::code::Programs;
 use crate::l1::{Placed, Requirements};
+use crate::memo::KeptPrograms;
+use crate::sfpu::kernel::Formats;
 use crate::sfpu::kernel::Operands;
 use crate::sfpu::ops::Broadcast;
 use crate::tensor::{self, BlockOperand, DramTensor, Eltwise, Result, TensorError};
@@ -36,7 +39,50 @@ pub fn eltwise_as(
     twin: Option<&DramTensor>,
     out: Option<tensor::Elem>,
 ) -> Result<Option<TileOp>> {
+    eltwise_spread(op, a, b, c, [0, 0], twin, out)
+}
+
+/// [`eltwise_as`] where `b` or `c` may be a **column-block** operand (`spread[0]` for `b`,
+/// `spread[1]` for `c`; `0` for an operand of `a`'s shape): `tensor::spread_cols`'s layout of a
+/// `[rows, k]` tensor beside `a` of `[rows, k by 32]`, each of its tiles read beside `by` of `a`'s
+/// tiles of one tile row ([`Dim::Blocks`]), every datum of a row of it the value that row's block
+/// takes. The program is the same-shape one: only which tile is read beside each of `a`'s
+/// changes, so the op is bit for bit the same op over the operand spread to `a`'s shape -- `x
+/// [rows, k, w] (op) s [rows, k, 1]` with `x` stored `[rows, k w]`. FP32 operands, whole tiles
+/// of `a`, the column-block operand whole.
+pub fn eltwise_spread(
+    op: Eltwise,
+    a: BlockOperand<'_>,
+    b: Option<BlockOperand<'_>>,
+    c: Option<BlockOperand<'_>>,
+    spread: [usize; 2],
+    twin: Option<&DramTensor>,
+    out: Option<tensor::Elem>,
+) -> Result<Option<TileOp>> {
     let what = "an element-wise op's block";
+    let spread_b = b.as_ref().map_or(0, |_| spread[0]);
+    let spread_c = c.as_ref().map_or(0, |_| spread[1]);
+    for (x, by) in [(b.as_ref(), spread_b), (c.as_ref(), spread_c)] {
+        let Some(x) = x.filter(|_| by > 0) else {
+            continue;
+        };
+        let [rt, ct] = [a.dims[0].div_ceil(32), a.dims[1] / 32];
+        let whole = x.at == [0, 0] && x.dims == [x.tensor.rows, x.tensor.cols];
+        if a.dims[1] % 32 != 0
+            || ct % by != 0
+            || !whole
+            || x.tensor.cols != 32
+            || x.tensor.rows != rt * (ct / by) * 32
+            || a.tensor.elem != tensor::Elem::F32
+            || x.tensor.elem != tensor::Elem::F32
+        {
+            return Err(TensorError::Shape(format!(
+                "a column-block operand [{}, {}] {:?} of {by}-tile blocks beside [{}, {}] {:?}: \
+                 FP32, whole tiles, a tile row for each block of each of the tile rows",
+                x.tensor.rows, x.tensor.cols, x.tensor.elem, a.dims[0], a.dims[1], a.tensor.elem
+            )));
+        }
+    }
     let reads: Vec<crate::graph::Declared> = [
         Some(a.tensor),
         b.as_ref().map(|b| b.tensor),
@@ -55,13 +101,24 @@ pub fn eltwise_as(
         b.map(|b| b.tensor_ref(what)).transpose()?,
         c.map(|c| c.tensor_ref(what)).transpose()?,
     );
-    let (a, b, c) = (
-        a.shape_only(),
-        b.map(|b| b.shape_only()),
-        c.map(|c| c.shape_only()),
+    // A column-block operand stands as `a`'s shape for what reads only shapes and types: the
+    // operand spread to `a`'s shape is what the op computes over.
+    let stand_in = |x: BlockOperand<'_>, by: usize| match by {
+        0 => x.shape_only(),
+        _ => a.shape_only(),
+    };
+    let (b, c) = (
+        b.map(|b| stand_in(b, spread_b)),
+        c.map(|c| stand_in(c, spread_c)),
     );
+    let a = a.shape_only();
     let (a, b, c) = (&a, b.as_ref(), c.as_ref());
     let (kind, bcast) = tensor::broadcast_of(op, a, b)?;
+    if (spread_b > 0 || spread_c > 0) && bcast != Broadcast::None {
+        return Err(TensorError::Shape(format!(
+            "element-wise {kind:#x} with {bcast:?} and a column-block operand"
+        )));
+    }
     // A chain with a row sum: its operands' rows checked (`tensor::reduction_rows`), its result
     // the tile row's one row.
     let reduction = crate::sfpu::chain::get(kind).and_then(|ch| ch.reduces());
@@ -76,7 +133,7 @@ pub fn eltwise_as(
         out,
     )?;
     let op = Eltwise { kind, ..op };
-    if crate::sfpu::integer::operation(kind).is_some_and(|(op, _)| op == 15 || op == 16) {
+    if crate::sfpu::integer::divides(kind) {
         return Err(TensorError::Shape(
             "integer division reads whole tensors, not blocks".into(),
         ));
@@ -85,7 +142,7 @@ pub fn eltwise_as(
     else {
         return Ok(None);
     };
-    if formats.bf16_in && crate::sfpu::kernel::widened_rows(operands).is_none() {
+    if formats.input.packed() && crate::sfpu::kernel::widened_rows(operands).is_none() {
         return Err(TensorError::Shape(format!(
             "element-wise {kind:#x} on BF16 operands with {bcast:?}: no BF16 form (widen them)"
         )));
@@ -123,7 +180,11 @@ pub fn eltwise_as(
         )));
     }
     if let Some(twin) = twin {
-        if (a.rows, twin.rows, twin.cols) != (1, ct, 32) {
+        // One row packed, or a few stacked (`tensor::stack_rows`).
+        let stacked = tensor::stack_height(out_rows)
+            .filter(|_| tensor::twin_stacks(twin))
+            .is_some_and(|rows| [twin.rows, twin.cols] == [32, 32 * (ct * rows).div_ceil(32)]);
+        if !stacked && (out_rows, twin.rows, twin.cols) != (1, ct, 32) {
             return Err(TensorError::Shape(format!(
                 "a packed twin [{}, {}] for a [{}, {}] result",
                 twin.rows, twin.cols, a.rows, a.cols
@@ -134,6 +195,10 @@ pub fn eltwise_as(
         rows: Dim::of(0),
         cols: Dim::of(1),
     };
+    let blocks = |by: usize| TileMap {
+        rows: Dim::Blocks { by },
+        cols: Dim::Fixed,
+    };
     let mut accesses = vec![Access {
         layout: Layout::Tiles(ra),
         map: same,
@@ -142,6 +207,7 @@ pub fn eltwise_as(
     }];
     if let (Some(rb), Some(b)) = (rb, b) {
         let map = match bcast {
+            Broadcast::None if spread_b > 0 => blocks(spread_b),
             Broadcast::None => same,
             Broadcast::Row => TileMap {
                 rows: Dim::Fixed,
@@ -169,7 +235,10 @@ pub fn eltwise_as(
     if let (Some(rc), Some(c)) = (rc, c) {
         accesses.push(Access {
             layout: Layout::Tiles(rc),
-            map: same,
+            map: match spread_c {
+                0 => same,
+                by => blocks(by),
+            },
             elem: c.elem,
             live_rows: false,
         });
@@ -183,7 +252,15 @@ pub fn eltwise_as(
     }];
     if let Some(twin) = twin {
         results.push(Access {
-            layout: Layout::PackedRow(twin.clone()),
+            layout: match tensor::twin_stacks(twin) {
+                true => Layout::StackedRows {
+                    stack: twin.clone(),
+                    rows: tensor::stack_height(a.rows).ok_or_else(|| {
+                        TensorError::Shape(format!("a stack of a result's {} rows", a.rows))
+                    })?,
+                },
+                false => Layout::PackedRow(twin.clone()),
+            },
             map: same,
             elem: out_elem,
             live_rows: false,
@@ -237,13 +314,14 @@ impl Microkernel for Sfpu {
     }
 
     fn needs(&self, at: &At<'_>) -> Result<Arc<Requirements>> {
-        static MEMO: allocate::Declared<(usize, Operands)> = OnceLock::new();
+        static MEMO: allocate::Declared<(usize, Operands)> =
+            allocate::Declared::new("SFPU requirements");
         let &At::Run { len, .. } = at else {
             return Err(at.refused());
         };
         let operands = self.operands;
-        Ok(allocate::declared(&MEMO, (len, operands), || {
-            crate::sfpu::kernel::requirements(len, operands)
+        Ok(MEMO.get_or_build((len, operands), || {
+            Arc::new(crate::sfpu::kernel::requirements(len, operands))
         }))
     }
 
@@ -253,7 +331,7 @@ impl Microkernel for Sfpu {
         };
         // Only `B` is ever one tile a row (a column's broadcast).
         let b_once = held.get(1).copied().unwrap_or(false);
-        let (layout, roles, loops) = tensor::sfpu_programs(
+        let (layout, programs) = tensor::sfpu_programs(
             self.op,
             self.bcast,
             self.operands,
@@ -272,8 +350,7 @@ impl Microkernel for Sfpu {
             resident: None,
             mop: [None; 3],
             init: layout.init.clone(),
-            roles,
-            loops,
+            programs,
         })
     }
 }
@@ -289,11 +366,11 @@ pub fn cast(a: BlockOperand<'_>, to: tensor::Elem) -> Result<TileOp> {
     let from = a.tensor.elem;
     let formats = match (from, to) {
         (tensor::Elem::BF16, tensor::Elem::F32) => Formats {
-            bf16_in: true,
+            input: crate::sfpu::kernel::Input::Bf16,
             out: Out::Fp32,
         },
         (tensor::Elem::F32, tensor::Elem::BF16) => Formats {
-            bf16_in: false,
+            input: crate::sfpu::kernel::Input::Fp32,
             out: Out::Bf16,
         },
         _ => {
@@ -351,7 +428,10 @@ impl Cast {
         });
         let copy = p.finish_code();
         match self.formats.out.quantized() {
-            true => copy.then(crate::bf16::quantize_code(OUT_ROW)),
+            true => copy.then(crate::bf16::quantize_code(
+                OUT_ROW,
+                crate::sfpu::Scope::TILE,
+            )),
             false => copy,
         }
     }
@@ -377,26 +457,33 @@ impl Microkernel for Cast {
     }
 
     fn needs(&self, at: &At<'_>) -> Result<Arc<Requirements>> {
-        static MEMO: allocate::Declared<(usize, Operands)> = OnceLock::new();
+        static MEMO: allocate::Declared<(usize, Operands)> =
+            allocate::Declared::new("unary SFPU requirements");
         let &At::Run { len, .. } = at else {
             return Err(at.refused());
         };
-        Ok(allocate::declared(&MEMO, (len, Operands::Unary), || {
-            crate::sfpu::kernel::requirements(len, Operands::Unary)
+        Ok(MEMO.get_or_build((len, Operands::Unary), || {
+            Arc::new(crate::sfpu::kernel::requirements(len, Operands::Unary))
         }))
     }
 
     fn code(&self, at: &At<'_>, l1: &Placed) -> Result<RunCode> {
-        let &At::Run { len, .. } = at else {
+        let &At::Run { len, half, .. } = at else {
             return Err(at.refused());
         };
         let layout = crate::sfpu::kernel::Layout::placed(len, Operands::Unary, l1);
-        let (roles, loops) = crate::sfpu::kernel::roles_code_as(
-            &layout,
-            Operands::Unary,
-            &self.math(),
-            self.formats,
-        );
+        static KEPT: KeptPrograms<(usize, Option<u8>, Formats), Programs> =
+            KeptPrograms::new("cast programs");
+        let programs = KEPT.get_or_build((len, half, self.formats), &layout, |keep, k, layout| {
+            let (_, _, formats) = *k;
+            let math = Cast { formats }.math();
+            keep.programs(crate::sfpu::kernel::roles_code_as(
+                layout,
+                Operands::Unary,
+                &math,
+                formats,
+            ))
+        });
         Ok(RunCode {
             operands: [Some(layout.a_at), None, None],
             prior: None,
@@ -405,8 +492,7 @@ impl Microkernel for Cast {
             resident: None,
             mop: [None; 3],
             init: layout.init.clone(),
-            roles: Arc::new(roles),
-            loops: Arc::new(loops),
+            programs,
         })
     }
 }

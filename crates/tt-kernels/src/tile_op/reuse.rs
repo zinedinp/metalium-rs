@@ -35,7 +35,7 @@
 
 use std::collections::HashMap;
 
-use tensix_isa::dm::{credit_word, op, record};
+use tensix_isa::dm::{credit_word, op, record, MoverError};
 
 use super::distribute::Shared;
 use super::Share;
@@ -126,10 +126,13 @@ pub fn share(reuse: Reuse, tiles: &[(u8, u8)]) -> Option<Share> {
 
 /// The flags that say which tiles of the first operand a `GATHER` reads and how: transposed,
 /// live rows, terms and format.
-const A_FLAGS: u32 = 1 | 0x1F << 3 | 0x3FFF << 8 | record::GATHER_A_FORMAT_MASK;
+const A_FLAGS: u32 =
+    record::GATHER_A_TRANSPOSED | 0x1F << 3 | 0x3FFF << 8 | record::GATHER_A_FORMAT_MASK;
 /// [`A_FLAGS`] for the second operand: transposed, transposed by the unpacker, terms and format.
-const B_FLAGS: u32 =
-    2 | record::GATHER_B_UNPACK_TRANSPOSE | 0x3FFF << 8 | record::GATHER_B_FORMAT_MASK;
+const B_FLAGS: u32 = record::GATHER_B_TRANSPOSED
+    | record::GATHER_B_UNPACK_TRANSPOSE
+    | 0x3FFF << 8
+    | record::GATHER_B_FORMAT_MASK;
 
 /// One of a contraction's two operands, as a `GATHER` names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,7 +176,7 @@ impl Operand {
     }
 
     /// Its slot's bytes under `flags`.
-    pub(super) fn slot(self, flags: u32) -> std::result::Result<u64, u32> {
+    pub(super) fn slot(self, flags: u32) -> std::result::Result<u64, MoverError> {
         match self {
             Operand::A => record::gather_a_tile_format(flags).map(|f| f.slot_bytes()),
             Operand::B => record::gather_b_tile_format(flags).map(|f| f.slot_bytes()),
@@ -225,16 +228,17 @@ pub(super) fn gathers(
                 let head = entries[at];
                 if head[0] == record::GATHER {
                     let flags = head[1];
-                    if flags & (record::GATHER_PREFETCH | record::GATHER_STREAM) != 0 {
-                        return Err(TensorError::Shape(
-                            "operand reuse: a gather read ahead or streamed is not shared".into(),
-                        ));
-                    }
+                    // One that does not read the operand (`B`'s own read ahead of its chunk, under a
+                    // shared `A`) is no gather of it.
                     if flags & operand.resident() == 0 {
-                        let slot = operand.slot(flags).map_err(|code| {
-                            TensorError::Shape(format!(
-                                "operand reuse: a gather's format code ({code})"
-                            ))
+                        if flags & (record::GATHER_PREFETCH | record::GATHER_STREAM) != 0 {
+                            return Err(TensorError::Shape(
+                                "operand reuse: a gather read ahead or streamed is not shared"
+                                    .into(),
+                            ));
+                        }
+                        let slot = operand.slot(flags).map_err(|e| {
+                            TensorError::Shape(format!("operand reuse: a gather's format ({e})"))
                         })?;
                         let bytes = head[extent] as u64 * record::gather_kt(flags) as u64 * slot;
                         out[unit].push(Gather {
@@ -712,6 +716,7 @@ mod tests {
             resident_a: true,
             unpack_b: true,
             packed_a: None,
+            stacked_a: None,
             stream_k: true,
             stream_prefetch: true,
             prefetch_units: [crate::session::PREFETCH_UNITS; 2],
@@ -719,24 +724,14 @@ mod tests {
             reuse,
             out: crate::matmul::Out::Fp32,
         };
-        let (work, ..) = tensor::matmul_dram_prefetching(
+        let (work, ..) = tensor::matmul_dram(
             &mut alloc,
-            &a,
-            false,
-            &b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            units,
-            false,
-            true,
-            None,
-            reads,
-            &[],
-            units,
-            &[],
-            &tiles,
-            None,
+            tensor::Product::new(&a, &b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4)),
+            tensor::ProductJobs {
+                pipeline: true,
+                tiles: &tiles,
+                ..tensor::ProductJobs::on(units, reads)
+            },
         )
         .unwrap();
         (work.jobs, tiles)
@@ -762,6 +757,7 @@ mod tests {
             resident_a: true,
             unpack_b: true,
             packed_a: None,
+            stacked_a: None,
             stream_k: true,
             stream_prefetch: true,
             prefetch_units: [crate::session::PREFETCH_UNITS; 2],
@@ -769,24 +765,14 @@ mod tests {
             reuse,
             out: crate::matmul::Out::Fp32,
         };
-        let (work, ..) = tensor::matmul_dram_prefetching(
+        let (work, ..) = tensor::matmul_dram(
             &mut alloc,
-            &a,
-            false,
-            &b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            units,
-            false,
-            false,
-            k_block.and_then(std::num::NonZeroUsize::new),
-            reads,
-            &[],
-            units,
-            &[],
-            &tiles,
-            None,
+            tensor::Product::new(&a, &b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4)),
+            tensor::ProductJobs {
+                max_k_tiles: k_block.and_then(std::num::NonZeroUsize::new),
+                tiles: &tiles,
+                ..tensor::ProductJobs::on(units, reads)
+            },
         )
         .unwrap();
         (work.jobs, tiles)

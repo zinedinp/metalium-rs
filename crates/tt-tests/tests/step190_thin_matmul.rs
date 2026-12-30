@@ -1,4 +1,4 @@
-//! decode-matmul-bandwidth P1: a GDDR matmul reads only the rows of `op(A)`'s
+//! `docs/guide/matmul.md`: a GDDR matmul reads only the rows of `op(A)`'s
 //! last tile row it uses (`tensix_isa::dm::record::gather_rows`, at most 16), not
 //! whole tiles. A decode step's products are `m = 1`, so each `A` tile was 32
 //! rows read for one used.
@@ -28,6 +28,7 @@ use tt_device::Window;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
+use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Pad};
 use tt_tests::backend::GATE_TILE;
 use tt_tests::harness::BUDGET;
@@ -69,7 +70,7 @@ fn with_tiles(tiles: TileChoice, f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<
         s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/plans/prefill-operand-reuse.md`; `step229` gates those).
+        // (`docs/guide/matmul.md`; `step229` gates those).
         s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         f(&mut s);
     }) {
@@ -94,7 +95,7 @@ fn with_tiles(tiles: TileChoice, f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
         s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/plans/prefill-operand-reuse.md`; `step229` gates those).
+        // (`docs/guide/matmul.md`; `step229` gates those).
         s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         f(&mut s);
     }) {
@@ -258,7 +259,7 @@ fn thin_reads_equal_whole_tiles_and_skip_the_padding_rows() {
             s.set_matmul_k_block_limit(k_block.and_then(std::num::NonZeroUsize::new));
             let product = |s: &mut Session<_>, x: &DramTensor, thin: bool| {
                 s.set_thin_matmul_reads(thin);
-                let out = s.matmul_dram(x, false, &b, b_t, ROUTE, FIDELITY, BUDGET);
+                let out = s.matmul_dram(x, Operand::new(&b, b_t), (ROUTE, FIDELITY), BUDGET);
                 s.set_thin_matmul_reads(true);
                 out.unwrap_or_else(|e| panic!("{label}: {e}"))
             };
@@ -317,6 +318,91 @@ fn thin_reads_equal_whole_tiles_and_skip_the_padding_rows() {
     });
 }
 
+/// Claims one and two for a BF16 `A` (its tiles' first `512 + 32 r` bytes) beside a BFP8 weight, a
+/// batched decode step's products.
+#[test]
+fn a_bf16_operand_s_thin_reads_equal_whole_tiles_and_skip_the_padding_rows() {
+    use tensix_isa::format::TileFormat;
+    with_session(|s| {
+        let w = s.device().alloc_window(WindowKind::FourGib).unwrap();
+        let operand = |s: &mut Session<_>, seed: u64, m: usize, k: usize| -> DramTensor {
+            let bits: Vec<u16> = floats(seed, m * k)
+                .iter()
+                .map(|x| (x.to_bits() >> 16) as u16)
+                .collect();
+            DramTensor::from_bf16(s.upload_bf16(&bits, m, k).unwrap(), Pad::Zero)
+        };
+        // `A` with NaN in rows 16 to 31 of its last tile row, which only a whole tile read brings.
+        let poisoned = |s: &mut Session<_>, seed: u64, m: usize, k: usize| -> DramTensor {
+            let a = operand(s, seed, m, k);
+            s.sync().unwrap();
+            let [rt, ct] = a.grid();
+            for j in 0..ct {
+                let slot = a.tile(rt - 1, j);
+                let mut image = vec![0u8; tensix_isa::dm::BF16_TILE_SLOT as usize];
+                s.device().dram_read(&w, slot, &mut image).unwrap();
+                for r in 16..32 {
+                    for c in 0..32 {
+                        let at = TILE_DATA as usize + 2 * face_index(r, c);
+                        image[at..at + 2].copy_from_slice(&0x7fc0u16.to_le_bytes());
+                    }
+                }
+                s.device().dram_write(&w, slot, &image).unwrap();
+            }
+            a.set_pad(Pad::Undefined);
+            a
+        };
+        let route = SrcRoute::edges(TileFormat::BF16, TileFormat::BFP8).unwrap();
+        for (m, k, n) in [
+            (2, 96, 64),
+            (4, 256, 128),
+            (8, 64, 64),
+            (15, 64, 32),
+            (16, 128, 32),
+        ] {
+            let label = format!("BF16 [{m}, {k}] @ BFP8 [{k}, {n}]");
+            let a = poisoned(s, 1, m, k);
+            let other = poisoned(s, 2, m, k);
+            let clean = operand(s, 4, m, k);
+            let b = s
+                .upload_bfp(&floats(3, k * n), k, n, tt_kernels::bfp::BfpFormat::Bfp8)
+                .unwrap();
+            // Every row computed, so that what a read leaves in L1 reaches the output's padding.
+            let product = |s: &mut Session<_>, x: &DramTensor, thin: bool, trim: bool| {
+                s.set_thin_matmul_reads(thin);
+                tt_kernels::matmul::set_trim_rows(trim);
+                let out = s.matmul_dram(x, &b, (route, Fidelity::HiFi2), BUDGET);
+                tt_kernels::matmul::set_trim_rows(true);
+                s.set_thin_matmul_reads(true);
+                out.unwrap_or_else(|e| panic!("{label}: {e}"))
+            };
+            let finite = |s: &mut Session<_>, t: &DramTensor| {
+                rows_from(s, &w, t, 16).iter().all(|x| x.is_finite())
+            };
+            let whole = product(s, &a, false, false);
+            let want = s.download(&whole).unwrap();
+            assert!(!finite(s, &whole), "{label}: control: whole tiles");
+            // L1 as another matrix's whole tiles left it, then the thin read.
+            let primed = product(s, &other, false, true);
+            let got = product(s, &a, true, true);
+            assert_bits(&s.download(&got).unwrap(), &want, &label);
+            assert_eq!(got.pad(), Pad::Undefined, "{label}: claim");
+            // L1 as a clean operand's whole tiles left it, then the thin read again.
+            let zeroed = product(s, &clean, false, true);
+            let again = product(s, &a, true, false);
+            assert!(
+                finite(s, &again),
+                "{label}: the thin read reached rows 16 on"
+            );
+            assert_bits(&s.download(&again).unwrap(), &want, &label);
+            for t in [a, other, b, whole, primed, got, clean, zeroed, again] {
+                s.free(t).unwrap();
+            }
+            println!("{label}: bit for bit");
+        }
+    });
+}
+
 /// Claim three: what follows a thin product with stale, non-finite padding
 /// rows sees nothing of them, and claiming them zero is what would let them in.
 #[test]
@@ -331,10 +417,10 @@ fn ops_after_a_thin_product_ignore_its_padding_rows() {
         poison_padding_rows(s, &w, &other);
         let c = |s: &mut Session<_>, thin: bool| {
             s.set_thin_matmul_reads(false);
-            let primed = s.matmul_dram(&other, false, &b, false, ROUTE, FIDELITY, BUDGET);
+            let primed = s.matmul_dram(&other, &b, (ROUTE, FIDELITY), BUDGET);
             s.free(primed.unwrap()).unwrap();
             s.set_thin_matmul_reads(thin);
-            let out = s.matmul_dram(&a, false, &b, false, ROUTE, FIDELITY, BUDGET);
+            let out = s.matmul_dram(&a, &b, (ROUTE, FIDELITY), BUDGET);
             s.set_thin_matmul_reads(true);
             out.unwrap()
         };
@@ -342,10 +428,9 @@ fn ops_after_a_thin_product_ignore_its_padding_rows() {
             let outs = [
                 s.reduce(c, ReduceOp::Sum, Axis::Rows).unwrap(),
                 s.reduce(c, ReduceOp::Max, Axis::Cols).unwrap(),
-                s.matmul_dram(c, false, &wt, false, ROUTE, FIDELITY, BUDGET)
-                    .unwrap(),
+                s.matmul_dram(c, &wt, (ROUTE, FIDELITY), BUDGET).unwrap(),
                 // Last: its refill rewrites `c`'s padding in place.
-                s.matmul_dram(c, true, c, false, ROUTE, FIDELITY, BUDGET)
+                s.matmul_dram(Operand::transposed(c), c, (ROUTE, FIDELITY), BUDGET)
                     .unwrap(),
             ];
             outs.into_iter()
@@ -372,7 +457,7 @@ fn ops_after_a_thin_product_ignore_its_padding_rows() {
         let lie = c(s, true);
         lie.set_pad(Pad::Zero);
         let bad = s
-            .matmul_dram(&lie, true, &lie, false, ROUTE, FIDELITY, BUDGET)
+            .matmul_dram(Operand::transposed(&lie), &lie, (ROUTE, FIDELITY), BUDGET)
             .unwrap();
         assert!(
             s.download(&bad).unwrap().iter().any(|v| !v.is_finite()),
@@ -384,7 +469,7 @@ fn ops_after_a_thin_product_ignore_its_padding_rows() {
     });
 }
 
-/// decode-matmul-bandwidth P2: a one-tile-row product's columns are dealt so no
+/// `docs/guide/matmul.md`: a one-tile-row product's columns are dealt so no
 /// unit holds more than its share (`tensor::thin_runs`): `[1, 2048] @ [2048,
 /// 192]` on two units, whose plan is two columns a job, was three jobs of two
 /// (unit 0 four columns) and is two of two and two of one (three each). Each
@@ -430,7 +515,7 @@ fn columns_dealt_evenly_equal_one_units_product() {
                 s.set_spread(spread);
                 s.set_thin_matmul_reads(thin);
                 let c = s
-                    .matmul_dram(&a, false, b, transposed, ROUTE, FIDELITY, BUDGET)
+                    .matmul_dram(&a, Operand::new(b, transposed), (ROUTE, FIDELITY), BUDGET)
                     .unwrap();
                 let v = s.download(&c).unwrap();
                 s.free(c).unwrap();

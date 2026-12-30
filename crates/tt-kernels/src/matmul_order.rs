@@ -1,5 +1,5 @@
 //! The accumulation order of a matmul kernel, read off the instruction streams its unpack and
-//! math roles hand the coprocessor (`docs/plans/prefill-operand-reuse.md` P4, step B1).
+//! math roles hand the coprocessor (`docs/guide/matmul.md`).
 //!
 //! A reordered pair is bit for bit the old one if and only if every `Dst` 8x16 block takes the
 //! same terms in the same order: each `MVMUL` adds one rounded FP32 term to its block, so the
@@ -734,10 +734,20 @@ pub fn canonical(
 
 #[cfg(test)]
 mod tests {
-    use super::super::*;
     use super::*;
-    use crate::loops::{frontend_stream, lower_with};
+    use crate::loops::{frontend_stream, lower_with, Item};
+    use crate::matmul::block_stream::{
+        block_stream_kernel_looped, block_stream_layout, BlockStreamLayout,
+    };
+    use crate::matmul::items::matmul_items_continuing;
+    use crate::matmul::pair_order::ORDER_HERE;
+    use crate::matmul::subblocked::{block_stream_kernel_subblocked, subblock_init, MUTATION_HERE};
+    use crate::matmul::{
+        Arithmetic, DstMutation, Fidelity, KernelForm, LiveRows, MatmulSemaphores, OutputTile,
+        PairOrder, SrcRoute,
+    };
     use tensix_isa::cfg::generated::thread;
+    use tensix_isa::isa::Instruction;
 
     const FIDELITIES: [Fidelity; 4] = [
         Fidelity::Lo,
@@ -796,9 +806,11 @@ mod tests {
             route.src_formats(),
             fidelity,
             None,
-            b_transposed,
-            live,
-            crate::matmul::Out::Fp32,
+            KernelForm {
+                b_transposed,
+                live,
+                ..KernelForm::PLAIN
+            },
         )
     }
 
@@ -854,11 +866,11 @@ mod tests {
                         &layout,
                         0,
                         shape,
-                        route,
-                        fidelity,
-                        b_transposed,
-                        LiveRows::All,
-                        crate::matmul::Out::Fp32,
+                        Arithmetic { route, fidelity },
+                        KernelForm {
+                            b_transposed,
+                            ..KernelForm::PLAIN
+                        },
                     )
                     .expect("fits");
                     let stream = |t: usize| {
@@ -915,11 +927,8 @@ mod tests {
                             &layout,
                             c,
                             shape,
-                            route,
-                            fidelity,
-                            false,
-                            LiveRows::All,
-                            crate::matmul::Out::Fp32,
+                            Arithmetic { route, fidelity },
+                            KernelForm::PLAIN,
                         )
                         .expect("fits");
                         let math = crate::code::Code {
@@ -938,7 +947,7 @@ mod tests {
     }
 
     /// What `silicon_probe_pair_cost`'s products' math roles push and whether they take the fused
-    /// form (`session::fused_form`: a fused form, `tensix_isa::ttinsn::validate`, and at least
+    /// form (`session::programs::fused_form`: a fused form, `tensix_isa::ttinsn::validate`, and at least
     /// `FUSE_MIN_WORDS` pushed), for each order, `B` format and fidelity: printed (`--nocapture`).
     #[test]
     #[ignore = "a report: cargo test -p tt-kernels --lib fused_forms_of_the_pair_cost_products -- --ignored --nocapture"]
@@ -968,11 +977,8 @@ mod tests {
                                 &layout,
                                 c,
                                 shape.tiles,
-                                route,
-                                fidelity,
-                                false,
-                                LiveRows::All,
-                                crate::matmul::Out::Fp32,
+                                Arithmetic { route, fidelity },
+                                KernelForm::PLAIN,
                             )
                             .expect("fits");
                             let math = crate::code::Code {
@@ -1143,23 +1149,23 @@ mod tests {
                 layout,
                 c,
                 tiles,
-                route,
-                fidelity,
-                b_transposed,
-                LiveRows::All,
+                Arithmetic { route, fidelity },
+                KernelForm {
+                    b_transposed,
+                    ..KernelForm::PLAIN
+                },
                 plan,
-                crate::matmul::Out::Fp32,
             )
             .expect("fits"),
             None => block_stream_kernel_looped(
                 layout,
                 c,
                 tiles,
-                route,
-                fidelity,
-                b_transposed,
-                LiveRows::All,
-                crate::matmul::Out::Fp32,
+                Arithmetic { route, fidelity },
+                KernelForm {
+                    b_transposed,
+                    ..KernelForm::PLAIN
+                },
             )
             .expect("fits"),
         };
@@ -1355,12 +1361,12 @@ mod tests {
                         &layout,
                         c,
                         tiles,
-                        route,
-                        Fidelity::HiFi4,
-                        false,
-                        LiveRows::All,
+                        Arithmetic {
+                            route,
+                            fidelity: Fidelity::HiFi4,
+                        },
+                        KernelForm::PLAIN,
                         &plan,
-                        crate::matmul::Out::Fp32,
                     )
                     .unwrap_or_else(|| {
                         panic!("{tiles:?} {route:?} chunk {c}: no subblocked programs")

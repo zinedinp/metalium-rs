@@ -1,5 +1,5 @@
-//! Attention for a decode step's rows as one op (`Session::attention_rows`, decode-to-bandwidth
-//! Phase 1): each key/value head's scores, softmax and `P V` on one unit, the intermediates in
+//! Attention for a decode step's rows as one op (`Session::attention_rows`, `docs/guide/attention.md`):
+//! each key/value head's scores, softmax and `P V` on one unit, the intermediates in
 //! L1, where the composition ran ten ops (`Q K^T`, its stacking gather, the scale and mask, the
 //! softmax's four, `P`'s gather, `P V` and its stacking gather) with a barrier after each.
 //!
@@ -18,7 +18,7 @@
 //! **The op is the one that ran:** the report charges each call one job to `attention/rows` and
 //! none to the composition's parts, and the other way round with it turned off.
 //!
-//! **A batch** (`docs/plans/batched-decode.md`, P1): the queries read where RoPE leaves them
+//! **A batch** (`docs/guide/attention.md`): the queries read where RoPE leaves them
 //! (sequence `b` on row `b`, not a tile's first) and the context written where the projection
 //! reads it (`attention::Placement`), multi-head and grouped, 3 to 34 sequences. Bit for bit the
 //! composition, each sequence's context its own alone, and neither side repacked: from a fresh
@@ -300,7 +300,7 @@ fn a_unit_s_heads_in_one_job_are_each_head_s_own() {
 }
 
 /// **A unit reads the mask once, in its first job, and its later jobs use that read**
-/// (`docs/plans/batched-decode.md`, P1, attention's read rate). With at most three heads a job a
+/// (`docs/guide/attention.md`, attention's read rate). With at most three heads a job a
 /// unit runs several jobs, of two or three heads (the mask's slot must not move with them), on
 /// one and on three units. Each fused call follows a fused call with another mask (more positions
 /// masked), so a job that found the previous call's mask in its slot would attend fewer
@@ -434,16 +434,20 @@ fn a_captured_job_records_the_l1_its_slots_reach() {
             s.begin_trace().unwrap();
             let out = s
                 .attention_rows(
-                    &q,
-                    &k,
-                    &v,
-                    &mask,
-                    &items,
-                    tt_kernels::attention::Placement::stacked(items.len(), 1, d),
-                    [1, d, l, d],
-                    0.125,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    &tt_kernels::attention::Rows {
+                        of: tt_kernels::attention::Operands {
+                            q: &q,
+                            k: &k,
+                            v: &v,
+                            mask: &mask,
+                        },
+                        items: &items,
+                        place: tt_kernels::attention::Placement::stacked(items.len(), 1, d),
+                        dims: [1, d, l, d],
+                        scale: 0.125,
+                        how: (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
+                        sinks: None,
+                    },
                     tt_tests::harness::BUDGET,
                 )
                 .unwrap();
@@ -581,7 +585,7 @@ fn bits2(t: Tensor<TtBackend, 2>) -> Vec<u32> {
 }
 
 /// **A batch's attention reads each sequence's queries where RoPE left them and writes its context
-/// where the projection reads it** (`docs/plans/batched-decode.md`, P1): one op, nothing repacked
+/// where the projection reads it** (`docs/guide/attention.md`): one op, nothing repacked
 /// on either side (each sequence's query rows sit on rows that are not a tile's first, which the
 /// heads' blocks of a batched product cannot take; and the stacked result was one row of every
 /// head of every sequence, which a `[batch, heads d]` context had to repack). Its bits are the
@@ -701,16 +705,20 @@ fn a_placed_head_s_rows_land_where_its_item_says() {
         let dims = [1, d, l, d];
         let op = |s: &mut Session<_>, q: &_, items: &[Item], place: Placement| {
             s.attention_rows(
-                q,
-                &k,
-                &v,
-                &mask,
-                items,
-                place,
-                dims,
-                0.125,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                &tt_kernels::attention::Rows {
+                    of: tt_kernels::attention::Operands {
+                        q,
+                        k: &k,
+                        v: &v,
+                        mask: &mask,
+                    },
+                    items,
+                    place,
+                    dims,
+                    scale: 0.125,
+                    how: (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
+                    sinks: None,
+                },
                 tt_tests::harness::BUDGET,
             )
         };
@@ -730,7 +738,9 @@ fn a_placed_head_s_rows_land_where_its_item_says() {
             o_step: [1, 0],
             out: [batch, heads * d],
         };
-        let out = op(&mut s, &q, &placed, place).unwrap();
+        let out = tt_tests::kept::runs_again(&mut s, "attention over rows", |s| {
+            op(s, &q, &placed, place).unwrap()
+        });
         let got: Vec<u32> = s
             .download(&out)
             .unwrap()

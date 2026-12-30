@@ -602,17 +602,12 @@ fn mutants_are_caught() {
 
 #[test]
 fn register_layout_matches_the_vendored_header() {
-    // gen-cfg and its header live in tensix-isa (`../tensix-isa/vendor`), next to this workspace.
-    let header = [
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../tensix-isa/vendor/cfg_defines.h"
-        ),
-        concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendor/cfg_defines.h"),
-    ]
-    .iter()
-    .find_map(|p| std::fs::read_to_string(p).ok())
-    .expect("cfg_defines.h is missing: run `cargo xtask gen-cfg` in tensix-isa, which fetches it");
+    // `gen-cfg` and the header it fetches live in `tensix-isa`, next to this workspace.
+    let header = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../tensix-isa/vendor/cfg_defines.h"
+    ))
+    .expect("cfg_defines.h is missing: run `cargo xtask gen-cfg --check` in tensix-isa, which fetches it");
     let define = |name: &str, what: &str| -> u32 {
         let key = format!("#define L1_CACHE_TAG_SEARCH_ACCEL_{name}_{what} ");
         let line = header
@@ -1011,7 +1006,7 @@ mod silicon {
     }
 
     #[test]
-    #[ignore = "hangs the baby core on card 0 (hardware finding, see hardware-coverage.md L1CacheTagSearchAccel) and leaves the block armed; do not run"]
+    #[ignore = "hangs the baby core on card 0 (hardware finding, see isa-coverage.md L1CacheTagSearchAccel) and leaves the block armed; do not run"]
     fn silicon_tag_search_minimal_probe() {
         // One search over four tags, one load, disarm. Hung core or dead NoC
         // fails the child, not the host.
@@ -1024,7 +1019,7 @@ mod silicon {
 
     macro_rules! per_scenario {
         ($($test:ident => $name:literal),* $(,)?) => {
-            $( #[test] #[ignore = "hangs the baby core on card 0 (hardware finding, see hardware-coverage.md L1CacheTagSearchAccel) and leaves the block armed; do not run"] fn $test() { run_checked($name); } )*
+            $( #[test] #[ignore = "hangs the baby core on card 0 (hardware finding, see isa-coverage.md L1CacheTagSearchAccel) and leaves the block armed; do not run"] fn $test() { run_checked($name); } )*
         };
     }
     per_scenario! {
@@ -1058,13 +1053,13 @@ mod silicon {
     }
 
     #[test]
-    #[ignore = "hangs the baby core on card 0 (hardware finding, see hardware-coverage.md L1CacheTagSearchAccel) and leaves the block armed; do not run"]
+    #[ignore = "hangs the baby core on card 0 (hardware finding, see isa-coverage.md L1CacheTagSearchAccel) and leaves the block armed; do not run"]
     fn silicon_rejects_the_tag_compare_mutant() {
         mutant_diverges(Mutant::TagCompareLowByte, "width16");
     }
 
     #[test]
-    #[ignore = "hangs the baby core on card 0 (hardware finding, see hardware-coverage.md L1CacheTagSearchAccel) and leaves the block armed; do not run"]
+    #[ignore = "hangs the baby core on card 0 (hardware finding, see isa-coverage.md L1CacheTagSearchAccel) and leaves the block armed; do not run"]
     fn silicon_rejects_the_invalidate_scope_mutant() {
         mutant_diverges(Mutant::InvalidateAllFirstWord, "invalidate_all");
     }

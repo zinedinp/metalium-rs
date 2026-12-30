@@ -1,4 +1,4 @@
-//! decode-to-bandwidth.md Phase 8, Step 5: in a capture, the units a one-row product with a packed
+//! `docs/guide/matmul.md`: in a capture, the units a one-row product with a packed
 //! `A` runs on read their first job's `B` ahead, as soon as the last such product is done and under
 //! the ops between (`Session::set_busy_prefetch`, `tensor::BUSY_PREFETCH`). The list is queued with
 //! the product, and the capture moves it back in the unit's stream to just after the last product;
@@ -97,16 +97,8 @@ fn forward<T: tt_device::Transport>(
     x: &DramTensor,
 ) -> DramTensor {
     let mm = |s: &mut Session<T>, a: &DramTensor, b: &DramTensor| {
-        s.matmul_dram(
-            a,
-            false,
-            b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            1 << 40,
-        )
-        .unwrap()
+        s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
+            .unwrap()
     };
     let ew = |s: &mut Session<T>, kind, scalar, a: &DramTensor| {
         s.eltwise(
@@ -144,7 +136,8 @@ fn captured<T: tt_device::Transport>(
     (on, early): (bool, bool),
     inputs: &[u64],
 ) -> (Vec<Vec<f32>>, Ranges) {
-    s.write(x, &values(inputs[0], K)).unwrap();
+    let n = x.rows * x.cols;
+    s.write(x, &values(inputs[0], n)).unwrap();
     s.set_busy_prefetch(on);
     s.set_read_ahead_early(early);
     s.begin_trace().unwrap();
@@ -154,7 +147,7 @@ fn captured<T: tt_device::Transport>(
     s.set_read_ahead_early(true);
     let mut runs = vec![s.download(&y).unwrap()];
     for &seed in &inputs[1..] {
-        s.write(x, &values(seed, K)).unwrap();
+        s.write(x, &values(seed, n)).unwrap();
         s.replay(id).unwrap();
         s.sync().unwrap();
         runs.push(s.download(&y).unwrap());
@@ -223,7 +216,67 @@ fn a_products_units_read_their_b_under_the_ops_before_it() {
     });
 }
 
-/// F4a.2 (`docs/completed-plans/dataflow-compiler.md`): with `Session::set_read_ahead_early`, a unit's list
+/// A batched step's products, four rows in one tile row, `K` streamed in blocks (`[1, 8, 2]` tiles):
+/// each unit's first job reads its first two chunks' `B`, both halves of its ring, under the
+/// element-wise op before. The same bits, fresh and replayed; the lists of both later products, two
+/// records of five entries on each of units 0-3, moved ahead of the op before them; and off, the
+/// control, none is. All of it again with `A` pulled from two of the four units, whose copies are
+/// counted.
+#[test]
+fn a_few_rows_products_read_two_chunks_of_their_b_under_the_ops_before_it() {
+    use tt_kernels::tensor::{BlockStream, Reuse};
+    use tt_kernels::tile_op::reuse::copies;
+    let pull = Reuse::Pull {
+        holders: 2,
+        b_holders: None,
+    };
+    let run = |reuse: Reuse| {
+        with_session(|s| {
+            s.set_spread(Spread::Fixed(4));
+            s.set_operand_reuse(reuse).unwrap();
+            let before = copies();
+            s.set_block_stream(BlockStream::Fixed([1, 8, 2]));
+            let w = [(1, K), (2, K), (3, 256)]
+                .map(|(seed, n)| s.upload(&values(seed, K * n), K, n).unwrap());
+            let x = s.upload(&values(10, 4 * K), 4, K).unwrap();
+            let inputs = [10, 20, 21];
+            let (off, off_ranges) = captured(s, &w, &x, (false, false), &inputs);
+            let (on, on_ranges) = captured(s, &w, &x, (true, false), &inputs);
+            for (i, &seed) in inputs.iter().enumerate() {
+                s.write(&x, &values(seed, 4 * K)).unwrap();
+                let y = forward(s, &w, &x);
+                let want = s.download(&y).unwrap();
+                s.free(y).unwrap();
+                assert_bits(&format!("busy prefetch off, run {i}"), &off[i], &want);
+                assert_bits(&format!("busy prefetch on, run {i}"), &on[i], &want);
+            }
+            assert_eq!(off_ranges.len(), on_ranges.len(), "the same ops");
+            // How much later each op starts on a unit than without: the lists moved in ahead of it, and
+            // the entry each product before it grew by (its first gather's `WAIT`).
+            for u in 0..4 {
+                let shift: Vec<usize> = off_ranges
+                    .iter()
+                    .zip(&on_ranges)
+                    .map(|(a, b)| b[u].start - a[u].start)
+                    .collect();
+                let steps: Vec<usize> = shift.windows(2).map(|p| p[1] - p[0]).collect();
+                let lists = steps.iter().filter(|&&d| d >= 10).count();
+                println!("unit {u}: ops start {shift:?} entries later");
+                assert_eq!(lists, 2, "unit {u}: a list ahead of each element-wise op");
+            }
+            assert_eq!(copies() > before, reuse == pull, "{reuse:?}: `A` copied");
+            s.set_operand_reuse(Reuse::Off).unwrap();
+            s.set_block_stream(BlockStream::Auto);
+            for t in w.into_iter().chain([x]) {
+                s.free(t).unwrap();
+            }
+        })
+    };
+    run(Reuse::Off);
+    run(pull);
+}
+
+/// Read-ahead moved early (`docs/learnings/performance-log.md`): with `Session::set_read_ahead_early`, a unit's list
 /// moves on to just before its arrival at the barrier of the product before, so it reads the next
 /// product's `B` as soon as its own share is done. The claims: the same bits, fresh and replayed;
 /// and on each of units 0-3 the last product's list (the middle one runs four jobs pipelined and
@@ -274,16 +327,8 @@ fn forward_wide_first<T: tt_device::Transport>(
     x: &DramTensor,
 ) -> DramTensor {
     let mm = |s: &mut Session<T>, a: &DramTensor, b: &DramTensor| {
-        s.matmul_dram(
-            a,
-            false,
-            b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            1 << 40,
-        )
-        .unwrap()
+        s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
+            .unwrap()
     };
     let ew = |s: &mut Session<T>, kind, scalar, a: &DramTensor| {
         s.eltwise(
@@ -316,24 +361,20 @@ type Ops = Vec<(
     Vec<(usize, std::ops::Range<usize>)>,
 )>;
 
-/// Capture [`forward_wide_first`] with the idle units' lists moved before their anchor's arrival
-/// (`early`), the busy units' lists off, replay it over `inputs`, and return the replays' results
+/// Capture [`forward_wide_first`] with the busy units' lists off, replay it over `inputs`, and return the replays' results
 /// (the capture's own run first) and each op's ranges and lists read ahead.
 fn captured_idle<T: tt_device::Transport>(
     s: &mut Session<T>,
     w: &[DramTensor; 3],
     x: &DramTensor,
-    early: bool,
     inputs: &[u64],
 ) -> (Vec<Vec<f32>>, Ops) {
     s.write(x, &values(inputs[0], K)).unwrap();
     s.set_busy_prefetch(false);
-    s.set_idle_ahead_early(early);
     s.begin_trace().unwrap();
     let y = forward_wide_first(s, w, x);
     let id = s.end_trace().unwrap();
     s.set_busy_prefetch(true);
-    s.set_idle_ahead_early(false);
     let mut runs = vec![s.download(&y).unwrap()];
     for &seed in &inputs[1..] {
         s.write(x, &values(seed, K)).unwrap();
@@ -352,17 +393,13 @@ fn captured_idle<T: tt_device::Transport>(
     (runs, ops)
 }
 
-/// F4a.2's idle units (`docs/completed-plans/dataflow-compiler.md`): a unit idle since its own anchor
-/// product reads the next product's `B` with a pumped list (`record::GATHER_PREFETCH`, the job's
-/// gather ending with `WAIT_PREFETCH`), which `Session::set_idle_ahead_early` moves to just before
-/// the unit's arrival at the anchor's barrier, so it reads in the anchor's tail without holding
-/// the barrier. The claims: the same bits, fresh and replayed, with the lists before and after the
-/// arrival; with them before, each idle unit's list lies inside the first product's range there
-/// (the anchor holds it), and the ops hold exactly the lists' entries more. The negative control is
-/// the same capture with the move off: no list lies inside the first product's range, and none
-/// is held by an op, so the claims are not met by the layout alone.
+/// The same for idle units: a unit idle since its own anchor product reads the next product's `B`
+/// with a pumped list (`record::GATHER_PREFETCH`, the job's gather ending with `WAIT_PREFETCH`). The
+/// claims: the same bits, fresh and replayed; and each list stays after the unit's arrival at its
+/// anchor's barrier, held by the product it reads for (moved before the arrival it was slower:
+/// `docs/learnings/failed-approaches.md`).
 #[test]
-fn an_idle_units_list_reads_its_b_before_its_anchors_barrier() {
+fn an_idle_units_list_reads_its_b_after_its_anchors_barrier() {
     with_session(|s| {
         s.set_weight_prefetch(true);
         let w = [(1, K), (2, K), (3, 256)]
@@ -371,63 +408,29 @@ fn an_idle_units_list_reads_its_b_before_its_anchors_barrier() {
         let warm = forward_wide_first(s, &w, &x);
         s.free(warm).unwrap();
         let inputs = [10, 20, 21];
-        let (after, after_ops) = captured_idle(s, &w, &x, false, &inputs);
-        let (early, early_ops) = captured_idle(s, &w, &x, true, &inputs);
+        let (runs, ops) = captured_idle(s, &w, &x, &inputs);
         for (i, &seed) in inputs.iter().enumerate() {
             s.write(&x, &values(seed, K)).unwrap();
             let y = forward_wide_first(s, &w, &x);
             let want = s.download(&y).unwrap();
             s.free(y).unwrap();
-            assert_bits(&format!("after the arrival, run {i}"), &after[i], &want);
-            assert_bits(&format!("before the arrival, run {i}"), &early[i], &want);
+            assert_bits(&format!("run {i}"), &runs[i], &want);
         }
-        assert_eq!(after_ops.len(), early_ops.len(), "the same ops");
-        // Each idle unit's list: (the op it reads for, unit, entries).
-        let idle_lists = |ops: &Ops| -> Vec<(usize, usize, std::ops::Range<usize>)> {
-            ops.iter()
-                .enumerate()
-                .flat_map(|(k, (_, ahead))| {
-                    ahead
-                        .iter()
-                        .filter(|(u, _)| *u >= 4)
-                        .map(move |(u, r)| (k, *u, r.clone()))
-                })
-                .collect()
-        };
-        let (la, le) = (idle_lists(&after_ops), idle_lists(&early_ops));
-        println!("idle units' lists: after the arrival {la:?}, before it {le:?}");
-        assert!(!le.is_empty(), "the idle units read a product's B ahead");
-        let shape = |l: &[(usize, usize, std::ops::Range<usize>)]| -> Vec<(usize, usize, usize)> {
-            l.iter().map(|(k, u, r)| (*k, *u, r.len())).collect()
-        };
-        assert_eq!(shape(&la), shape(&le), "the same lists");
-        let held = |ops: &Ops, u: usize| -> usize { ops.iter().map(|(r, _)| r[u].len()).sum() };
-        for ((k, u, ra), (_, _, re)) in la.iter().zip(&le) {
-            // The op whose range holds a list on its unit.
-            let holder = |ops: &Ops, r: &std::ops::Range<usize>| {
-                ops.iter()
-                    .position(|(e, _)| e[*u].start <= r.start && r.end <= e[*u].end)
-            };
-            // The control: left after the arrival, the list is the product's it reads for,
-            // behind the wait for its anchor.
-            assert_eq!(
-                holder(&after_ops, ra),
-                Some(*k),
-                "unit {u}: with the move off, the product it reads for holds the list {ra:?}"
-            );
-            // Moved, an earlier op holds it -- its anchor -- and it ends at that op's arrival.
-            let j = holder(&early_ops, re);
-            assert!(
-                j.is_some_and(|j| j < *k && re.end + 1 == early_ops[j].0[*u].end),
-                "unit {u}: the list {re:?} is not just before an earlier op's arrival (held by {j:?})"
-            );
-            // The ops hold the same entries either way: the list moved from one op to the other.
-            assert_eq!(
-                held(&after_ops, *u),
-                held(&early_ops, *u),
-                "unit {u}: the same entries"
-            );
+        let mut lists = 0;
+        for (k, (_, ahead)) in ops.iter().enumerate() {
+            for (u, r) in ahead.iter().filter(|(u, _)| *u >= 4) {
+                let holder = ops
+                    .iter()
+                    .position(|(e, _)| e[*u].start <= r.start && r.end <= e[*u].end);
+                assert_eq!(
+                    holder,
+                    Some(k),
+                    "unit {u}: the product it reads for holds the list {r:?}"
+                );
+                lists += 1;
+            }
         }
+        assert!(lists > 0, "the idle units read a product's B ahead");
         s.set_spread(Spread::All);
         for t in w.into_iter().chain([x]) {
             s.free(t).unwrap();
@@ -528,7 +531,10 @@ fn what_a_product_reads_ahead_is_counted_as_its_own() {
 /// row does. Three products of uploaded BF16 rows (no op makes a BF16 activation yet), an
 /// element-wise op of each product's result on the same four units after it, the prefetch on idle
 /// units off: with the busy prefetch on, the capture's run and replays are the ops run fresh, bit
-/// for bit, as with it off; and the later products' lists move ahead of the op before each.
+/// for bit, as with it off; and a later product's list moves ahead on every unit. Each one-row `A`
+/// is packed outside the capture as its twin, so each element-wise op is joined with the product
+/// after it ("sfpu gather + matmul gather"): one op on a unit grows by the moved list, and every op
+/// after it keeps its length and starts at least five entries later.
 #[test]
 fn a_bf16_rows_products_read_their_b_under_the_ops_before_it() {
     with_session(|s| {
@@ -548,16 +554,8 @@ fn a_bf16_rows_products_read_their_b_under_the_ops_before_it() {
             .collect();
         let forward = |s: &mut Session<_>| {
             let mm = |s: &mut Session<_>, a: &DramTensor, b: &DramTensor| {
-                s.matmul_dram(
-                    a,
-                    false,
-                    b,
-                    false,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
-                    1 << 40,
-                )
-                .unwrap()
+                s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
+                    .unwrap()
             };
             let ew = |s: &mut Session<_>, kind, scalar, a: &DramTensor| {
                 s.eltwise(
@@ -618,19 +616,24 @@ fn a_bf16_rows_products_read_their_b_under_the_ops_before_it() {
         let (off_ranges, on_ranges) = (&ranges[0], &ranges[1]);
         assert_eq!(off_ranges.len(), on_ranges.len(), "the same ops");
         let mut moved = 0;
-        for (a, b) in off_ranges.iter().zip(on_ranges) {
-            for u in 0..4 {
-                let (a, b) = (&a[u], &b[u]);
-                if a.start != a.end && b.len() == a.len() && b.start >= a.start + 5 {
-                    moved += 1;
-                }
+        for u in 0..4 {
+            let grew = (0..off_ranges.len())
+                .find(|&o| on_ranges[o][u].len() > off_ranges[o][u].len())
+                .unwrap_or_else(|| panic!("unit {u}: no op took a moved list"));
+            assert!(
+                grew + 1 < off_ranges.len(),
+                "unit {u}: the list moved into the last op"
+            );
+            for o in grew + 1..off_ranges.len() {
+                let (a, b) = (&off_ranges[o][u], &on_ranges[o][u]);
+                assert!(
+                    a.start != a.end && b.len() == a.len() && b.start >= a.start + 5,
+                    "unit {u}, op {o}: not moved down by the list ahead of it ({a:?} -> {b:?})"
+                );
+                moved += 1;
             }
         }
         println!("BF16 rows: ops moved down by a prefetch moved in ahead of them: {moved}");
-        assert!(
-            moved >= 8,
-            "each later product's list moved ahead on four units: {moved}"
-        );
         for t in w.into_iter().chain(xs) {
             s.free(t).unwrap();
         }

@@ -1,4 +1,4 @@
-//! Why an E1 stops (`docs/plans/tensor-parallelism.md`, "E1 hangs"): stress
+//! Why an E1 stops (`docs/guide/multi-card.md`): stress
 //! runs that each change one factor, and a dump that says where it stopped.
 //!
 //! `cargo xtask silicon --release --device all --include-ignored --filter silicon_probe_eth_hang::<test>`
@@ -119,20 +119,16 @@ impl Pair<'_> {
     fn start(&mut self, l: Link) -> Mover {
         if self.niu == Niu::Noc0 {
             return Mover::start_noc0_negative_control(
-                self.a,
-                &self.wa,
-                self.b,
-                &self.wb,
+                (self.a, &self.wa),
+                (self.b, &self.wb),
                 l,
                 tt_firmware_images::ETH_E1,
             )
             .unwrap();
         }
         Mover::start_on(
-            self.a,
-            &self.wa,
-            self.b,
-            &self.wb,
+            (self.a, &self.wa),
+            (self.b, &self.wb),
             l,
             tt_firmware_images::ETH_E1,
             self.niu,

@@ -82,16 +82,8 @@ fn forward<T: tt_device::Transport>(
     w2: &DramTensor,
 ) -> DramTensor {
     let mm = |s: &mut Session<T>, a, b| {
-        s.matmul_dram(
-            a,
-            false,
-            b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            BUDGET,
-        )
-        .unwrap()
+        s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
+            .unwrap()
     };
     let ew = |s: &mut Session<T>, kind, a, b| {
         s.eltwise(
@@ -138,6 +130,7 @@ fn footprint_of_passes<T: tt_device::Transport>(
             )
         })
         .collect();
+    s.set_count_trace_bytes(true);
     s.begin_trace().unwrap();
     let ys: Vec<_> = (0..passes)
         .map(|k| {
@@ -152,8 +145,28 @@ fn footprint_of_passes<T: tt_device::Transport>(
         .into_iter()
         .map(|u| u.expect("every unit of a layer forward is used"))
         .collect();
+    s.set_count_trace_bytes(false);
     let sections = s.trace_sections(trace).unwrap();
     assert_eq!(units.len(), sections.len());
+    // What the ops count, with the stream's own padding and its closing wait, is every entry.
+    let mut counted = vec![0u64; units.len()];
+    for (u, b) in s
+        .trace_ops(trace)
+        .unwrap()
+        .iter()
+        .flat_map(|o| &o.unit_bytes)
+    {
+        counted[usize::from(*u)] += b.listed;
+    }
+    for (u, (fp, counted)) in units.iter().zip(counted).enumerate() {
+        let in_no_op = u64::from(fp.top_level_padding + fp.closing_entries);
+        assert!(counted > 0, "unit {u}: nothing counted");
+        assert_eq!(
+            u64::from(fp.stream.entries),
+            counted + in_no_op,
+            "unit {u}: {fp:?}"
+        );
+    }
     for (u, (fp, sec)) in units.iter().zip(&sections).enumerate() {
         let stored: u32 = sec.iter().sum();
         // The stream's entries are its own and every section's, padding included.

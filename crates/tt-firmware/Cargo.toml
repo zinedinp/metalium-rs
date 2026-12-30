@@ -12,7 +12,7 @@ license = "Apache-2.0"
 description = "Bare-metal Rust for the Blackhole baby RISC-V cores."
 
 # Off by default. `ttinsn-experiment` builds the `ttinsn_t1` image and the hooks it
-# needs in `corpus.rs`: see `docs/completed-plans/ttinsn-push-experiment.md`. No image built
+# needs in `corpus.rs`: see `docs/guide/kernel-fusion.md`. No image built
 # without it contains a `.ttinsn` word.
 [features]
 ttinsn-experiment = []
@@ -26,6 +26,32 @@ profile = []
 name = "ttinsn_t1"
 path = "src/bin/ttinsn_t1.rs"
 required-features = ["ttinsn-experiment"]
+
+[[bin]]
+name = "counter_probe_b"
+path = "src/bin/counter_probe_b.rs"
+required-features = ["profile"]
+
+[[bin]]
+name = "dm_b_probe"
+path = "src/bin/dm_b_probe.rs"
+required-features = ["profile"]
+
+# The host workspace's `[workspace.lints]`, which this workspace cannot inherit, stricter where it says
+# `deny`: a lint added there is added here.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+explicit_outlives_requirements = "warn"
+unused_extern_crates = "warn"
+elided_lifetimes_in_paths = "warn"
+
+[lints.clippy]
+mut_from_ref = "deny"
+dbg_macro = "deny"
+large_enum_variant = "warn"
+todo = "warn"
+unimplemented = "warn"
+undocumented_unsafe_blocks = "deny"
 
 [dependencies]
 tensix-isa = { path = "../../../tensix-isa/crates/tensix-isa" }

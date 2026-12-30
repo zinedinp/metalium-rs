@@ -1,8 +1,7 @@
 //! Builds the device firmware and checks its instruction encoding.
 //!
 //! Runs as part of any build that depends on this crate, so a fresh clone needs
-//! no separate step. Moved here from `tt-tests/build.rs` so that the role images a
-//! backend runs are owned by a shippable crate rather than by the test harness.
+//! no separate step.
 //!
 //! The firmware is a separate workspace targeting `riscv32im-unknown-none-elf`.
 //! It is built into `OUT_DIR` with its own `--target-dir`, and the host's
@@ -45,6 +44,10 @@ const BINARIES: &[&str] = &[
 /// `.ttinsn` words the gate admits (`check_ttinsn_blocks`).
 const TTINSN_IMAGE: &str = "ttinsn_t1";
 
+/// The images the `profile` feature adds: the performance counters' first-access probe, and B's
+/// mover with the gather probe.
+const PROFILE_IMAGES: [&str; 2] = ["counter_probe_b", "dm_b_probe"];
+
 const TARGET: &str = "riscv32im-unknown-none-elf";
 
 fn main() {
@@ -57,8 +60,7 @@ fn main() {
     // `rerun-if-changed` does not reliably notice an edit to a file nested inside
     // it, which showed up here as firmware changes that never rebuilt.
     track_sources(&firmware_dir);
-    // The isa crates the firmware is built from (tensix-isa, next to this repository).
-    track_sources(&manifest.join("../../../tensix-isa/crates"));
+    track_sources(&manifest.parent().unwrap().join("tt-isa"));
 
     let target_dir = out_dir.join("firmware-target");
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
@@ -74,7 +76,8 @@ fn main() {
         features.push("ttinsn-experiment");
     }
     // Stamping is compiled in only for profiling (`tt-firmware`'s `profile`).
-    if std::env::var_os("CARGO_FEATURE_PROFILE").is_some() {
+    let profile = std::env::var_os("CARGO_FEATURE_PROFILE").is_some();
+    if profile {
         features.push("profile");
     }
     if !features.is_empty() {
@@ -103,11 +106,13 @@ fn main() {
 
     let objcopy = tool("llvm-objcopy");
     let objdump = tool("llvm-objdump");
+    check_the_gate(&objcopy, &objdump);
 
     let binaries = BINARIES
         .iter()
         .copied()
-        .chain(experiment.then_some(TTINSN_IMAGE));
+        .chain(experiment.then_some(TTINSN_IMAGE))
+        .chain(PROFILE_IMAGES.into_iter().filter(|_| profile));
     // Development A/B only: `TT_FIRMWARE_OVERRIDE=<dir>` embeds the ELFs of the given names found
     // in `<dir>` (another tree's build, e.g. `target/fw-size/safe/riscv32im-unknown-none-elf/release`)
     // instead of this tree's, through the same instruction gate. Code placement moves the movers'
@@ -116,6 +121,8 @@ fn main() {
     // tree's protocol; nothing here checks that.
     println!("cargo:rerun-if-env-changed=TT_FIRMWARE_OVERRIDE");
     let over = std::env::var_os("TT_FIRMWARE_OVERRIDE").map(PathBuf::from);
+    // Each image's name and the entry point it was linked with, which `entry` looks up.
+    let mut entries = String::from("[\n");
     for name in binaries {
         let mut elf = target_dir.join(TARGET).join("release").join(name);
         if let Some(dir) = &over {
@@ -146,20 +153,15 @@ fn main() {
 
         check_instruction_set(&objdump, &elf, name);
 
-        // The entry point, so the crate can check each image against the core
-        // it is loaded for instead of trusting a literal next to it.
-        println!(
-            "cargo:rustc-env=FIRMWARE_{}_ENTRY={}",
-            name.to_uppercase(),
-            elf_entry(&elf)
-        );
-
+        entries += &format!("    ({name:?}, {:#x}),\n", elf_entry(&elf));
         println!(
             "cargo:rustc-env=FIRMWARE_{}={}",
             name.to_uppercase(),
             bin.display()
         );
     }
+    entries += "]\n";
+    std::fs::write(out_dir.join("entries.rs"), entries).expect("could not write entries.rs");
 }
 
 /// Emit `rerun-if-changed` for every source file under `dir`, skipping build
@@ -204,9 +206,10 @@ fn tool(name: &str) -> PathBuf {
     path
 }
 
-/// Assert the image contains nothing Blackhole cannot execute.
+/// Assert the image contains nothing Blackhole cannot execute, and nothing that
+/// would stop a core ([`forbidden_reason`]).
 ///
-/// This is a correctness gate, not hygiene. Each of these is a documented gap in
+/// This is a correctness gate, not hygiene. Most of these are documented gaps in
 /// the baby RISC-V implementation, and executing an unimplemented instruction is
 /// `UndefinedBehavior` — which, per the glossary, includes possible physical
 /// damage. There is no illegal-instruction trap to fall back on.
@@ -221,25 +224,25 @@ fn check_instruction_set(objdump: &Path, elf: &Path, name: &str) {
     } else {
         Vec::new()
     };
+    let judge = |range| {
+        judge(&disassemble(objdump, elf, name, range), name).unwrap_or_else(|why| panic!("{why}"))
+    };
     let mut checked = 0usize;
     if blocks.is_empty() {
         assert!(
             name != TTINSN_IMAGE,
             "`{name}` has no `.ttinsn` words: the experiment image is the one image that must"
         );
-        checked += judge(&disassemble(objdump, elf, name, None), name);
+        checked += judge(None);
     } else {
         let mut from = 0u64;
         for &(lo, hi) in &blocks {
             if from < lo {
-                checked += judge(&disassemble(objdump, elf, name, Some((from, lo))), name);
+                checked += judge(Some((from, lo)));
             }
             from = hi;
         }
-        checked += judge(
-            &disassemble(objdump, elf, name, Some((from, u32::MAX as u64 + 1))),
-            name,
-        );
+        checked += judge(Some((from, u32::MAX as u64 + 1)));
     }
 
     // A parser that matches nothing passes everything. This check exists because
@@ -250,6 +253,45 @@ fn check_instruction_set(objdump: &Path, elf: &Path, name: &str) {
         "the instruction-set check only recognised {checked} instructions in `{name}`, \
          which means it is not actually reading the disassembly"
     );
+}
+
+/// Assert that the gate refuses what stops or traps a core, on the instructions' own encodings
+/// disassembled as an image is: a mnemonic matched under a name `llvm-objdump` does not print would
+/// refuse nothing, and no image contains one of these to show it.
+fn check_the_gate(objcopy: &Path, objdump: &Path) {
+    const NOP: u32 = 0x0000_0013;
+    const REFUSED: [(&str, u32); 3] = [
+        ("ebreak", 0x0010_0073),
+        ("ecall", 0x0000_0073),
+        ("unimp", 0xC000_1073),
+    ];
+    let judged = |name: &str, word: u32| {
+        let name = format!("gate_{name}");
+        let (raw, elf) = (
+            out_dir_file(&format!("{name}.bin")),
+            out_dir_file(&format!("{name}.o")),
+        );
+        let bytes: Vec<u8> = [NOP, word].iter().flat_map(|w| w.to_le_bytes()).collect();
+        std::fs::write(&raw, bytes).expect("could not write the gate's own check");
+        let status = Command::new(objcopy)
+            .args(["-I", "binary", "-O", "elf32-littleriscv"])
+            .arg("--rename-section=.data=.text,code")
+            .arg(&raw)
+            .arg(&elf)
+            .status()
+            .expect("could not run llvm-objcopy");
+        assert!(status.success(), "objcopy failed for {name}");
+        judge(&disassemble(objdump, &elf, &name, None), &name)
+    };
+    // Without this one, a gate that refused everything would pass.
+    assert_eq!(judged("nop", NOP), Ok(2), "the gate refuses a `nop`");
+    for (mnemonic, word) in REFUSED {
+        let refusal = judged(mnemonic, word);
+        assert!(
+            matches!(&refusal, Err(why) if why.contains(&format!("contains `{mnemonic}`"))),
+            "the instruction gate does not refuse `{mnemonic}` ({word:#010x}): {refusal:?}"
+        );
+    }
 }
 
 /// The disassembly of `elf`, or of `range` of it.
@@ -270,8 +312,9 @@ fn disassemble(objdump: &Path, elf: &Path, name: &str, range: Option<(u64, u64)>
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// Judge every instruction line of `text`, and say how many there were.
-fn judge(text: &str, name: &str) -> usize {
+/// Judge every instruction line of `text`, and say how many there were, or why the first one
+/// refused is.
+fn judge(text: &str, name: &str) -> Result<usize, String> {
     let mut checked = 0usize;
     for line in text.lines() {
         // Instruction lines are "<hex address>:<whitespace><mnemonic><whitespace><operands>".
@@ -299,20 +342,20 @@ fn judge(text: &str, name: &str) -> usize {
                 ".word" | ".byte" | ".half" | ".short" | ".2byte" | ".4byte"
             )
         }) {
-            panic!(
+            return Err(format!(
                 "firmware `{name}` has data in a code section, which the gate cannot \
                  judge: the disassembler prints undecodable words as `.word`\n  in:{line}"
-            );
+            ));
         }
         let operands = rest.trim().strip_prefix(mnemonic).unwrap_or("").trim();
         if let Some(why) = forbidden_reason(mnemonic).or_else(|| fence_reason(mnemonic, operands)) {
-            panic!(
-                "firmware `{name}` contains `{mnemonic}`, which Blackhole does not \
-                 implement: {why}\n  in:{line}"
-            );
+            return Err(format!(
+                "firmware `{name}` contains `{mnemonic}`, which must not run on Blackhole: \
+                 {why}\n  in:{line}"
+            ));
         }
     }
-    checked
+    Ok(checked)
 }
 
 /// The runs of `.ttinsn` words in the experiment image (`ttinsn-experiment`), as
@@ -462,10 +505,12 @@ fn fence_reason(mnemonic: &str, operands: &str) -> Option<&'static str> {
 
 /// Why this mnemonic must not appear in a firmware image, if it must not.
 ///
-/// Each is a documented gap in the baby RISC-V implementation, and executing an
+/// Most are documented gaps in the baby RISC-V implementation, and executing an
 /// unimplemented instruction is `UndefinedBehavior` — which per `Glossary.md`
 /// includes possible physical damage. There is no illegal-instruction trap to
-/// fall back on, so this is a correctness gate rather than hygiene.
+/// fall back on, so this is a correctness gate rather than hygiene. The rest are
+/// the ones a compiler or a hand reaches for to stop a program, which here either
+/// hang the core or do nothing.
 fn forbidden_reason(mnemonic: &str) -> Option<&'static str> {
     // Strip the ordering suffixes AMOs may carry, so `lr.w.aq` is caught too.
     let base = mnemonic.trim_end_matches(".aq").trim_end_matches(".rl");
@@ -491,6 +536,26 @@ fn forbidden_reason(mnemonic: &str) -> Option<&'static str> {
     }
     if base.starts_with("lr.") || base.starts_with("sc.") {
         return Some("Zalrsc is not implemented; there is no load-reserved/store-conditional");
+    }
+    match mnemonic {
+        "ebreak" => {
+            return Some(
+                "it pauses the core until a debugger resumes it (`DebugInterface.md`), which the \
+                 host cannot tell from a hang. Report a code with `tt_firmware::fail`, which spins",
+            )
+        }
+        "ecall" => return Some(
+            "there is nothing to call: no trap is taken, and Blackhole runs on past it as past \
+                 a `nop` (`DebugInterface.md`). Report a code with `tt_firmware::fail`",
+        ),
+        "unimp" => {
+            return Some(
+                "it is the compiler's trap (`core::intrinsics::abort`, a path LLVM took for \
+                 unreachable), and there is no illegal-instruction trap here to stop the core. \
+                 Find the path that reaches it and end it with `tt_firmware::fail`",
+            )
+        }
+        _ => {}
     }
     // Every F-extension instruction, `fence` and `fence.i` aside (the latter
     // refused above): the baby cores move data and push instructions, and do

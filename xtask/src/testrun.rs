@@ -1,5 +1,5 @@
 //! Building, listing and running test binaries one test per process: what
-//! `cargo xtask silicon` and `cargo xtask conformance` share.
+//! `cargo xtask sim`, `silicon` and `conformance` share.
 //!
 //! The binaries are built once and run directly, not through `cargo test`, so a
 //! run does not rebuild between tests and a per-test timeout measures the test
@@ -12,7 +12,12 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use crate::cmd;
+use crate::json::{self, Reading};
+
+pub mod pool;
 
 /// A test binary `cargo test --no-run` produced.
 #[derive(Clone)]
@@ -24,58 +29,102 @@ pub struct Built {
     pub dir: PathBuf,
 }
 
+/// One test to run.
+#[derive(Clone)]
+pub struct Selected {
+    /// `binary::path::name`, as it is filtered and reported.
+    pub full: String,
+    pub bin: Built,
+    /// Its name in the binary.
+    pub test: String,
+}
+
+impl Selected {
+    pub fn new(bin: &Built, test: String) -> Self {
+        Selected {
+            full: format!("{}::{test}", bin.name),
+            bin: bin.clone(),
+            test,
+        }
+    }
+}
+
 /// Build test binaries and return what cargo reports.
 ///
 /// `select` is the package and feature selection, as `cargo test` arguments
-/// (`-p tt-tests --features tt-tests/silicon`). Parses cargo's JSON messages by
-/// hand, which is enough here: the fields wanted are simple strings, and `xtask`
-/// stays dependency-free.
+/// (`-p tt-tests --features tt-tests/silicon`).
 pub fn build(root: &Path, release: bool, select: &[String]) -> Result<Vec<Built>, String> {
-    let out = Command::new(env!("CARGO"))
+    let mut cargo = cmd::cargo();
+    cargo
         .arg("test")
         .args(select)
-        .args(["--no-run", "--message-format=json"])
+        // The artifacts come as JSON on stdout, what the compiler says as text on stderr.
+        .args(["--no-run", "--message-format=json-render-diagnostics"])
         .args(release.then_some("--release"))
         .current_dir(root)
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|e| format!("could not run cargo: {e}"))?;
-    if !out.status.success() {
-        return Err("building the test binaries failed".into());
-    }
+        .stderr(Stdio::inherit());
+    let messages = cmd::text(&mut cargo).map_err(|e| format!("building the test binaries: {e}"))?;
+    built(&messages)
+}
+
+/// The test binaries among cargo's messages. A program its package's tests run (`tt-mnist`) is built beside them and
+/// is none.
+fn built(messages: &str) -> Result<Vec<Built>, String> {
     let mut v = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if !line.contains("\"reason\":\"compiler-artifact\"") {
+    // What a build script or a macro prints can stand among cargo's own messages, which are objects.
+    for line in messages.lines().filter(|l| l.starts_with('{')) {
+        let message = json::parse(line).map_err(|e| format!("cargo printed {line:?}: {e}"))?;
+        if message["reason"] != "compiler-artifact" || message["profile"]["test"] != true {
             continue;
         }
-        let Some(exe) = json_str(line, "\"executable\":\"") else {
-            continue;
-        };
-        let Some(name) = line
-            .find("\"target\":{")
-            .and_then(|i| json_str(&line[i..], "\"name\":\""))
-        else {
-            continue;
-        };
-        let Some(dir) = json_str(line, "\"manifest_path\":\"")
-            .and_then(|m| Path::new(&m).parent().map(Path::to_path_buf))
-        else {
-            continue;
-        };
-        v.push(Built {
-            name,
-            exe: PathBuf::from(exe),
-            dir,
-        });
+        if let Some(exe) = message["executable"].as_str() {
+            v.push(Built {
+                name: message["target"]["name"].str().to_string(),
+                exe: PathBuf::from(exe),
+                dir: Path::new(message["manifest_path"].str())
+                    .parent()
+                    .ok_or_else(|| format!("cargo names no manifest: {line}"))?
+                    .to_path_buf(),
+            });
+        }
     }
     v.sort_by(|a, b| (&a.name, &a.exe).cmp(&(&b.name, &b.exe)));
     Ok(v)
 }
 
-fn json_str(s: &str, key: &str) -> Option<String> {
-    let start = s.find(key)? + key.len();
-    let end = s[start..].find('"')?;
-    Some(s[start..start + end].to_string())
+/// The test binaries of `crates` the filters can select from, so a filtered run builds only
+/// those (linking all of them takes minutes). A filter selects from the binaries
+/// whose name contains its first `::`-separated part. `None`, build everything,
+/// when there are no filters or a filter's first part is in no binary's name: it
+/// may be a test path, matched in any binary.
+pub fn targets(
+    root: &Path,
+    crates: &[impl AsRef<Path>],
+    filters: &[String],
+) -> Option<Vec<String>> {
+    if filters.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = crates
+        .iter()
+        .flat_map(|c| std::fs::read_dir(root.join("crates").join(c).join("tests")).into_iter())
+        .flatten()
+        .filter_map(|e| {
+            let p = e.ok()?.path();
+            (p.extension()? == "rs").then_some(())?;
+            Some(p.file_stem()?.to_str()?.to_string())
+        })
+        .collect();
+    let mut want = std::collections::BTreeSet::new();
+    for f in filters {
+        let bin = f.split("::").next().unwrap_or_default();
+        let hits: Vec<&String> = names.iter().filter(|n| n.contains(bin)).collect();
+        if bin.is_empty() || hits.is_empty() {
+            return None;
+        }
+        want.extend(hits.into_iter().cloned());
+    }
+    Some(want.into_iter().collect())
 }
 
 /// The tests in a binary, without the `#[ignore]` ones unless `include_ignored`.
@@ -116,22 +165,21 @@ pub fn list_all(bins: &[Built], include_ignored: bool) -> Result<Vec<Vec<String>
 }
 
 fn run_list(exe: &Path, ignored_only: bool) -> Result<Vec<String>, String> {
-    let mut cmd = Command::new(exe);
-    cmd.args(["--list", "--format", "terse"]);
+    let mut binary = Command::new(exe);
+    binary.args(["--list", "--format", "terse"]);
     if ignored_only {
-        cmd.arg("--ignored");
+        binary.arg("--ignored");
     }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("{}: {e}", exe.display()))?;
-    Ok(String::from_utf8_lossy(&out.stdout)
+    let tests = cmd::text(&mut binary)
+        .map_err(|e| format!("listing the tests of {}: {e}", exe.display()))?;
+    Ok(tests
         .lines()
         .filter_map(|l| l.strip_suffix(": test"))
         .map(str::to_string)
         .collect())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Pass,
     Fail,
@@ -174,6 +222,8 @@ pub fn run_one(
             "--nocapture",
         ])
         .envs(env.iter().map(|(k, v)| (*k, v)))
+        // As cargo sets it for a test; this program's own would name xtask.
+        .env("CARGO_MANIFEST_DIR", dir)
         .current_dir(dir)
         .stdout(out)
         .stderr(err)
@@ -186,7 +236,7 @@ pub fn run_one(
     std::thread::spawn(move || {
         let _ = tx.send(child.wait());
     });
-    let verdict = match rx.recv_timeout(timeout) {
+    let verdict = match recv_while_running(&rx, timeout) {
         Ok(status) => {
             if status.map_err(|e| e.to_string())?.success() {
                 Verdict::Pass
@@ -212,6 +262,36 @@ pub fn run_one(
         let _ = f.sync_all();
     }
     Ok(verdict)
+}
+
+/// How long one wait for the test lasts: past it, a wait that comes back much later was stopped.
+const STEP: Duration = Duration::from_millis(500);
+/// A late wake-up still counted in full: a busy host may delay one this much.
+const LATE: Duration = Duration::from_secs(2);
+
+/// What a wait that took `gap` counts against a test's limit: all of it, up to `STEP + LATE`.
+/// Longer, this process was stopped (a host wrapper's SIGSTOP, which stops the test with it, or
+/// a suspend), and that time is not the test's.
+fn counted(gap: Duration) -> Duration {
+    gap.min(STEP + LATE)
+}
+
+/// `rx.recv_timeout(limit)`, with `limit` counted only while this process runs: a wrapper that
+/// paused a conformance run for ~4 minutes timed out seven tests it had started (run
+/// `1797950509`), which passed in seconds alone (`1797952023`).
+fn recv_while_running<T>(rx: &mpsc::Receiver<T>, limit: Duration) -> Result<T, RecvTimeoutError> {
+    let mut ran = Duration::ZERO;
+    loop {
+        let left = limit.saturating_sub(ran);
+        if left.is_zero() {
+            return Err(RecvTimeoutError::Timeout);
+        }
+        let since = Instant::now();
+        match rx.recv_timeout(left.min(STEP)) {
+            Err(RecvTimeoutError::Timeout) => ran += counted(since.elapsed()),
+            other => return other,
+        }
+    }
 }
 
 /// SIGKILL every process in the group `pgid` leads (the test and any child it forked).
@@ -242,6 +322,75 @@ fn wait_group_gone(pgid: u32, most: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A binary that cannot list its tests is an error: taken for one without any, its tests would leave the
+    /// selection unseen.
+    #[test]
+    fn a_binary_that_cannot_list_its_tests_is_an_error() {
+        let this = std::env::current_exe().unwrap();
+        let name = "testrun::tests::a_binary_that_cannot_list_its_tests_is_an_error";
+        assert!(list(&this, false).unwrap().iter().any(|t| t == name));
+        let e = list(Path::new("/bin/false"), false).unwrap_err();
+        assert!(e.contains("/bin/false"), "{e}");
+    }
+
+    /// Of what cargo builds only the tests' binaries are run, not a program beside them.
+    #[test]
+    fn only_test_binaries_are_taken_from_cargos_messages() {
+        let artifact = |name: &str, test: bool, exe: &str| {
+            format!(
+                r#"{{"reason":"compiler-artifact","manifest_path":"/w/crates/a/Cargo.toml","target":{{"name":"{name}"}},"profile":{{"test":{test}}},"executable":{exe}}}"#
+            )
+        };
+        let messages = [
+            "a macro's own line".to_string(),
+            artifact("lib", false, "null"),
+            artifact("program", false, r#""/w/target/program""#),
+            artifact("step2", true, r#""/w/target/step2""#),
+            artifact("step1", true, r#""/w/target/step1""#),
+            r#"{"reason":"build-finished","success":true}"#.to_string(),
+        ];
+        let built = built(&messages.join("\n")).unwrap();
+        let names: Vec<&str> = built.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["step1", "step2"]);
+        assert_eq!(built[0].exe, Path::new("/w/target/step1"));
+        assert_eq!(built[0].dir, Path::new("/w/crates/a"));
+    }
+
+    /// A wait counts in full while it runs, late wake-ups included, and a stop counts no more than one step.
+    #[test]
+    fn a_stopped_wait_counts_one_step() {
+        assert_eq!(
+            counted(Duration::from_millis(500)),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            counted(Duration::from_millis(2400)),
+            Duration::from_millis(2400)
+        );
+        assert_eq!(counted(Duration::from_secs(232)), STEP + LATE);
+    }
+
+    /// The limit still holds while the process runs: a test that answers after the limit times out,
+    /// one that answers before it does not.
+    #[test]
+    fn a_running_wait_still_times_out() {
+        let answer_after = |d: Duration| {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                std::thread::sleep(d);
+                let _ = tx.send(());
+            });
+            rx
+        };
+        let rx = answer_after(Duration::from_millis(1500));
+        assert_eq!(
+            recv_while_running(&rx, Duration::from_secs(1)),
+            Err(RecvTimeoutError::Timeout)
+        );
+        let rx = answer_after(Duration::from_millis(700));
+        assert_eq!(recv_while_running(&rx, Duration::from_secs(2)), Ok(()));
+    }
 
     /// A timeout must take the test's forked children with it: the gates fork their device work, and
     /// a survivor keeps the card "in use" for the next run.

@@ -2,8 +2,8 @@
 //! as the same weight in FP32, bit for bit, on every path a product takes: whole tiles, a thin
 //! last tile row, `K` blocks, a packed one-row `A`, a streamed `K`, 2-D blocks with `K` streamed,
 //! ragged edges, and a capture whose products read their weights ahead on idle units
-//! (`docs/completed-plans/bf16-weight-storage.md` A2). Its `B` is read from BF16 slots into 2,112-byte L1
-//! slots (`record::GATHER_B_BF16`, A5b: every layout steps `B` by `SrcRoute::b_slot`, the looped
+//! (`docs/guide/storage-formats.md`). Its `B` is read from BF16 slots into 2,112-byte L1
+//! slots (`record::GATHER_B_BF16`: every layout steps `B` by `SrcRoute::b_slot`, the looped
 //! 2-D block kernel by a register of its own, so both block kernels are run) and unpacked as BF16
 //! (`SrcRoute::TF32_WITH_BF16_B`, gate `step232`).
 //! The control stores a weight with mantissa bits below BF16's, which the storage rounds away.
@@ -100,16 +100,8 @@ fn store<T: tt_device::Transport>(
 }
 
 fn mm<T: tt_device::Transport>(s: &mut Session<T>, a: &DramTensor, b: &DramTensor) -> DramTensor {
-    s.matmul_dram(
-        a,
-        false,
-        b,
-        false,
-        SrcRoute::Tf32FromFp32,
-        Fidelity::HiFi4,
-        1 << 40,
-    )
-    .unwrap_or_else(|e| panic!("{e}"))
+    s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
+        .unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// One product: `(m, k, n)`, the K-block limit, the block-stream mode, and what it takes.
@@ -224,11 +216,8 @@ fn a_stored_bf16_weight_multiplies_as_its_fp32_values() {
         assert!(s
             .matmul_dram(
                 &a,
-                false,
                 &stored,
-                false,
-                SrcRoute::Bf16FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Bf16FromFp32, Fidelity::HiFi4),
                 1 << 40
             )
             .is_err());

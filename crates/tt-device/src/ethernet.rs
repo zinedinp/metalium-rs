@@ -11,7 +11,7 @@ use tensix_isa::arc;
 use tensix_isa::eth::{self, EthCore, EthTile, Ethernet, Mac, PortStatus, TxCommand};
 use tensix_isa::mailbox;
 
-use crate::core_control::WaitError;
+use crate::core_control::Waited;
 use crate::device::Window;
 use crate::telemetry::TelemetryTable;
 use crate::{Device, Result, Transport, TransportError};
@@ -25,6 +25,46 @@ pub struct LinkState {
     pub own_mac: Mac,
     /// The cable partner's MAC, once the chip-info exchange has happened.
     pub peer_mac: Option<Mac>,
+}
+
+/// One Ethernet tile's TT-link receive state on [`eth::DATA_QUEUE`] (RX queue
+/// 2's `LOCAL_RX_SEQ_NUM`, `REMOTE_RX_SEQ_NUM` and `PACKET_DROP_CNT`,
+/// `EthernetTxRx.md`), read from outside ([`Device::eth_data_queue_seq`]).
+///
+/// TT-link numbers each packet; a receiver drops one whose number it does not
+/// expect as a duplicate, and acknowledges with the number it does expect. So
+/// after one end of a link is reset and the other is not, the reset end starts
+/// at 0 while its partner still expects where they left off, and everything it
+/// sends is dropped and acknowledged as if delivered (silicon-operating-notes,
+/// "Reset both cards in one call"). After both cards are reset in one call,
+/// every end reads 0.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct TtLinkSeq {
+    /// The next sequence number this end expects from its partner.
+    pub expects: u32,
+    /// The acknowledgement in the last packet this end received: what the
+    /// partner expects from this end.
+    pub acked: u32,
+    /// Packets this end received and discarded (wrapping).
+    pub dropped: u32,
+}
+
+impl TtLinkSeq {
+    /// Whether this end is as a reset leaves it: nothing expected, nothing
+    /// acknowledged, nothing dropped.
+    pub fn is_fresh(&self) -> bool {
+        *self == TtLinkSeq::default()
+    }
+}
+
+impl std::fmt::Display for TtLinkSeq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "expects {}, acked {}, dropped {}",
+            self.expects, self.acked, self.dropped
+        )
+    }
 }
 
 impl LinkState {
@@ -66,14 +106,12 @@ impl<T: Transport> Device<T> {
         let mask = table
             .read_tag(self, window, arc::tag::ENABLED_ETH)?
             .ok_or_else(|| {
-                TransportError::Io(std::io::Error::other(
-                    "the chip does not publish ENABLED_ETH (tag 35)",
-                ))
+                TransportError::Chip("the chip does not publish ENABLED_ETH (tag 35)".into())
             })?;
         Ethernet::from_enabled_mask(mask).ok_or_else(|| {
-            TransportError::Io(std::io::Error::other(format!(
+            TransportError::Chip(format!(
                 "ENABLED_ETH = {mask:#x} names endpoints beyond E13"
-            )))
+            ))
         })
     }
 
@@ -141,6 +179,27 @@ impl<T: Transport> Device<T> {
         })
     }
 
+    /// The tile's TT-link receive state on [`eth::DATA_QUEUE`] ([`TtLinkSeq`]):
+    /// three reads of RX queue registers, no write. Refused on the simulator,
+    /// which does not model them (reading `PACKET_DROP_CNT` there is fatal,
+    /// divergence row 62).
+    pub fn eth_data_queue_seq(&mut self, window: &Window, tile: EthTile) -> Result<TtLinkSeq> {
+        let base = eth::rxq_base(eth::DATA_QUEUE);
+        if self.transport().is_simulated() {
+            return Err(TransportError::Hazard {
+                address: base + eth::rxq::PACKET_DROP_CNT,
+                reason: "ttsim does not model the RX queue's sequence and drop registers \
+                         (divergence row 62)",
+            });
+        }
+        let c = tile.coord();
+        Ok(TtLinkSeq {
+            expects: self.read32(window, c, base + eth::rxq::LOCAL_RX_SEQ_NUM)?,
+            acked: self.read32(window, c, base + eth::rxq::REMOTE_RX_SEQ_NUM)?,
+            dropped: self.read32(window, c, base + eth::rxq::PACKET_DROP_CNT)?,
+        })
+    }
+
     /// Send `len` bytes at local `src` to `dest` in the cable partner's L1, as one
     /// TT-link L1-write command on [`eth::DATA_QUEUE`], driven through the NoC.
     ///
@@ -157,7 +216,7 @@ impl<T: Transport> Device<T> {
         src: u64,
         dest: u64,
         len: usize,
-    ) -> Result<std::result::Result<(), WaitError>> {
+    ) -> Waited<()> {
         refuse_misaligned(src, "TT-link source must be 16-byte aligned")?;
         refuse_misaligned(dest, "TT-link destination must be 16-byte aligned")?;
         refuse_misaligned(len as u64, "TT-link length must be a multiple of 16")?;
@@ -181,13 +240,10 @@ impl<T: Transport> Device<T> {
         self.wait_for_txq(window, tile)
     }
 
-    fn wait_for_txq(
-        &mut self,
-        window: &Window,
-        tile: EthTile,
-    ) -> Result<std::result::Result<(), WaitError>> {
+    fn wait_for_txq(&mut self, window: &Window, tile: EthTile) -> Waited<()> {
         let status = eth::txq_base(eth::DATA_QUEUE) + eth::txq::STATUS;
-        let r = self.wait_for_mailbox(window, tile.coord(), status, status, 100_000, |s| {
+        // A register, not a mailbox: no value of it says that firmware panicked.
+        let r = self.wait_for_register(window, tile.coord(), status, 100_000, |s| {
             s & eth::txq::STATUS_CMD_ONGOING == 0
         })?;
         Ok(r.map(|_| ()))
@@ -280,7 +336,7 @@ impl<T: Transport> Device<T> {
         tile: EthTile,
         budget_cycles: u64,
         predicate: impl FnMut(u32) -> bool,
-    ) -> Result<std::result::Result<u32, WaitError>> {
+    ) -> Waited<u32> {
         self.wait_for_mailbox(
             window,
             tile.coord(),
@@ -295,6 +351,29 @@ impl<T: Transport> Device<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core_control::fake::{device, ScriptedTile};
+    use crate::core_control::WaitError;
+    use crate::tlb::WindowKind;
+
+    /// A busy transmit queue is a timeout whatever its status register reads, the word firmware
+    /// publishes for a panic included, and gets no command.
+    #[test]
+    fn a_busy_queue_is_never_reported_as_a_firmware_panic() {
+        let status = eth::txq_base(eth::DATA_QUEUE) + eth::txq::STATUS;
+        let busy = mailbox::status::PANICKED;
+        assert_ne!(busy & eth::txq::STATUS_CMD_ONGOING, 0);
+        let mut d = device(ScriptedTile::reading(status, move |_| busy));
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        let x = Ethernet::FULL.tiles().next().unwrap();
+        let tile = Ethernet::FULL.tile(x).unwrap();
+        let (src, dest) = (eth::BUFFERS.start, eth::BUFFERS.start + 64);
+        let r = d.eth_tt_link_write(&w, tile, src, dest, 64).unwrap();
+        assert!(
+            matches!(r, Err(WaitError::TimedOut { last_status, .. }) if last_status == busy),
+            "{r:?}"
+        );
+        assert!(d.transport().writes.is_empty(), "no command while busy");
+    }
 
     #[test]
     fn firmware_l1_is_a_hazard() {

@@ -15,6 +15,7 @@
 
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::tensor::Operand;
 use tt_ttsim::fork_scope;
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
@@ -47,7 +48,7 @@ fn with_tiles(n: usize, f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
         s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/plans/prefill-operand-reuse.md`; `step229` gates those).
+        // (`docs/guide/matmul.md`; `step229` gates those).
         s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         f(&mut s);
     }) {
@@ -67,7 +68,7 @@ fn with_tiles(n: usize, f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
         s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/plans/prefill-operand-reuse.md`; `step229` gates those).
+        // (`docs/guide/matmul.md`; `step229` gates those).
         s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         f(&mut s);
     }) {
@@ -99,7 +100,12 @@ fn pipelined_matmuls_are_the_plain_paths_bits() {
                     let s: &mut Session<_> = s;
                     s.set_pipeline(on);
                     let c = s
-                        .matmul_dram(&a, ta, &b, tb, ROUTE, Fidelity::HiFi4, BUDGET)
+                        .matmul_dram(
+                            Operand::new(&a, ta),
+                            Operand::new(&b, tb),
+                            (ROUTE, Fidelity::HiFi4),
+                            BUDGET,
+                        )
                         .unwrap_or_else(|e| panic!("{e}"));
                     let v = s.download(&c).unwrap();
                     s.free(c).unwrap();

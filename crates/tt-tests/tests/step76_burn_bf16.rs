@@ -75,7 +75,7 @@ fn raw_bf16_views_preserve_all_payloads_and_use_two_byte_transfers() {
 
 /// A BF16 tensor still on the host is widened there and uploaded once, as F32
 /// -- not uploaded as BF16 and cast on the card, which left a freed hole beside
-/// every widened table (`new-architectures.md`, defect 4). The values are the
+/// every widened table of a large model. The values are the
 /// card's own widening of every one of the 65,536 patterns, NaN payloads
 /// (signalling ones too) included.
 #[test]
@@ -840,6 +840,19 @@ fn ops_with_a_named_result_are_their_compositions_bit_for_bit() {
                 f32_bits(named),
                 f32_bits(composed),
                 "matmul_as, {rows} rows"
+            );
+            // The same product held in BFP8: the F32 one's values as the host's packer rounds them.
+            let stored = burn_tt::matmul_stored(&h, &w, burn_tt::storage::BfpFormat::Bfp8);
+            let stored = stored.unwrap();
+            assert_eq!(stored.storage_format(), StorageFormat::Bfp8);
+            let wide = burn_tt::matmul_as(&h, &w, DType::F32).unwrap();
+            let wide = wide.into_data().to_vec::<f32>().unwrap();
+            let want = tt_tests::bfp8::round_trip(&wide, rows, n);
+            assert_ne!(want, wide, "BFP8 rounds");
+            assert_eq!(
+                f32_bits(stored),
+                want.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "matmul_stored, {rows} rows"
             );
             if count {
                 let a = measured(&mut || {

@@ -1,7 +1,7 @@
 //! `cargo xtask silicon`: run the silicon suite one test per process, with a log
 //! that survives the host dying.
 //!
-//! Every rule in here was paid for during Phase 1's bring-up
+//! What each rule in here prevents has happened
 //! (`docs/learnings/silicon-operating-notes.md`):
 //!
 //! * **One test per process, one thread.** All gates share one physical card, and
@@ -20,13 +20,26 @@
 //! so a run does not rebuild between tests and the per-test timeout measures the
 //! test rather than cargo.
 
-use std::fs::{File, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use crate::testrun::{build, list_all, run_one, Built, Verdict};
-use crate::util::workspace_root;
+use crate::cli::{Args, Command};
+use crate::testrun::{build, list_all, run_one, targets, Built, Selected, Verdict};
+use crate::util::{unix_secs, workspace_root};
+
+mod bench;
+mod lock;
+mod log;
+mod long;
+mod reset;
+mod smoke;
+
+pub use bench::{bench, COMMAND as BENCH_COMMAND};
+pub(crate) use lock::CardLock;
+pub(crate) use log::{boot_id, claim_stamp, Log};
+use long::LONG;
+pub use reset::{card_reset, COMMAND as RESET_COMMAND};
+pub use smoke::SMOKE;
 
 struct Opts {
     devices: Vec<u16>,
@@ -42,666 +55,78 @@ struct Opts {
     timeout_given: bool,
     /// Run each test in burn-tt's profile mode (`TT_PROFILE`), each into a directory of its own.
     profile: bool,
+    /// `--device all` was given.
+    device_all: bool,
+    /// `--dry-run`: select and check against the card lock, then stop before any card is touched.
+    dry_run: bool,
 }
 
-fn parse(args: impl Iterator<Item = String>) -> Result<Opts, String> {
-    let mut o = Opts {
-        devices: vec![0],
-        filters: Vec::new(),
-        include_ignored: false,
-        keep_going: false,
-        list_only: false,
-        release: false,
-        features: Vec::new(),
-        timeout: Duration::from_secs(120),
-        timeout_given: false,
-        profile: false,
-    };
-    let mut smoke = false;
-    let mut args = args.peekable();
-    while let Some(a) = args.next() {
-        let mut value = |name: &str| {
-            args.next()
-                .ok_or_else(|| format!("`{name}` needs a value\n\n{USAGE}"))
-        };
-        match a.as_str() {
-            "--device" => {
-                let v = value("--device")?;
-                o.devices = if v == "all" {
-                    all_devices()?
-                } else {
-                    vec![v
-                        .parse()
-                        .map_err(|_| format!("`--device {v}`: expected a number or `all`"))?]
-                };
-            }
-            "--filter" => o.filters.push(value("--filter")?),
-            "--feature" => o.features.push(value("--feature")?),
-            "--timeout-secs" => {
-                let v = value("--timeout-secs")?;
-                o.timeout = Duration::from_secs(
-                    v.parse()
-                        .map_err(|_| format!("`--timeout-secs {v}`: expected a number"))?,
-                );
-                o.timeout_given = true;
-            }
-            "--smoke" => smoke = true,
-            "--include-ignored" => o.include_ignored = true,
-            "--keep-going" => o.keep_going = true,
-            "--list" => o.list_only = true,
-            "--release" => o.release = true,
-            "--profile" => {
-                // The profile mode needs firmware that can stamp (`tt-tests`'s `profile`).
-                o.profile = true;
-                o.features.push("profile".to_string());
-            }
-            "--help" | "-h" => return Err(USAGE.to_string()),
-            other => return Err(format!("unknown option `{other}`\n\n{USAGE}")),
-        }
+/// What the runner takes, as `silicon` or with [`bench`]'s preset.
+const fn command(name: &'static str, help: &'static str) -> Command {
+    Command {
+        name,
+        takes: 0..=0,
+        valued: &["--device", "--filter", "--timeout-secs", "--feature"],
+        bare: &[
+            "--smoke",
+            "--include-ignored",
+            "--keep-going",
+            "--release",
+            "--profile",
+            "--dry-run",
+            "--list",
+        ],
+        help: Some(help),
     }
-    if smoke {
-        o.filters.extend(SMOKE.iter().map(|s| s.to_string()));
-    }
-    Ok(o)
 }
 
-/// What `--smoke` runs, in order: the device backend against `burn-flex`,
-/// cheapest claim first, so a broken op fails before a training run spends a
-/// minute finding it. Simulator validation is plain `cargo test`; this is the
-/// tier that says burn-tt still computes what Burn's CPU backend computes, on
-/// the hardware it is for.
-/// Gates that need longer than the default limit, by `binary::test`, with the least time each
-/// is given unless `--timeout-secs` says otherwise: about 1.7x its last measured run.
-const LONG: &[(&str, u64)] = &[
-    // 184 s on card 0 (`1795030814`): Qwen3.5-4B (8 layers) loaded twice, whole and streamed.
-    (
-        "streamed_load::streamed_load_equals_the_whole_model_load_bit_for_bit",
-        320,
-    ),
-    // 134 s on card 0 (`1795040827`): two traced generators of a 4-layer Qwen3.5, table on the
-    // card and on the host.
-    (
-        "host_embedding::a_host_table_generates_what_the_device_table_does",
-        320,
-    ),
-    // Data-parallel training on cards 0 and 1 (docs/plans/data-parallel-training.md): not yet run;
-    // generous until measured, so a slow first run is not killed holding both cards.
-    (
-        "step294_dp_mnist::the_mlp_trains_data_parallel_on_two_cards",
-        600,
-    ),
-    (
-        "step294_dp_mnist::the_traced_data_parallel_run_is_the_eager_one",
-        600,
-    ),
-    (
-        "step294_dp_mnist::the_transformer_trains_data_parallel_traced_as_eager",
-        600,
-    ),
-    (
-        "step294_dp_mnist::training_over_ethernet_is_the_host_staged_run",
-        600,
-    ),
-    (
-        "step294_dp_mnist::resident_batches_train_as_the_written_ones",
-        600,
-    ),
-    // 2,138 s on card 0, 1,472 of it burn-flex's 8,192-position reference (`1792941361`).
-    (
-        "step188_smollm2_1_7b::the_native_context_agrees_with_flex",
-        3600,
-    ),
-    // 127-137 s on card 0 (`1793118783`, `1793123581`, `1793216293`): past the default, so it
-    // timed out unless a run raised the limit (`1793216268`).
-    (
-        "step188_smollm2_1_7b::traced_generation_equals_the_eager_one",
-        240,
-    ),
-    // 116-135 s on card 0 (`1793030672`, `1793123716`): about the default, so it timed out at
-    // 120.16 s in a run that otherwise passed (`1793216912`).
-    ("step188_smollm2_1_7b::device_agrees_with_flex", 240),
-    // 120.01 s passing on card 0 (a tp-mesh checkout, 2026-11-29) and a timeout at 120.41 s in a
-    // smoke run that otherwise passed (`1795979110`, `w9-replay-start` `62970fd`): at the default.
-    ("step168_smollm2_mixed_precision::f16_weights", 240),
-    // The performance contract's model gate: burn-flex's F32 run and six traced 1.7B builds (three
-    // until F32 activations, the untied head and the F32 KV cache were added). The smoke run's two
-    // prompts: 678 s on card 0 (`1795961753`; it timed out at the old 500 s, `1795961127`). All
-    // eight prompts: 357 s with three builds (`1794287910`), not re-measured with six; its limit
-    // scales the smoke run's by the same ratio.
-    (
-        "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_under_each_contract",
-        1400,
-    ),
-    (
-        "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke",
-        1150,
-    ),
-    // The withheld gather waits out the mesh's deadline before it is reported.
-    // Tensor parallelism's model gate (T4 item 14, cards 0 and 1): three 1.7B loads and traced
-    // builds (the oracle and the default on card 0, Megatron over both), burn-flex's
-    // teacher-forced run twice, and the controls' two-layer runs. Passed on `598b418`.
-    (
-        "silicon_tp_decode::the_megatron_decode_is_the_one_card_oracles_bit_for_bit",
-        1200,
-    ),
-    (
-        "silicon_tp_decode::a_withheld_gather_is_reported_not_hung",
-        600,
-    ),
-    // Serving (`docs/plans/serving.md`): the 1.7B loaded and traced on card 0, the server's
-    // requests and the generator's own replies; on two cards after the one-card oracle; Inkling 2
-    // Mini on two cards (not in `SMOKE`), its load and its traces at the served context.
-    (
-        "silicon_serve::smollm2_serves_its_own_greedy_reply_on_one_card",
-        1200,
-    ),
-    (
-        "silicon_serve::smollm2_serves_on_two_cards_its_sampled_choices_the_one_card_oracles",
-        1800,
-    ),
-    ("silicon_serve::inkling_serves_on_two_cards", 9000),
-    // T5 (cards 0 and 1): Inkling 2 Mini loaded and traced twice (BFP4 on card 0, then on both),
-    // or with BFP8 experts on both after burn-flex's emulated teacher-forced run.
-    (
-        "silicon_tp_inkling::bfp4_experts_on_two_cards_are_the_one_card_oracles_bit_for_bit",
-        7200,
-    ),
-    (
-        "silicon_tp_inkling::bfp8_experts_on_two_cards_agree_with_transformers",
-        7200,
-    ),
-    // Qwen4-35B-A3B (cards 0 and 1; `step305_qwen4` on card 0): the first four layers loaded and
-    // traced on both cards then on card 0 (309 s, `1796430918`'s retry), or the whole model after
-    // burn-flex's emulated teacher-forced run.
-    (
-        "silicon_tp_qwen4::four_layers_on_two_cards_are_the_one_card_oracles_bit_for_bit",
-        1800,
-    ),
-    ("silicon_tp_qwen4::the_whole_model_on_two_cards_agrees_with_transformers", 7200),
-    ("step305_qwen4::the_first_four_layers_run_eagerly_on_the_card_as_on_flex", 1200),
-    (
-        "step305_qwen4::the_first_four_layers_trace_under_the_performance_contract_as_flex_emulates_them",
-        1200,
-    ),
-    // G0's model-scale gate: the 1.7B's traced build (~10 min on card 0, `1795884839`'s first build
-    // 635 s) and Qwen3.5-4B's first four layers, each capture's graph checked against its oracle.
-    (
-        "step283_l2_graph::models::the_1_7b_s_captures_agree_with_the_oracle",
-        1200,
-    ),
-    (
-        "step283_l2_graph::models::qwen3_5_s_first_layers_captures_agree_with_the_oracle",
-        1200,
-    ),
-    // 383 s on card 0 (`1793550834`), beside a bench on card 1: it timed out at the default 120 s,
-    // and its child, still holding the card, failed the next gate's attach (`1793550535`).
-    (
-        "step224_long_context::traced_generation_equals_the_eager_one_at_long_context",
-        660,
-    ),
-    // Pretrained gates that timed out at the default 120 s on card 0 (2026-12-05, `1796445023`,
-    // `1796445147`, `1796445369`), measured alone: Inkling's whole model routed and dense 596 s
-    // (`1796448371`), Qwen3.5-4B traced 473 s (`1796448967`), in F32 226 s and BF16 245 s
-    // (`1796449441`). Inkling's prelude (89 s, near the default) and its whole model traced against
-    // HuggingFace (1,047 s) on card 0 (`1796449918`, `1796450009`).
-    (
-        "step278_inkling::the_model_s_routed_experts_are_its_dense_form_bit_for_bit",
-        1200,
-    ),
-    ("step278_inkling::the_pretrained_prelude_runs_on_the_card_as_on_flex", 300),
-    (
-        "step278_inkling::the_model_traced_under_the_performance_contract_agrees_with_transformers",
-        2400,
-    ),
-    (
-        "step263_qwen35_traced::traced_generation_equals_the_eager_one_and_agrees_with_flex",
-        1000,
-    ),
-    ("step260_qwen35::qwen35_in_f32_on_the_device_agrees_with_flex", 500),
-    ("step260_qwen35::qwen35_with_bf16_weights_on_the_device_agrees_with_flex", 500),
-];
+pub const COMMAND: Command = command("silicon", USAGE);
 
-pub const SMOKE: &[&str] = &[
-    // The retired host-encoded read is refused as an unknown op (step172).
-    "step172_encoded_reads::",
-    "step173_mover_differential::",
-    "step19_eltwise::",
-    // Reductions, a line past one run's 219 tiles included (the continuations).
-    "step31_reduce::",
-    "step27_burn_eltwise::",
-    "step32_burn_softmax::",
-    "step35_burn_rank_n::",
-    "step47_burn_activations::",
-    "step11_burn::",
-    // Burn's own backend tests (`crates/burn-tt-conformance`, B11): whole upstream
-    // modules, each a single-op claim checked against literals Burn's CPU backend
-    // meets. Only modules with no entry in `expected-failures.toml`, so every test
-    // matched here is meant to pass; on card 0, since they use `TtDevice::default()`.
-    // Upstream's own `#[ignore]`d tests are not run (the runner does not list them).
-    "tensor::float::ops::matmul::",
-    "tensor::float::ops::add::",
-    "tensor::float::ops::sub::",
-    "tensor::float::ops::mul::",
-    "tensor::float::ops::div::",
-    "tensor::float::ops::exp::",
-    "tensor::float::ops::neg::",
-    "tensor::float::activation::relu::",
-    "tensor::float::ops::aggregation::",
-    "tensor::float::ops::transpose::",
-    "tensor::float::ops::permute::",
-    "tensor::float::ops::reshape::",
-    "tensor::float::ops::expand::",
-    "tensor::float::ops::slice_assign::",
-    "tensor::int::ops::add::",
-    "tensor::int::ops::matmul::",
-    "tensor::int::ops::slice::",
-    "tensor::multi_threads::",
-    "autodiff::base::matmul::",
-    "autodiff::base::relu::",
-    "autodiff::base::add::",
-    "autodiff::base::slice::",
-    // The modules the first conformance round made pass (docs/plans/conformance-to-feature.md).
-    "tensor::float::activation::softmax::",
-    "tensor::float::ops::mask::",
-    "tensor::float::ops::powf::",
-    "tensor::float::ops::fmod::",
-    "tensor::float::ops::cat::",
-    "tensor::int::ops::cat::",
-    "tensor::bool::ops::cat::",
-    "tensor::bool::ops::argwhere_nonzero::",
-    "tensor::bool::ops::reshape::",
-    "tensor::int::ops::reshape::",
-    "tensor::int::ops::stack::",
-    "tensor::float::ops::one_hot::",
-    "autodiff::base::nonzero::",
-    "autodiff::base::reshape::",
-    "tensor::float::module::nearest_interpolate::",
-    "tensor::float::module::bilinear_interpolate::",
-    "tensor::float::module::bicubic_interpolate::",
-    "tensor::float::module::lanczos3_interpolate::",
-    "autodiff::base::nearest_interpolate::",
-    "tensor::float::ops::gather_scatter_nd::",
-    "tensor::int::ops::gather_scatter_nd::",
-    "autodiff::base::gather_scatter_nd::",
-    // The gates written for them: exact oracles, exact traffic, each watched failing.
-    "step149_softmax_nd::",
-    "step150_int_bool_reshape::",
-    "step151_broadcast_mask_pow::",
-    "step152_empty_tensors::",
-    "step153_argwhere::",
-    "step154_conv_transpose_padding_out::",
-    "step155_interpolate::",
-    "step156_scatter_nd_reduce::",
-    "step157_conv3d::",
-    "step158_matmul_accumulation::",
-    "step159_exact_matmul::",
-    "step160_deform_conv2d::",
-    "step161_fusion_scalar_guard::",
-    "step162_f16_arithmetic::",
-    // What that gate made pass in Burn's own suite.
-    // `test_conv3d_complex` and `_groups` are `precision` entries; the rest of the module passes.
-    "tensor::float::module::conv3d::test_conv3d_simple",
-    "tensor::float::module::conv_transpose3d::",
-    "autodiff::base::conv3d::",
-    "autodiff::base::conv_transpose3d::",
-    "tensor::float::module::deform_conv2d::",
-    "autodiff::base::deform_conv2d::",
-    // The same suites with a BF16 float element (D2), silicon only: ttsim refuses the BF16
-    // narrowing. Modules with no entry in `expected-failures-silicon.toml`.
-    "tensor_bf16::bf16::ops::add::",
-    "tensor_bf16::bf16::ops::mul::",
-    "tensor_bf16::bf16::ops::exp::",
-    "tensor_bf16::bf16::ops::cat::",
-    "tensor_bf16::bf16::ops::gather_scatter::",
-    "tensor_bf16::bf16::ops::sort_argsort::",
-    "tensor_bf16::bf16::ops::grid_sample::",
-    "tensor_bf16::bf16::module::avgpool2d::",
-    "tensor_bf16::bf16::module::maxpool2d::",
-    "tensor_bf16::bf16::module::conv_transpose2d::",
-    "autodiff_bf16::base::add::",
-    "autodiff_bf16::base::mul::",
-    "autodiff_bf16::base::matmul::",
-    "step164_grid_sample_bf16::",
-    // The model ladder (`crates/tt-models`): pretrained weights, so `silicon` implies the `weights`
-    // feature. SmolLM2 in F32 (33 s) and the mixed-precision plans (about 3 minutes) are here since the row
-    // select (`step171`) took the embedding lookup from 15 s a token to 0.3 ms; the BF16 gate (229 s) is not,
-    // as the BF16 lookup still stages its table (roadmap, "Gather without staging").
-    "step171_select_rows::",
-    // Chunk-free convolution and max pooling (roadmap Track 2 item 2): the tap select, then
-    // one product a convolution and one fold a pool, on NHWC views.
-    "step178_select_taps::",
-    "step179_nhwc_conv_pool::",
-    // A native `cat` and `repeat_dim`: one row gather or one element repack, not a zero-fill
-    // and a `slice_assign` a piece (roadmap Track 2 item 3, `decode-host-cost.md` P1).
-    "step180_native_cat::",
-    // `slice_assign` of whole rows (a cache's positions) as one row gather (`decode-host-cost.md` P3).
-    "step181_region_assign::",
-    // Slices and swaps as views, ragged views copied by tiles (`decode-host-cost.md` P2).
-    "step182_region_views::",
-    // Attention's products one job each: a ragged `m`, heads stacked by rows gathered once
-    // (roadmap Track 2 item 9, `attention-jobs.md` P1-P2).
-    "step183_attention_jobs::",
-    "step184_ragged_batched_matmul::",
-    // SmolLM2's decode step with fixed shapes, traced and replayed at every position (roadmap
-    // Track 2 item 6).
-    "step185_fixed_decode::",
-    // A buffer read transposed as a matmul's `B` is transposed once (`replay-fixed-cost.md` P2).
-    "step186_kept_transpose::",
-    // Traced generation for any fixed-shape decoder: a step and prefill chunks over one cache
-    // (roadmap Track 2 item 6, next steps 2 and 3).
-    "step187_traced_generation::",
-    // `scatter_nd` with `Assign` as one row scatter at resident indices (NC's `SCATTER_ROWS`): a
-    // fixed cache's write of one row a head, not the whole cache (roadmap Track 2 item 6, step 6).
-    "step189_scatter_rows::",
-    // A matmul reads only the rows of `A`'s last tile row it uses (decode-matmul-bandwidth P1).
-    "step190_thin_matmul::",
-    // `Llama::fused`: `q|k|v` and `gate|up` one product each, bit for bit the unfused model (P3).
-    "step191_fused_projections::",
-    // Element-wise ops on block views read in place, and RoPE on a projection's heads by tile
-    // copies (decode-small-ops.md S1, S2a).
-    "step192_block_views::",
-    // A decode step traced on `Fusion<TtBackend>`, bit for bit `TtBackend`'s (decode-small-ops.md F0).
-    "step193_fusion_decode_trace::",
-    // Burn's default sigmoid, silu and silu(gate) * up fused on `Tt` (kernel-fusion.md Phase 2).
-    "step194_fused_sigmoid_silu::",
-    // RMSNorm up to its scale as one kernel on `Tt` (decode-small-ops.md S3).
-    "step195_fused_rms_norm::",
-    // RMSNorm's statistic over only the row groups a tile row's rows occupy (decode-small-ops.md S3).
-    "step196_row_limited_rms::",
-    // A traced decode step's GDDR bytes, counted at its store: each weight read once
-    // (decode-step-bandwidth.md B0).
-    "step197_trace_bytes::",
-    // A traced decode step's cache written in place, a stale read refused by name
-    // (in-place-cache-write.md D1-D3).
-    "step199_in_place_cache_write::",
-    // Element-wise ops on a decode row's row groups only (decode-to-bandwidth.md Phase 3).
-    "step200_row_limited_eltwise::",
-    // A matmul's transposed `B` transposed by the unpacker, bit for bit the mover's (decode-attention.md).
-    "step201_unpacker_transposed_b::",
-    // A native repack's reads in flight together (decode-to-bandwidth.md Phase 1).
-    "step202_repack_reads::",
-    // A product's last tile row computes only its rows (decode-to-bandwidth.md Phase 4).
-    "step203_live_rows::",
-    // A one-row product reads a packed `A`, and a blocked `K` streams (decode-to-bandwidth.md Phase 4).
-    "step204_packed_thin_a::",
-    // A captured product's weights prefetched on idle units (decode-to-bandwidth.md Phase 5).
-    "step205_weight_prefetch::",
-    // A column operand broadcast by the SFPU, read as it lies (decode-to-bandwidth.md Phase 3).
-    "step206_sfpu_col_broadcast::",
-    // A one-row result written packed by the op that makes it (decode-to-bandwidth.md Phase 3).
-    "step207_packed_twin::",
-    // Barriers released by unit 0's multicast, each unit waiting on its own L1 (decode-to-bandwidth.md Phase 3).
-    "step208_barrier_release::",
-    // A decode step's attention a key/value head on one unit, bit for bit (decode-to-bandwidth.md Phase 6).
-    "step209_attention_rows::",
-    // A decode row's RMSNorm statistic and `DIV` as one op (decode-to-bandwidth.md Phase 7).
-    "step210_rms_divide::",
-    // A row's argmax as one native op; the token chosen on the card; RoPE as one op (decode-to-bandwidth.md Phase 7).
-    "step211_argmax_row::",
-    "step212_device_sampling::",
-    "step213_rope::",
-    // The Phase 8 probe's switches: weights skipped, a background stream (decode-to-bandwidth.md Phase 8).
-    "step214_stream_ceiling_probe::",
-    // B's prefetch reads on a transaction ID of their own (decode-to-bandwidth.md Phase 8).
-    "step215_prefetch_txn::",
-    // A product's own units reading their first job's `B` ahead, in a capture (opt-in).
-    "step216_busy_prefetch::",
-    // A captured graph's L1 residency plan, reported only (planned-l1-residency.md Phase 1).
-    "step217_residency_plan::",
-    // NC writing another tile's L1 (planned-l1-residency.md Phase 2b).
-    "step218_l1_write_records::",
-    // A planned capture keeping its tensors in L1 (planned-l1-residency.md Phase 2), its region
-    // sized by its plan and its plan cached (2h).
-    "step219_residency_decode::",
-    // A row read whole on many units, delivered by each scheme (planned-l1-residency.md 2f).
-    "step220_row_delivery::",
-    // The L1 map: nothing writes the old or the new mailboxes outside their blocks
-    // (decode-to-bandwidth.md Phase 8, M2).
-    "step221_l1_map::",
-    // A capture leaves the program slots alone, and the eager runtime writes them again after
-    // one (decode-to-bandwidth.md Phase 8, P2).
-    "step222_programs_for_traces::",
-    // A grouped-query mask read as a block of whole tile rows, not a row gather
-    // (long-context.md D3).
-    "step227_block_broadcast::",
-    // Attention's softmax over rows of any length as one op, bit for bit the composition
-    // (roadmap Track 1, "The long-context softmax"; opt-in in burn-tt).
-    "step230_softmax_rows::",
-    "step231_ttinsn_push::",
-    // An embedding's gradient at resident indices, three ops an index in index order, where the
-    // mask loop took ~20 (the tt-mnist transformer 92 -> 26 ms/step).
-    "step236_select_add_rows::",
-    // A gather and a scatter-add of one index a row (cross-entropy's), 2 and 6 jobs where 8 and 18.
-    "step237_column_picks::",
-    // Hypothesis H3 (docs/learnings/dataflow-compiler.md): the fidelity phases the operand
-    // formats need give HiFi4's bits.
-    "step238_exact_fidelity::",
-    // F1c: a weight stored in any packed format (BF16, BFP8/4/2) multiplies as its decoded
-    // values on every product path, and H3 for TF32 beside BFP.
-    "step239_packed_weight_products::",
-    // F1c through burn-tt: a model with BFP-stored weights is the F32 model holding the values
-    // they decode to, bit for bit, eager and traced, with no weight widened.
-    "step240_bfp_weight_storage::",
-    // F2: cross-core channels; pages handed over by NoC atomic credits (remote, broadcast and
-    // GDDR rings), a missing credit stalls and is cancelled, malformed credits refused.
-    "step242_channel_credits::",
-    // F4b: operand reuse; a blocked product's readers copy `A` from a holder's L1 under credits,
-    // bit for bit the unshared product, eager and replayed, every credit word back at zero.
-    "step244_operand_reuse::",
-    // W2: operand multicast over a grid rectangle; a row's sender multicasts `A`, a column's `B`,
-    // credited both ways (a ready word), bit for bit the unshared product, eager and replayed,
-    // misroutes caught, a stall recovered, every credit word back at zero.
-    "step274_operand_multicast::",
-    // F4b.2: a measured block choice; the chosen candidate runs bit for bit, a question is
-    // timed once, and a capture paused to measure records what it would unpaused.
-    "step245_measured_block::",
-    // F5: `Dst` subblocks under half-sync (the default product kernel) are the one-tile kernel
-    // bit for bit, every format and model shape; clearing both halves or overlapping them fails.
-    "step246_dst_subblocks::",
-    // Roadmap 2b, Phase C1: weights laid by column (the default for stored weights); one-row
-    // products read by column and blocks a tile at a time, bit for bit against interleaved,
-    // eager and replayed; the weight holds what was stored; its channels rotated give other bits.
-    "step268_column_weights::",
-    // Roadmap W1, native BF16 arithmetic: a BF16 edge is its widened edge over every pattern;
-    // BF16 tensors in their own slots; element-wise ops on BF16 operands are their widened op
-    // rounded once, bit for bit, and without the quantize differ.
-    "step270_native_bf16::",
-    // Roadmap W1, defect 5: `expand` of a trailing axis of one past the 65,536 column tiles a
-    // record names (3.1M rows) goes in chunks, every element its source's.
-    "step271_wide_expand::",
-    // A row's top-k indices as one native op, a MoE router's choice (sparse-moe.md phase 1).
-    "step279_topk::",
-    // A wide row folded into dense rows as one op (serving.md: a sampled token's logits).
-    "step304_fold_row::",
-    // `gather` as row lookups of single elements (serving.md), the out-of-range refusal included.
-    "step303_flat_gather::",
-    // A routed product: the blocks of a weight the top-k ids name, read by `GATHER_INDEXED` (sparse-moe.md).
-    "step280_routed_matmul::",
-    // Attention with a bias and sinks as one op (inkling-speed.md phase 3).
-    "step281_attention_sinks::",
-    // An L2 clip as one op on `Tt` (inkling-speed.md phase 4b).
-    "step282_l2_clip::",
-    // Element-wise chains as single ops on `Tt` (kernel-ceiling-and-l2-graph.md G2.1).
-    "step285_element_wise_chains::",
-    "step167_smollm2::smollm2_in_f32",
-    "step168_smollm2_mixed_precision::",
-    // Batched decode: a batch of sequences decoded together, each bit for bit its own batch-1 run
-    // (roadmap W3, `docs/plans/batched-decode.md` P1).
-    "step277_batched_decode::",
-    // ADR 0006, roadmap W1: the performance contract's model gate on its first two prompts
-    // (the 1.7B traced under each contract, teacher-forced against HuggingFace).
-    "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke",
-    // Serving (`docs/plans/serving.md`): OpenAI's chat API on the 1.7B, card 0, each streamed
-    // greedy reply the traced generator's own.
-    "silicon_serve::smollm2_serves_its_own_greedy_reply_on_one_card",
-    // Tensor parallelism (`docs/plans/tensor-parallelism.md` T4): the 1.7B's decode over cards 0
-    // and 1 in the Megatron layout (item 14), bit for bit its one-card oracle
-    // (`TT_ROW_PARALLEL=halves` on card 0 alone; it opens both cards whatever `--device` says).
-    "silicon_tp_decode::the_megatron_decode_is_the_one_card_oracles_bit_for_bit",
-    // G0 (`docs/plans/kernel-ceiling-and-l2-graph.md` Phase G): the L2 graph agrees with the
-    // residency graph, op by op, for single ops and for the 1.7B's traced captures.
-    "step283_l2_graph::an_",
-    "step283_l2_graph::a_",
-    "step283_l2_graph::models::the_1_7b_s_captures_agree_with_the_oracle",
-    "step165_resnet18::",
-    "step166_vit_tiny::",
-    "step170_checkpoint_round_trip::",
-    "step20_many_tiles::eltwise",
-    "step20_many_tiles::column_sums",
-    "silicon_card_lock::a_second",
-    "silicon_lazy_attach::",
-    "step12_mnist::the_first_forward_pass",
-    "step12_mnist::the_mlp_trains_on_a_reduced_dataset",
-    "step12_mnist::the_mlp_trains_on_four_tiles",
-    // Model workloads that left the simulator tier (docs/learnings/test-tiers.md): their only
-    // routine run is this one.
-    "step12_mnist::compare_all_four_execution_modes",
-    "step12_mnist::the_mlp_trains_sharded_over_two_chips",
-    // Data-parallel training (docs/plans/data-parallel-training.md): the all-reduce across cards 0
-    // and 1, the MNIST MLP and the small transformer trained on both, each a replica, eager and
-    // traced (two cards, as the mesh gates).
-    "step293_dp_all_reduce::",
-    "step294_dp_mnist::",
-    "step295_dp_traced::",
-    // ... and over the cards' Ethernet, one trace a card (`burn_tt::mesh_pair`).
-    "step296_dp_ethernet::",
-    // A batch selected on the card from a resident dataset (`burn_tt::resident`).
-    "step300_resident_batch::",
-    "step34_batching::several_lists_per_unit_queued",
-    "step40_burn_trace::transformer_traced_training",
-    "step174_trace_footprint::",
-    "step59_burn_transformer::",
-    "step60_batched_blocks::",
-    "step61_burn_gather::",
-    "step62_gather_rows::",
-    "step63_burn_full_reduce::",
-    "step66_burn_small_ops::",
-    "step67_general_reduce::",
-    "step68_k_block_matmul::",
-    "step69_reduction_primitives::",
-    "step70_native_norms::",
-    "step71_integer_alu::",
-    "step72_round_cast::",
-    "step73_fpu_transpose::",
-    "step74_bf16_storage::",
-    "step75_fpu_pooling::",
-    "step76_burn_bf16::",
-    "step77_bf16_matmul::",
-    "step78_burn_pooling::",
-    "step79_extremum_scans::",
-    "step80_integer_reductions::",
-    "step81_hardware_rounding::",
-    "step82_integer_division::",
-    "step83_attention::",
-    "step84_slice_assignment::",
-    "step85_convolution::",
-    "step86_resident_indices::",
-    "step87_src_transpose::",
-    "step88_mesh_module_reference::",
-    "step89_mnist_cnn::",
-    "step90_matrix_eltwise::",
-    "step91_seeded_prng::",
-    "step92_bfp_formats::",
-    "step93_exponent_history::",
-    "step94_bfp_storage::",
-    "step95_burn_bfp::",
-    "step96_mixed_bfp_mnist::",
-    "step97_matrix_register_moves::",
-    "step98_adc_copy::",
-    "step99_adc_planes::",
-    "step100_scalar_config::",
-    "step101_l1_movement::",
-    "step102_xmov_tensor::",
-    "step103_source_banks::",
-    "step104_unpacker_handover::",
-    "step130_float_extremum_scans::",
-    "step131_int_scans::",
-    "step132_int_arg::",
-    "step125_int_bool_views::",
-    "step126_int_mask_abs::",
-    "step127_nd_indexing::",
-    "step128_cross_int_matmul::",
-    "step129_prelu_residency::",
-    "step133_remainder::",
-    "step134_burn_remainder::",
-    "step105_mutex::probe_uncontended_acquire_release_survives",
-    "step105_mutex::uncontended_t",
-    "step105_mutex::state_does_not_leak_from_one_run_into_the_next",
-    "step105_mutex::silicon_release_of_unheld_and_reacquire_complete_without_effect",
-    "step105_mutex::contended_handoff_follows_round_robin_for_every_mutex_and_holder",
-    "step105_mutex::control_an_unlocked_waiter_is_not_excluded_and_the_gate_notices",
-    "step105_mutex::control_a_waiter_on_another_mutex_is_not_excluded",
-    "step105_mutex::deadline_reports_blocked_and_the_host_release_completes_the_role",
-    "step106_l1_atomics::silicon_gates::probe_",
-    "step106_l1_atomics::silicon_gates::atincget_wraps",
-    "step106_l1_atomics::silicon_gates::control_atincget",
-    "step106_l1_atomics::silicon_gates::atincget_is_atomic",
-    "step106_l1_atomics::silicon_gates::atswap_group_form",
-    "step106_l1_atomics::silicon_gates::control_atswap",
-    "step106_l1_atomics::silicon_gates::atcas_with_the_compare_already_met",
-    "step106_l1_atomics::silicon_gates::atincgetptr_follows",
-    "step106_l1_atomics::silicon_gates::atcas_blocks_until_the_host",
-    "step106_l1_atomics::silicon_gates::blocked_atomic_monopolizes_the_scalar_unit",
-    "step106_l1_atomics::silicon_gates::atcas_is_freed_by_the_other_roles_risc_v_core",
-    "step106_l1_atomics::silicon_gates::atincgetptr_pop_blocks_until_the_write_counter_is_poked",
-    "step106_l1_atomics::silicon_gates::atincgetptr_push_blocks_until_the_read_counter_is_poked",
-    "step105_mutex::a_poke_stores_a_word_from_the_runner_core",
-    "step110_sfploadmacro::s0",
-    "step110_sfploadmacro::s1",
-    "step110_sfploadmacro::s_restore",
-    "step119_device_write_fence::silicon_gates::posted_then_fenced_l1_writes_read_back_exactly",
-    "step114_bf16_unpack_to_dst::silicon_probe_bf16_unpack_to_dst_isolated",
-    "step114_bf16_unpack_to_dst::bf16_unpack_to_dst_reads_back_widened",
-    "step114_bf16_unpack_to_dst::silicon_bf16_dst16_pack_round_trip",
-    "step112_packer_relu_edge::silicon_",
-    "step112_packer_relu_edge::packer_",
-    "step112_packer_relu_edge::relu_unspecified_classes",
-    "step113_unpacker_modes::silicon_probe_",
-    "step113_unpacker_modes::tileize_strips_match_the_row_stride_model",
-    "step113_unpacker_modes::unpacker_transpose_swaps_row_and_column_low_nibbles",
-    "step143_fp16_storage::raw_fp16",
-    "step143_fp16_storage::widen",
-    "step143_fp16_storage::narrowing_matches",
-    "step143_fp16_storage::physical_fp16",
-    "step144_burn_fp16::",
-    "step116_noc_atomics::silicon::silicon_noc_atomic_",
-    "step116_noc_atomics::silicon::silicon_rejects_",
-    "step117_niu_completion::silicon::silicon_niu_rtz_minimal_probe",
-    "step117_niu_completion::silicon::silicon_niu_rtz_source_follows_completion",
-    "step117_niu_completion::silicon::silicon_niu_rtz_source_is_sticky_until_cleared",
-    "step117_niu_completion::silicon::silicon_niu_rtz_is_not_a_multicast_completion",
-    "step118_mover_fast_path::silicon::silicon_x6_fast_read_path_matches_the_slow_one",
-    "step118_mover_fast_path::silicon::silicon_x6_rejects_a_skipped_destination",
-    "step118_mover_fast_path::silicon::silicon_x6_oracle_rejects_a_flipped_bit",
-    "step115_noc_multicast::silicon::",
-    "step107_mmio_regs::silicon::",
-    "step140_prng_model::lane_initialisation_matches_the_model",
-    "step141_random_kernel::",
-    "step142_burn_random::",
-    "step145_approx_math::",
-    "step146_burn_approx::",
-    "step147_mesh_trace::",
-    "step111_matrix_debug::probe_movdbga2d_minimal_survives",
-    "step111_matrix_debug::movdbga2d_addr_mod_",
-    "step111_matrix_debug::mova2d_control_addr_mod_",
-    "step111_matrix_debug::movdbga2d_eight_rows",
-    "step111_matrix_debug::movdbga2d_one_row",
-    "step111_matrix_debug::movdbga2d_addr_mod_1_two_blocks",
-    "step111_matrix_debug::movdbga2d_format_override",
-    "step111_matrix_debug::movdbga2d_denormal",
-    "step111_matrix_debug::movdbga2d_data_mutants",
-    "step111_matrix_debug::mova2d_control_one_row",
-    "step111_matrix_debug::movdbga2d_reads_a_bank",
-    "step111_matrix_debug::probe_gatesrcrst",
-    "step111_matrix_debug::gatesrcrst_stale",
-    "step135_sort::",
-    "step136_burn_sort::",
-    "step9_matmul::elw_broadcast_assignment_and_destination_fields",
-    "step9_matmul::elw_oracles_reject_safe_instruction_mutants",
-];
+fn parse(args: &Args) -> Result<Opts, String> {
+    let device = args.get("--device").unwrap_or("0");
+    let device_all = device == "all";
+    let timeout = args.number("--timeout-secs")?;
+    let profile = args.has("--profile");
+    let mut filters: Vec<String> = args.all("--filter").map(String::from).collect();
+    if args.has("--smoke") {
+        filters.extend(SMOKE.iter().map(|s| s.to_string()));
+    }
+    let mut features: Vec<String> = args.all("--feature").map(String::from).collect();
+    if profile {
+        // The profile mode needs firmware that can stamp (`tt-tests`'s `profile`).
+        features.push("profile".to_string());
+    }
+    Ok(Opts {
+        devices: if device_all {
+            all_devices()?
+        } else {
+            vec![device.parse().map_err(|_| {
+                args.wrong(&format!("--device {device}: expected a number or `all`"))
+            })?]
+        },
+        filters,
+        include_ignored: args.has("--include-ignored"),
+        keep_going: args.has("--keep-going"),
+        list_only: args.has("--list"),
+        release: args.has("--release"),
+        features,
+        timeout: Duration::from_secs(timeout.unwrap_or(120)),
+        timeout_given: timeout.is_some(),
+        profile,
+        device_all,
+        dry_run: args.has("--dry-run"),
+    })
+}
 
-pub const USAGE: &str = "\
+const USAGE: &str = "\
 usage: cargo xtask silicon [options]
+
+  Runs only under the shared hosts' card lock (tt-lock.sh 0|1|all, which sets
+  TT_LOCK_CARD); a listing (--list) needs none. Under a single card's lock it
+  refuses another --device, --device all, a TT_TOPOLOGY naming another card, and
+  any selected test that opens both cards (by its binary or name: mesh, two
+  cards, Ethernet, tensor- and data-parallel); `cargo xtask card-reset` resets
+  only the lock's cards.
 
   --device N|all        which /dev/tenstorrent/N to run against (default 0);
                         `all` runs the whole selection on each card in turn
@@ -724,6 +149,8 @@ usage: cargo xtask silicon [options]
   --profile             run each test in burn-tt's profile mode (`TT_PROFILE`): where the
                         device's and the host's time goes, by Burn op, eager and traced,
                         written to target/silicon/profile/<stamp>/<test>/chip<N>/
+  --dry-run             build and select, check the card lock covers the job,
+                        and stop before any card is touched
   --list                print the selection and exit without touching a card";
 
 /// Every card the driver has enumerated.
@@ -739,10 +166,12 @@ fn all_devices() -> Result<Vec<u16>, String> {
     Ok(v)
 }
 
-pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
+pub fn run(args: &Args) -> Result<(), String> {
     let o = parse(args)?;
-    let (_, results) = run_opts(&o)?;
-    if results.iter().all(|r| r.2 == Verdict::Pass) {
+    let Some((_, results)) = run_opts(&o)? else {
+        return Ok(());
+    };
+    if results.iter().all(|r| r.verdict == Verdict::Pass) {
         Ok(())
     } else {
         Err("silicon suite failed".into())
@@ -757,173 +186,125 @@ pub const BENCH: &[&str] = &[
     "silicon_bench_path::",
     "silicon_eth_clock::",
     "silicon_bench_eth::",
-    // F2: a hop and a two-card exchange driven by the E1s (`docs/plans/tensor-parallelism.md`).
+    // F2: a hop and a two-card exchange driven by the E1s (`docs/guide/multi-card.md`).
     "silicon_bench_eth_hop::",
     "silicon_bench_mesh_exchange::",
     "silicon_perf::pcie_l1",
     "silicon_perf::pcie_dram",
     // `tt-mnist`'s training as the binary runs it (MNIST at both sizes, the transformer), beside
-    // burn-flex: the scoreboard's rows went stale for three weeks without it.
+    // burn-flex, for the scoreboard's rows.
     "bench_training::",
 ];
 
-pub const BENCH_USAGE: &str = "\
-usage: cargo xtask bench [silicon options]
-
-  Runs the firmware benchmarks (`BENCH` in xtask/src/silicon.rs, or the
-  given --filter selection) as `cargo xtask silicon --release
-  --include-ignored`, with a 900 s per-test limit unless --timeout-secs says
-  otherwise, then collects every `BENCH {json}` line the tests printed into
-
-    target/silicon/bench/<stamp>.jsonl   one record per line, with its test
-    target/silicon/bench/<stamp>.md      the same as a table
-
-  Takes every `cargo xtask silicon` option; see `cargo xtask silicon --help`.";
-
-/// `cargo xtask bench`: the benchmark preset of the silicon runner, plus the
-/// collection of what the benchmarks reported.
-pub fn bench(args: impl Iterator<Item = String>) -> Result<(), String> {
-    let args: Vec<String> = args.collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        return Err(BENCH_USAGE.into());
-    }
-    let mut o = parse(args.iter().cloned())?;
-    o.release = true;
-    o.include_ignored = true;
-    if !args.iter().any(|a| a == "--timeout-secs") {
-        o.timeout = Duration::from_secs(900);
-    }
-    if o.filters.is_empty() {
-        o.filters.extend(BENCH.iter().map(|s| s.to_string()));
-    }
-    let (stamp, results) = run_opts(&o)?;
-    if o.list_only {
-        return Ok(());
-    }
-    let dir = workspace_root().join("target/silicon/bench");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut jsonl = String::new();
-    let mut md = String::from(
-        "| test | dev | result | timed | median | unit | p10 | p90 | GB/s | % of peak | peak |\n\
-         |---|--:|---|---|--:|---|--:|--:|--:|--:|---|\n",
-    );
-    let mut conditions = String::new();
-    for (dev, full, verdict, out) in &results {
-        let text = std::fs::read_to_string(out).unwrap_or_default();
-        for rec in text.lines().filter_map(|l| l.strip_prefix("BENCH ")) {
-            jsonl += &format!("{{\"test\":\"{full}\",\"dev\":{dev},\"verdict\":\"{verdict}\",\"record\":{rec}}}\n");
-            if rec.contains("\"kind\":\"conditions\"") {
-                if conditions.is_empty() {
-                    conditions = rec.to_string();
-                }
-                continue;
-            }
-            let f = |k: &str| json_field(rec, k).unwrap_or_default();
-            md += &format!(
-                "| {} | {dev} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
-                full.split("::").last().unwrap_or(full),
-                f("key"),
-                f("timed"),
-                num(&f("median")),
-                f("unit"),
-                num(&f("p10")),
-                num(&f("p90")),
-                f("gbps"),
-                f("pct_of_peak"),
-                f("peak"),
-            );
-        }
-    }
-    let jsonl_path = dir.join(format!("{stamp}.jsonl"));
-    let md_path = dir.join(format!("{stamp}.md"));
-    std::fs::write(&jsonl_path, jsonl).map_err(|e| format!("{}: {e}", jsonl_path.display()))?;
-    std::fs::write(&md_path, format!("conditions: `{conditions}`\n\n{md}"))
-        .map_err(|e| format!("{}: {e}", md_path.display()))?;
-    println!(
-        "benchmarks collected into {} and {}",
-        jsonl_path.display(),
-        md_path.display()
-    );
-    if results.iter().all(|r| r.2 == Verdict::Pass) {
-        Ok(())
-    } else {
-        Err("a benchmark failed; what the others reported was still collected".into())
-    }
+/// A test that was run.
+struct Finished {
+    dev: u16,
+    /// `binary::path::name`.
+    test: String,
+    verdict: Verdict,
+    /// What it printed.
+    out: PathBuf,
 }
 
-/// A value from one flat JSON object, as its text, quotes removed.
-pub(crate) fn json_field(obj: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\":");
-    let start = obj.find(&pat)? + pat.len();
-    let rest = &obj[start..];
-    if let Some(r) = rest.strip_prefix('"') {
-        return Some(r[..r.find('"')?].to_string());
-    }
-    let end = rest.find([',', '}']).unwrap_or(rest.len());
-    Some(rest[..end].to_string())
-}
-
-fn num(s: &str) -> String {
-    s.parse::<f64>()
-        .map_or(s.to_string(), |v| format!("{v:.3}"))
-}
-
-type Results = Vec<(u16, String, Verdict, PathBuf)>;
-
-fn run_opts(o: &Opts) -> Result<(u64, Results), String> {
+/// Build, select and run what `o` asks for: the run's stamp and its tests, or None if `o` only lists or checks.
+fn run_opts(o: &Opts) -> Result<Option<(u64, Vec<Finished>)>, String> {
     let root = workspace_root();
+    // Refuse a job its card lock does not cover before building anything (a listing needs no lock).
+    let lock = CardLock::from_env();
+    if !o.list_only {
+        lock.covers(&o.devices, o.device_all)?;
+    }
     let binaries = build(
         &root,
         o.release,
-        &select(&o.features, &targets(&root, &o.filters)),
+        &select(&o.features, &targets(&root, &CRATES, &o.filters)),
     )?;
-
-    let mut selection = Vec::new();
-    for (b, tests) in binaries.iter().zip(list_all(&binaries, o.include_ignored)?) {
-        for test in tests {
-            let full = format!("{}::{test}", b.name);
-            selection.push((full, b.clone(), test));
-        }
+    let mut tests = Vec::new();
+    for (b, names) in binaries.iter().zip(list_all(&binaries, o.include_ignored)?) {
+        tests.extend(names.into_iter().map(|test| Selected::new(b, test)));
     }
-    if !o.filters.is_empty() {
-        // Filter order is run order, so a caller can say "Phase 2, then Phase 3"
-        // and have the riskier group gate the next one.
-        // A filter that matches nothing is a typo or a renamed test, and with
-        // `--smoke` a stale preset entry; either way, say so rather than run less.
-        let unmatched: Vec<&String> = o
-            .filters
-            .iter()
-            .filter(|f| !selection.iter().any(|s| s.0.contains(f.as_str())))
-            .collect();
-        if !unmatched.is_empty() {
-            return Err(format!("no test matches the filter(s) {unmatched:?}"));
-        }
-        let mut ordered = Vec::new();
-        for f in &o.filters {
-            for s in &selection {
-                if s.0.contains(f.as_str()) && !ordered.iter().any(|o: &(String, _, _)| o.0 == s.0)
-                {
-                    ordered.push(s.clone());
-                }
-            }
-        }
-        selection = ordered;
-    }
-    if selection.is_empty() {
-        return Err("no tests selected".into());
-    }
+    let selection = in_filter_order(tests, &o.filters)?;
     if o.list_only {
-        for (full, _, _) in &selection {
-            println!("{full}");
+        for s in &selection {
+            println!("{}", s.full);
         }
-        return Ok((0, Vec::new()));
+        return Ok(None);
     }
 
+    lock.covers_tests(&selection)?;
+    if o.dry_run {
+        for s in &selection {
+            println!("would run on {:?}: {}", o.devices, s.full);
+        }
+        println!(
+            "dry run: the card lock (TT_LOCK_CARD={}) covers the job",
+            lock.held.as_deref().unwrap_or("-")
+        );
+        return Ok(None);
+    }
     preflight(&o.devices)?;
 
-    let dir = root.join("target/silicon");
+    let (stamp, results) = run_selection(o, &selection, &root.join("target/silicon"))?;
+    let failures: Vec<_> = results
+        .iter()
+        .filter(|r| r.verdict != Verdict::Pass)
+        .collect();
+    println!(
+        "\n{} run, {} passed, {} failed",
+        results.len(),
+        results.len() - failures.len(),
+        failures.len()
+    );
+    for r in &failures {
+        println!(
+            "  dev{} {} {}\n    output: {}",
+            r.dev,
+            r.verdict,
+            r.test,
+            r.out.display()
+        );
+    }
+    Ok(Some((stamp, results)))
+}
+
+/// The tests that `filters` select, all without one. The filters' order is the order they run in, so a caller can have
+/// the riskier group gate the next one.
+fn in_filter_order(tests: Vec<Selected>, filters: &[String]) -> Result<Vec<Selected>, String> {
+    // A filter that matches nothing is a typo or a renamed test, and with `--smoke` a stale
+    // preset entry; either way, say so rather than run less.
+    let unmatched: Vec<&String> = filters
+        .iter()
+        .filter(|f| !tests.iter().any(|s| s.full.contains(f.as_str())))
+        .collect();
+    if !unmatched.is_empty() {
+        return Err(format!("no test matches the filter(s) {unmatched:?}"));
+    }
+    if tests.is_empty() {
+        return Err("no tests selected".into());
+    }
+    if filters.is_empty() {
+        return Ok(tests);
+    }
+    let mut ordered: Vec<Selected> = Vec::new();
+    for f in filters {
+        for s in &tests {
+            if s.full.contains(f.as_str()) && !ordered.iter().any(|o| o.full == s.full) {
+                ordered.push(s.clone());
+            }
+        }
+    }
+    Ok(ordered)
+}
+
+/// Run `selection` on each card in turn, until a test fails unless `o` says to go on. The run's stamp is claimed in
+/// `dir`, which gets its log and the tests' output.
+fn run_selection(
+    o: &Opts,
+    selection: &[Selected],
+    dir: &Path,
+) -> Result<(u64, Vec<Finished>), String> {
     std::fs::create_dir_all(dir.join("out")).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let stamp = claim_stamp(&dir)?;
+    let stamp = claim_stamp(dir)?;
     let log_path = dir.join(format!("{stamp}.log"));
     let mut log = Log::open(&log_path)?;
     let boot = boot_id();
@@ -933,8 +314,8 @@ fn run_opts(o: &Opts) -> Result<(u64, Results), String> {
     log.line(&format!("{} boot={boot} PROFILE {profile}", unix_secs()))?;
 
     let mut results = Vec::new();
-    'cards: for &dev in &o.devices {
-        for (full, bin, test) in &selection {
+    for &dev in &o.devices {
+        for Selected { full, bin, test } in selection {
             if dev != 0 && card0_only(bin) {
                 println!("dev{dev} SKIP    {full}: runs on card 0 only");
                 continue;
@@ -943,51 +324,47 @@ fn run_opts(o: &Opts) -> Result<(u64, Results), String> {
                 "{} boot={boot} dev={dev} START {full}",
                 unix_secs()
             ))?;
-            let out_path = dir
-                .join("out")
-                .join(format!("{stamp}-dev{dev}-{}.txt", full.replace("::", "__")));
-            let started = Instant::now();
-            // `cargo test` runs a package's tests from its own directory.
+            let file = full.replace("::", "__");
+            let out = dir.join("out").join(format!("{stamp}-dev{dev}-{file}.txt"));
             let mut env = vec![("TT_SILICON_DEVICE", dev.to_string())];
             if o.profile {
-                let at = dir
-                    .join("profile")
-                    .join(stamp.to_string())
-                    .join(full.replace("::", "__"));
+                let at = dir.join("profile").join(stamp.to_string()).join(&file);
                 println!("dev{dev} profile {}", at.display());
                 env.push(("TT_PROFILE", at.display().to_string()));
             }
-            let timeout = match LONG.iter().find(|(name, _)| *name == full) {
-                Some(&(_, secs)) if !o.timeout_given => o.timeout.max(Duration::from_secs(secs)),
-                _ => o.timeout,
-            };
-            let verdict = run_one(&bin.exe, test, &bin.dir, &env, timeout, &out_path)?;
+            let started = Instant::now();
+            // `cargo test` runs a package's tests from its own directory.
+            let verdict = run_one(&bin.exe, test, &bin.dir, &env, limit(o, full), &out)?;
             let secs = started.elapsed().as_secs_f64();
             log.line(&format!(
                 "{} boot={boot} dev={dev} END {full} {verdict} {secs:.2}s",
                 unix_secs()
             ))?;
             println!("dev{dev} {verdict:<7} {secs:>7.2}s  {full}");
-            let failed = verdict != Verdict::Pass;
-            results.push((dev, full.clone(), verdict, out_path));
-            if failed && !o.keep_going {
-                break 'cards;
+            results.push(Finished {
+                dev,
+                test: full.clone(),
+                verdict,
+                out,
+            });
+            if verdict != Verdict::Pass && !o.keep_going {
+                return Ok((stamp, results));
             }
         }
     }
-
-    let failures: Vec<_> = results.iter().filter(|r| r.2 != Verdict::Pass).collect();
-    println!(
-        "\n{} run, {} passed, {} failed",
-        results.len(),
-        results.len() - failures.len(),
-        failures.len()
-    );
-    for (dev, full, verdict, out) in &failures {
-        println!("  dev{dev} {verdict} {full}\n    output: {}", out.display());
-    }
     Ok((stamp, results))
 }
+
+/// The time test `full` has: the run's, or its own of [`LONG`] where that is longer and none was asked for.
+fn limit(o: &Opts, full: &str) -> Duration {
+    match LONG.iter().find(|(name, _)| *name == full) {
+        Some(&(_, secs)) if !o.timeout_given => o.timeout.max(Duration::from_secs(secs)),
+        _ => o.timeout,
+    }
+}
+
+/// The crates whose tests run on a card.
+const CRATES: [&str; 3] = ["tt-tests", "burn-tt-conformance", "tt-mnist"];
 
 /// The cargo selection for the silicon test binaries: `tt-tests` with its `silicon`
 /// feature (and any experiment features the caller asked for), the Burn
@@ -1015,37 +392,6 @@ fn select(features: &[String], targets: &Option<Vec<String>>) -> Vec<String> {
         select.extend(["--test".into(), t.clone()]);
     }
     select
-}
-
-/// The test binaries the filters can select from, so a filtered run builds only
-/// those (linking all of them takes minutes). A filter selects from the binaries
-/// whose name contains its first `::`-separated part. `None`, build everything,
-/// when there are no filters or a filter's first part is in no binary's name: it
-/// may be a test path, matched in any binary.
-fn targets(root: &Path, filters: &[String]) -> Option<Vec<String>> {
-    if filters.is_empty() {
-        return None;
-    }
-    let names: Vec<String> = ["tt-tests", "burn-tt-conformance", "tt-mnist"]
-        .iter()
-        .flat_map(|c| std::fs::read_dir(root.join("crates").join(c).join("tests")).into_iter())
-        .flatten()
-        .filter_map(|e| {
-            let p = e.ok()?.path();
-            (p.extension()? == "rs").then_some(())?;
-            Some(p.file_stem()?.to_str()?.to_string())
-        })
-        .collect();
-    let mut want = std::collections::BTreeSet::new();
-    for f in filters {
-        let bin = f.split("::").next().unwrap_or_default();
-        let hits: Vec<&String> = names.iter().filter(|n| n.contains(bin)).collect();
-        if bin.is_empty() || hits.is_empty() {
-            return None;
-        }
-        want.extend(hits.into_iter().cloned());
-    }
-    Some(want.into_iter().collect())
 }
 
 /// Binaries whose tests always run on card 0 (`TtDevice::default()`), whatever
@@ -1077,51 +423,8 @@ pub(crate) fn preflight(devices: &[u16]) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) struct Log(File);
+#[cfg(test)]
+mod lock_tests;
 
-impl Log {
-    pub(crate) fn open(path: &Path) -> Result<Self, String> {
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map(Log)
-            .map_err(|e| format!("{}: {e}", path.display()))
-    }
-
-    /// Append and `fsync`: a line that is not on disk when the host dies is a line
-    /// that was never written.
-    pub(crate) fn line(&mut self, s: &str) -> Result<(), String> {
-        writeln!(self.0, "{s}").map_err(|e| e.to_string())?;
-        self.0.sync_all().map_err(|e| e.to_string())
-    }
-}
-
-pub(crate) fn boot_id() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "unknown".into())
-}
-
-/// A run ID no other run has: the clock, bumped past any `<stamp>.log` that already exists. The
-/// file is created exclusively, so two runs that finish building in the same second (one job per
-/// card, in parallel) take different IDs instead of sharing a log and overwriting each other's
-/// collected benchmark files.
-fn claim_stamp(dir: &Path) -> Result<u64, String> {
-    let mut stamp = unix_secs();
-    loop {
-        let path = dir.join(format!("{stamp}.log"));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(_) => return Ok(stamp),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => stamp += 1,
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-        }
-    }
-}
-
-pub(crate) fn unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
+#[cfg(test)]
+mod tests;

@@ -24,10 +24,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check out tensix-isa beside this repository
+        run: git clone --depth 1 https://github.com/zinedinp/tensix-isa ../tensix-isa
+
+      # The version `rust-toolchain.toml` pins, with the targets and components it lists.
       - name: Install toolchain
-        run: |
-          rustup show active-toolchain
-          rustup component add clippy rustfmt
+        run: rustup toolchain install --no-self-update
 
       - uses: Swatinem/rust-cache@v2
 
@@ -44,17 +46,14 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
-      - name: Simulator binding stays out of shippable crates
+      - name: Dev-only dependencies and features stay out of shippable crates
         run: cargo xtask check-no-sim-in-ship
 
       - name: Burn backend is independent of Flex
         run: cargo xtask check-no-flex-in-backend
 
-      - name: Generated config table is current
-        run: cargo xtask gen-cfg --check
-
-      - name: Generated instruction table is current
-        run: cargo xtask gen-isa --check
+      - name: Quality ceilings and document references
+        run: cargo xtask check-quality
 
       - name: Generated Burn operations are current
         run: cargo xtask gen-burn-ops --check
@@ -68,11 +67,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check out tensix-isa beside this repository
+        run: git clone --depth 1 https://github.com/zinedinp/tensix-isa ../tensix-isa
+
       - name: Install toolchain
-        run: |
-          rustup show active-toolchain
-          rustup target add riscv32im-unknown-none-elf
-          rustup component add clippy llvm-tools
+        run: rustup toolchain install --no-self-update
 
       - uses: Swatinem/rust-cache@v2
 
@@ -80,16 +79,26 @@ jobs:
       - name: Clippy (firmware)
         run: cargo clippy --manifest-path crates/tt-firmware/Cargo.toml --target riscv32im-unknown-none-elf --bins --lib -- -D warnings
 
+      - name: Clippy (firmware, profile build)
+        run: cargo clippy --manifest-path crates/tt-firmware/Cargo.toml --target riscv32im-unknown-none-elf --bins --lib --features profile -- -D warnings
+
       # Building tt-firmware-images runs its build.rs, which verifies that all
       # compiled firmware binaries obey the Blackhole instruction blacklist.
       - name: Instruction set blacklist gate
         run: cargo check -p tt-firmware-images
+
+      # Links every shipped feature set: an image that outgrows its slot fails here.
+      - name: Firmware sizes
+        run: cargo xtask fw-size
 
   lint-and-silicon:
     name: Lints & Silicon compilation
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check out tensix-isa beside this repository
+        run: git clone --depth 1 https://github.com/zinedinp/tensix-isa ../tensix-isa
 
       # Every test binary with debug information outgrows the runner's free disk (`No space
       # left on device` while linking, 2026-12-05): the preinstalled SDKs this workflow never
@@ -100,10 +109,7 @@ jobs:
           df -h /
 
       - name: Install toolchain
-        run: |
-          rustup show active-toolchain
-          rustup target add riscv32im-unknown-none-elf
-          rustup component add clippy llvm-tools
+        run: rustup toolchain install --no-self-update
 
       - uses: Swatinem/rust-cache@v2
 
@@ -150,6 +156,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check out tensix-isa beside this repository
+        run: git clone --depth 1 https://github.com/zinedinp/tensix-isa ../tensix-isa
+
       # Every test binary with debug information outgrows the runner's free disk (`No space
       # left on device` while linking, 2026-12-05): the preinstalled SDKs this workflow never
       # uses are removed first (~20 GB).
@@ -159,10 +168,7 @@ jobs:
           df -h /
 
       - name: Install toolchain
-        run: |
-          rustup show active-toolchain
-          rustup target add riscv32im-unknown-none-elf
-          rustup component add llvm-tools
+        run: rustup toolchain install --no-self-update
 
       - uses: Swatinem/rust-cache@v2
 
@@ -191,11 +197,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check out tensix-isa beside this repository
+        run: git clone --depth 1 https://github.com/zinedinp/tensix-isa ../tensix-isa
+
       - name: Install toolchain
-        run: |
-          rustup show active-toolchain
-          rustup target add riscv32im-unknown-none-elf
-          rustup component add llvm-tools
+        run: rustup toolchain install --no-self-update
 
       - uses: Swatinem/rust-cache@v2
 
@@ -238,11 +244,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check out tensix-isa beside this repository
+        run: git clone --depth 1 https://github.com/zinedinp/tensix-isa ../tensix-isa
+
       - name: Install toolchain
-        run: |
-          rustup show active-toolchain
-          rustup target add riscv32im-unknown-none-elf
-          rustup component add llvm-tools
+        run: rustup toolchain install --no-self-update
 
       - uses: Swatinem/rust-cache@v2
 
@@ -277,14 +283,29 @@ jobs:
         run: cargo xtask fetch-mnist
 
       # `step120_tag_search` checks the L1 cache tag-search register layout
-      # against the pinned `vendor/cfg_defines.h`. `gen-cfg --check` fetches it
-      # (verified against PINS.toml) and confirms the generated table is current.
+      # against the pinned `cfg_defines.h`. `gen-cfg --check` in `tensix-isa` fetches it
+      # (verified against its pins) and confirms the generated table is current.
       - name: Fetch cfg_defines.h
         run: cargo xtask gen-cfg --check
+        working-directory: ../tensix-isa
 
       # Full simulator validation suite (model workloads are silicon-tier and show as ignored)
+      - name: Restore the last run's test times (the slowest start first)
+        uses: actions/cache@v4
+        with:
+          path: target/sim/times.tsv
+          key: sim-times-${{ github.run_id }}
+          restore-keys: sim-times-
+
       - name: Test (simulator all)
-        run: cargo test -p tt-tests
+        run: cargo xtask sim --package tt-tests
+
+      - name: Upload the simulator tests' outputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: simulator
+          path: target/sim
 
       - name: Cache the pinned Burn test suite
         uses: actions/cache@v4

@@ -4,11 +4,24 @@
 //! joined by test and key (a key repeated within a test by its occurrence), and each pair is
 //! printed with its ratio. A pair whose p10..p90 spreads do not overlap has moved; one whose spreads
 //! overlap is within the benchmark's own noise. The noise band is the samples' spread, never a
-//! chosen tolerance.
+//! chosen tolerance. A pair whose products chose their schedules from different measured-choice
+//! files (`block_cache`: another build, firmware or knobs) is listed after the table: it may have
+//! moved by a measured schedule rather than by the change compared.
 
 use std::collections::BTreeMap;
 
-pub const USAGE: &str = "\
+use crate::cli::{self, Args, Command};
+use crate::json::Fields;
+
+pub const COMMAND: Command = Command {
+    name: "bench-diff",
+    takes: 2..=2,
+    valued: &[],
+    bare: &[],
+    help: Some(USAGE),
+};
+
+const USAGE: &str = "\
 usage: cargo xtask bench-diff <before.jsonl> <after.jsonl>
 
   Joins two `cargo xtask bench` collections (target/silicon/bench/<stamp>.jsonl)
@@ -18,25 +31,23 @@ usage: cargo xtask bench-diff <before.jsonl> <after.jsonl>
 
 /// One result record: its median and spread, in `unit`.
 #[derive(Clone, Debug, PartialEq)]
-struct Result_ {
+struct Measured {
     unit: String,
     median: f64,
     p10: f64,
     p90: f64,
+    /// The measured-choice file its products chose by, if the record names one.
+    choices: Option<String>,
 }
 
-type Results = BTreeMap<(String, String), Result_>;
+/// By test and key.
+type Results = BTreeMap<(String, String), Measured>;
 
-pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
-    let args: Vec<String> = args.collect();
-    if args.len() != 2 || args.iter().any(|a| a == "--help" || a == "-h") {
-        return Err(USAGE.into());
-    }
+pub fn run(args: &Args) -> Result<(), String> {
+    let [before, after] = [&args.own[0], &args.own[1]];
     let read = |p: &str| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
-    let before = parse(&read(&args[0])?)?;
-    let after = parse(&read(&args[1])?)?;
-    print!("{}", table(&args[0], &args[1], &before, &after));
-    Ok(())
+    let results = [parse(&read(before)?)?, parse(&read(after)?)?];
+    cli::print(&table(before, after, &results[0], &results[1]))
 }
 
 /// Every `result` record of a collection, keyed by (test, key).
@@ -48,22 +59,24 @@ fn parse(text: &str) -> Result<Results, String> {
         .filter(|(_, l)| !l.trim().is_empty())
     {
         let at = |what: &str| format!("line {}: {what}", n + 1);
-        let test = crate::silicon::json_field(line, "test").ok_or_else(|| at("no test"))?;
-        let rec_at = line.find("\"record\":").ok_or_else(|| at("no record"))?;
-        let rec = &line[rec_at + "\"record\":".len()..];
-        if crate::silicon::json_field(rec, "kind").as_deref() != Some("result") {
+        let line = Fields::parse(line).map_err(|e| at(&e))?;
+        let test = line.text("test").ok_or_else(|| at("no test"))?;
+        let record = line.raw("record").ok_or_else(|| at("no record"))?;
+        let record = Fields::parse(record).map_err(|e| at(&e))?;
+        if record.text("kind").as_deref() != Some("result") {
             continue;
         }
-        let field = |k: &str| crate::silicon::json_field(rec, k).ok_or_else(|| at(k));
+        let field = |k: &str| record.text(k).ok_or_else(|| at(k));
         let number = |k: &str| -> Result<f64, String> {
             field(k)?.parse().map_err(|e| at(&format!("{k}: {e}")))
         };
         let key = field("key")?;
-        let r = Result_ {
+        let r = Measured {
             unit: field("unit")?,
             median: number("median")?,
             p10: number("p10")?,
             p90: number("p90")?,
+            choices: record.text("block_cache"),
         };
         // A key a test reports twice (a repeated configuration) is told apart by occurrence.
         let mut k = (test.clone(), key.clone());
@@ -92,7 +105,7 @@ fn higher_is_better(unit: &str) -> Option<bool> {
     }
 }
 
-fn verdict(b: &Result_, a: &Result_) -> &'static str {
+fn verdict(b: &Measured, a: &Measured) -> &'static str {
     if a.p10 <= b.p90 && b.p10 <= a.p90 {
         return "noise";
     }
@@ -111,9 +124,18 @@ fn table(before_name: &str, after_name: &str, before: &Results, after: &Results)
          |---|---|---|--:|--:|--:|---|\n"
     );
     let mut only = Vec::new();
-    for ((test, key), b) in before {
-        match after.get(&(test.clone(), key.clone())) {
+    for (name, b) in before {
+        let (test, key) = name;
+        match after.get(name) {
             Some(a) => {
+                if let (Some(x), Some(y)) = (&b.choices, &a.choices) {
+                    if x != y {
+                        only.push(format!(
+                            "block choices differ: {} / {key} (before `{x}`, after `{y}`)",
+                            short(test)
+                        ));
+                    }
+                }
                 s += &format!(
                     "| {} | {key} | {} | {:.3} | {:.3} | {:.3} | {} |\n",
                     short(test),
@@ -180,6 +202,38 @@ mod tests {
         );
         assert!(t.contains("- before only: b / gone"), "{t}");
         assert!(t.contains("- after only: b / new"), "{t}");
+    }
+
+    /// A pair whose products chose by different measured-choice files is named; one with the same
+    /// file, or a record naming none, is not.
+    #[test]
+    fn results_made_with_other_block_choices_are_named() {
+        let line = |key: &str, cache: &str| {
+            format!(
+                r#"{{"test":"t::a","dev":0,"verdict":"PASS","record":{{"kind":"result","key":"{key}","unit":"ms","timed":"host","median":1.0,"p10":1.0,"p90":1.0,"n":3{cache}}}}}"#
+            )
+        };
+        let before = [
+            line("same", r#","block_cache":"aaaa""#),
+            line("other", r#","block_cache":"aaaa""#),
+            line("none", ""),
+        ]
+        .join("\n");
+        let after = [
+            line("same", r#","block_cache":"aaaa""#),
+            line("other", r#","block_cache":"bbbb""#),
+            line("none", r#","block_cache":"bbbb""#),
+        ]
+        .join("\n");
+        let t = table("b", "a", &parse(&before).unwrap(), &parse(&after).unwrap());
+        assert!(
+            t.contains("- block choices differ: a / other (before `aaaa`, after `bbbb`)"),
+            "{t}"
+        );
+        assert!(
+            !t.contains("a / same (") && !t.contains("a / none ("),
+            "{t}"
+        );
     }
 
     #[test]

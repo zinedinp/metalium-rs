@@ -9,8 +9,13 @@
 //! program, flagged in its length -- and what reaches the coprocessor is exactly
 //! [`Code::expand`]'s stream, which is what every model and gate runs.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
 use tensix_isa::isa::Instruction;
 use tensix_isa::mailbox::loops;
+
+use crate::memo::Keep;
 
 /// `ins[start..start + len]` pushed `count` times where it is stored once.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -28,6 +33,117 @@ impl Loop {
 
 /// Three role programs and each one's block repeats, as a looped builder returns them.
 pub type LoopedRoles = ([Vec<Instruction>; 3], [Vec<Loop>; 3]);
+
+/// A kernel's three role programs and their block repeats, as the session stores them once and runs
+/// them any number of times ([`crate::tensor::Step::Kernel`]).
+///
+/// They are told apart by [`Programs::id`], not by their words, so an op has to name the same ones
+/// each time it runs: only a cache makes them (`memo::KeptPrograms`).
+#[derive(Clone)]
+pub struct Programs(Arc<Numbered>);
+
+struct Numbered {
+    id: u64,
+    /// The programs each role was made for: these, or those it was taken from.
+    made_for: [u64; 3],
+    roles: [Vec<Instruction>; 3],
+    loops: [Vec<Loop>; 3],
+}
+
+impl Programs {
+    pub(crate) fn new(_: &Keep, roles: LoopedRoles) -> Self {
+        Self::numbered(roles)
+    }
+
+    /// Programs no cache keeps, for a test's hand-made kernel. An op cannot name it.
+    #[cfg(test)]
+    pub(crate) fn once(roles: LoopedRoles) -> Self {
+        Self::numbered(roles)
+    }
+
+    fn numbered((roles, loops): LoopedRoles) -> Self {
+        static MADE: AtomicU64 = AtomicU64::new(0);
+        let id = MADE.fetch_add(1, Ordering::Relaxed);
+        Programs(Arc::new(Numbered {
+            id,
+            made_for: [id; 3],
+            roles,
+            loops,
+        }))
+    }
+
+    /// These with another math role: the unpack and pack roles stay the ones they are.
+    pub(crate) fn with_math(&self, _: &Keep, math: Code) -> Self {
+        let ([unpack, _, pack], [unpack_loops, _, pack_loops]) =
+            (self.roles().clone(), self.loops().clone());
+        let made = Self::numbered((
+            [unpack, math.ins, pack],
+            [unpack_loops, math.loops, pack_loops],
+        ));
+        let [unpack, _, pack] = self.0.made_for;
+        let mut made = Arc::into_inner(made.0).expect("made here");
+        made.made_for = [unpack, made.id, pack];
+        Programs(Arc::new(made))
+    }
+
+    /// Which programs these are: no two made in a process have one number, and later ones have the
+    /// higher.
+    pub fn id(&self) -> u64 {
+        self.0.id
+    }
+
+    /// Which role `t` this is: one role of several programs ([`Programs::with_math`]) has one number.
+    pub(crate) fn role_id(&self, t: usize) -> u64 {
+        self.0.made_for[t]
+    }
+
+    /// The unpack, math and pack roles' instructions, a repeated block once.
+    pub fn roles(&self) -> &[Vec<Instruction>; 3] {
+        &self.0.roles
+    }
+
+    pub fn loops(&self) -> &[Vec<Loop>; 3] {
+        &self.0.loops
+    }
+
+    /// Role `t`'s program with its repeats.
+    pub fn code(&self, t: usize) -> Code {
+        Code {
+            ins: self.0.roles[t].clone(),
+            loops: self.0.loops[t].clone(),
+        }
+    }
+
+    /// Of the words and repeats, whichever programs these are.
+    #[cfg(debug_assertions)]
+    pub(crate) fn digest(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for role in self.roles() {
+            role.len().hash(&mut h);
+            role.iter().for_each(|i| i.word().hash(&mut h));
+        }
+        self.loops().hash(&mut h);
+        h.finish()
+    }
+}
+
+/// Word for word, whichever programs these are.
+#[cfg(test)]
+impl PartialEq for Programs {
+    fn eq(&self, other: &Self) -> bool {
+        self.roles() == other.roles() && self.loops() == other.loops()
+    }
+}
+
+impl std::fmt::Debug for Programs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Programs")
+            .field("roles", self.roles())
+            .field("loops", self.loops())
+            .finish()
+    }
+}
 
 /// Why a program's loops cannot be handed to the runner.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +209,33 @@ impl Code {
         out
     }
 
+    /// The first instruction, in the stream the backend receives, that makes the Configuration Unit
+    /// read a GPR the Scalar Unit may still be writing (`tensix_isa::hazard::Settling`): silicon then
+    /// takes the old value, now and then, where ttsim never does. Each loop's body is walked twice,
+    /// so what its end leaves unsettled for its start is seen. `MOP`s are left out: no template of
+    /// ours writes a GPR or the configuration.
+    pub fn unsettled(&self) -> Option<Instruction> {
+        use tensix_isa::isa::generated::defs;
+        let twice = Code {
+            ins: self.ins.clone(),
+            loops: self
+                .loops
+                .iter()
+                .map(|l| Loop {
+                    count: l.count.min(2),
+                    ..*l
+                })
+                .collect(),
+        };
+        let mut words = twice.expand();
+        words.retain(|i| ![defs::MOP.opcode(), defs::MOP_CFG.opcode()].contains(&i.def().opcode()));
+        // A replay of slots an earlier program recorded expands to nothing the model knows: the
+        // words themselves are walked then.
+        let stream = crate::loops::frontend_stream(&words, None).unwrap_or(words);
+        let mut settling = tensix_isa::hazard::Settling::default();
+        stream.into_iter().find(|&i| settling.next(i))
+    }
+
     /// The program as its slot stores it and the length word that names it
     /// (`mailbox::loops`): with loops, a header -- their count, their entries
     /// -- before the code, and `LOOPED` set in the length; without, the code
@@ -112,6 +255,32 @@ impl Code {
         words.extend(code);
         let n = words.len() as u32;
         Ok((words, n | loops::LOOPED))
+    }
+
+    /// Prepend a `mailbox::params` header to an encoded `(words, len_word)` program, returning
+    /// `(words, len_word | PARAMED)`. Validates `1 <= entries.len() <= params::MAX`.
+    pub fn pack_params(
+        params: &[(tensix_isa::mailbox::params::Kind, u32, bool, u32)],
+        (body, len_word): (Vec<u32>, u32),
+    ) -> Result<(Vec<u32>, u32), &'static str> {
+        use tensix_isa::mailbox::params;
+        if params.is_empty() || params.len() > params::MAX {
+            return Err("param count must be in 1..=mailbox::params::MAX");
+        }
+        if len_word & (tensix_isa::ttinsn::FUSED | tensix_isa::dataflow::STREAMED) != 0 {
+            return Err("PARAMED cannot combine with FUSED or STREAMED");
+        }
+        let mut out = Vec::with_capacity(1 + params.len() + body.len());
+        out.push(params.len() as u32);
+        for &(kind, arg_idx, shift16, target) in params {
+            out.push(params::entry(kind, arg_idx, shift16, target).ok_or("invalid param entry")?);
+        }
+        out.extend_from_slice(&body);
+        let total_len = out.len() as u32;
+        Ok((
+            out,
+            total_len | (len_word & loops::LOOPED) | params::PARAMED,
+        ))
     }
 
     /// The program as fused `.ttinsn` code (`tensix_isa::ttinsn`): RISC-V code that pushes
@@ -253,6 +422,7 @@ pub(crate) fn transfers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loops::Item;
     use tensix_isa::isa::generated::encode;
 
     fn ins(n: u32) -> Vec<Instruction> {
@@ -291,6 +461,32 @@ mod tests {
             "two entries, their count, eight words"
         );
         assert_eq!(words[0], 2);
+    }
+
+    /// A GPR stepped at a loop's end and written to the configuration at its start is seen where
+    /// the loop runs twice, and in a body that is recorded and replayed.
+    #[test]
+    fn a_loop_that_ends_on_a_stepped_gpr_is_unsettled() {
+        let step = encode::adddmareg(10, 11, 10).unwrap();
+        let write = tensix_isa::backend::write_word(10, 72).unwrap();
+        let of = |body: Vec<Instruction>, count| {
+            let len = body.len() as u32;
+            let loops = vec![Loop {
+                start: 1,
+                len,
+                count,
+            }];
+            let ins = [ins(1), body].concat();
+            Code { ins, loops }.unsettled()
+        };
+        assert_eq!(of(vec![write, step], 1), None);
+        assert_eq!(of(vec![write, step], 9), Some(write));
+        let settled = vec![write, step, crate::datapath::gpr_settled()];
+        assert_eq!(of(settled, 9), None);
+        let body: Vec<Item> = [step, write].map(Item::I).to_vec();
+        let replayed = crate::loops::lower_with(&[Item::Repeat { times: 40, body }], false).words;
+        assert!(replayed.iter().any(|i| i.def().mnemonic() == "REPLAY"));
+        assert_eq!(Code::plain(replayed).unsettled(), Some(write));
     }
 
     #[test]

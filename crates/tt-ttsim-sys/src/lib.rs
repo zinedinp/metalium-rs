@@ -2,8 +2,8 @@
 //!
 //! ttsim ships no header file. The authoritative contract is the linker version
 //! script `src/libttsim.map` in the ttsim source tree, which exports exactly the
-//! ten symbols declared below; the signatures come from `docs/libttsim_api.md`.
-//! Both are pinned in `PINS.toml`.
+//! ten symbols declared below; the signatures come from
+//! `libttsim_api.md` in the same tree. `PINS.toml` pins the release.
 //!
 //! The library is loaded with `dlopen` rather than linked, mirroring how ttsim's
 //! own consumers (`rv64_sys_tt_attach`, the ttsim-qemu device model) use it. That
@@ -121,7 +121,7 @@ impl Lib {
     /// The path must name a genuine `libttsim.so`. Loading an arbitrary shared
     /// object runs its initializers.
     pub unsafe fn load(path: impl AsRef<OsStr>) -> Result<Self, LoadError> {
-        let library = unsafe { Library::new(path.as_ref()) }.map_err(LoadError::Open)?;
+        let library = unsafe { Library::new(path) }.map_err(LoadError::Open)?;
 
         /// Resolve one symbol, naming it in the error rather than losing it.
         macro_rules! sym {

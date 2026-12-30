@@ -1,4 +1,4 @@
-//! Z1 of `docs/proposals/zero-copy.md` on silicon (cards 0 and 1): E1's ring
+//! The Ethernet ring (`docs/guide/multi-card.md`) on silicon (cards 0 and 1): E1's ring
 //! mode (`tensix_isa::eth::mover::ring`), pages pipelined through `depth` slots
 //! each way, against the store-and-forward mover (`silicon_bench_eth::
 //! mover_breakdown`, run `1795967599`: Tensix -> Tensix at 44-45% of the link,
@@ -96,6 +96,27 @@ fn two_cards(f: impl FnOnce(&mut Setup<'_>)) {
     });
 }
 
+/// Start an NC mover alone on card 0's tile `t`. Its waits also look at what no session has cleared
+/// here: the tile's abort word, and whether its B mover, which these benches do not start, has failed.
+/// L1 keeps both from whatever ran before.
+fn start_nc(
+    s: &mut Setup<'_>,
+    t: tensix_isa::noc::NocCoord<tensix_isa::noc::Noc0>,
+    dram: &tensix_isa::dram::Dram,
+) -> tt_kernels::dm::DataMover<tensix_isa::noc::Noc0> {
+    use tensix_isa::dm::{self, Mover as DmMover};
+    tt_kernels::channel::prepare(s.a, &s.wa, t, &[]).unwrap();
+    let b = DmMover::B;
+    for word in [
+        b.at(dm::QUEUE_ERROR),
+        b.mailbox + tensix_isa::mailbox::offset::STATUS,
+    ] {
+        s.a.write32(&s.wa, t, word, 0).unwrap();
+    }
+    let nc = tt_firmware_images::DM_NC.1;
+    tt_kernels::dm::DataMover::start_on(s.a, &s.wa, t, dram, DmMover::NC, nc).unwrap()
+}
+
 /// Ring `n` more pages (from `done`), wait, and return host us and the
 /// sender's counter span.
 fn run(s: &mut Setup<'_>, m: &Mover, done: u32, n: u32) -> (f64, Option<f64>) {
@@ -115,7 +136,7 @@ fn run(s: &mut Setup<'_>, m: &Mover, done: u32, n: u32) -> (f64, Option<f64>) {
     let _ = s.a.read32(&s.wa, c, ring::SPAN_TO).unwrap();
     let t0 = Instant::now();
     m.ring_ready(s.a, &s.wa, Dir::AToB, done + n).unwrap();
-    m.wait_ring(s.a, &s.wa, s.b, &s.wb, Dir::AToB, done + n)
+    m.wait_ring((s.a, &s.wa), (s.b, &s.wb), Dir::AToB, done + n)
         .unwrap_or_else(|e| panic!("{e}"));
     let host = t0.elapsed().as_secs_f64() * 1e6;
     let (a, b) = (
@@ -138,20 +159,16 @@ fn ring_small() {
         const N: u32 = 8;
         let bytes = (N * g.slot_bytes) as usize;
         let mut m = Mover::start_ring(
-            s.a,
-            &s.wa,
-            s.b,
-            &s.wb,
+            (s.a, &s.wa),
+            (s.b, &s.wb),
             s.link,
             tt_firmware_images::ETH_E1,
             g,
         )
         .unwrap();
         m.load_ring(
-            s.a,
-            &s.wa,
-            s.b,
-            &s.wb,
+            (s.a, &s.wa),
+            (s.b, &s.wb),
             Dir::AToB,
             Doorbell::Ready,
             None,
@@ -166,7 +183,7 @@ fn ring_small() {
                 .unwrap();
             let t0 = Instant::now();
             m.ring_ready(s.a, &s.wa, Dir::AToB, (r + 1) * N).unwrap();
-            m.wait_ring(s.a, &s.wa, s.b, &s.wb, Dir::AToB, (r + 1) * N)
+            m.wait_ring((s.a, &s.wa), (s.b, &s.wb), Dir::AToB, (r + 1) * N)
                 .unwrap_or_else(|e| panic!("run {r}: {e}"));
             us.push(t0.elapsed().as_secs_f64() * 1e6);
             let mut got = vec![0u8; bytes];
@@ -208,20 +225,16 @@ fn ring_throughput() {
             let data = pattern(total as usize, total ^ depth);
             s.a.write_fenced(&s.wa, src, 0x4_0000, &data).unwrap();
             let mut m = Mover::start_ring(
-                s.a,
-                &s.wa,
-                s.b,
-                &s.wb,
+                (s.a, &s.wa),
+                (s.b, &s.wb),
                 s.link,
                 tt_firmware_images::ETH_E1,
                 g,
             )
             .unwrap();
             m.load_ring(
-                s.a,
-                &s.wa,
-                s.b,
-                &s.wb,
+                (s.a, &s.wa),
+                (s.b, &s.wb),
                 Dir::AToB,
                 Doorbell::Ready,
                 None,
@@ -293,20 +306,16 @@ fn ring_throughput() {
                 });
             }
             let mut m = Mover::start_ring(
-                s.a,
-                &s.wa,
-                s.b,
-                &s.wb,
+                (s.a, &s.wa),
+                (s.b, &s.wb),
                 s.link,
                 tt_firmware_images::ETH_E1,
                 g,
             )
             .unwrap();
             m.load_ring(
-                s.a,
-                &s.wa,
-                s.b,
-                &s.wb,
+                (s.a, &s.wa),
+                (s.b, &s.wb),
                 Dir::AToB,
                 Doorbell::Ready,
                 None,
@@ -361,7 +370,7 @@ fn meter(s: &mut Setup<'_>, m: &Mover, done: u32, n: u32, label: &str) -> f64 {
         Mover::ring_state(s.b, &s.wb, l.b).unwrap(),
     );
     m.ring_ready(s.a, &s.wa, Dir::AToB, done + n).unwrap();
-    m.wait_ring(s.a, &s.wa, s.b, &s.wb, Dir::AToB, done + n)
+    m.wait_ring((s.a, &s.wa), (s.b, &s.wb), Dir::AToB, done + n)
         .unwrap_or_else(|e| panic!("{label}: {e}"));
     let tx = m.take_trace(s.a, &s.wa, l.a).unwrap();
     let rx = m.take_trace(s.b, &s.wb, l.b).unwrap();
@@ -427,20 +436,16 @@ fn ring_meter() {
             let data = pattern(total as usize, total ^ depth ^ 0x77);
             s.a.write_fenced(&s.wa, src, 0x4_0000, &data).unwrap();
             let mut m = Mover::start_ring(
-                s.a,
-                &s.wa,
-                s.b,
-                &s.wb,
+                (s.a, &s.wa),
+                (s.b, &s.wb),
                 s.link,
                 tt_firmware_images::ETH_E1,
                 g,
             )
             .unwrap();
             m.load_ring(
-                s.a,
-                &s.wa,
-                s.b,
-                &s.wb,
+                (s.a, &s.wa),
+                (s.b, &s.wb),
                 Dir::AToB,
                 Doorbell::Ready,
                 None,
@@ -483,7 +488,7 @@ fn ring_meter() {
     });
 }
 
-/// Push mode (Z0 d's producer, the zero-copy design's mode): a Tensix NC on
+/// Push mode (the producer writes into E1's slots, E1 pulls nothing): a Tensix NC on
 /// card 0 writes each page into the sending E1's TX slot and credits its
 /// doorbell (`channel::Ring::eth`: `WRITE_L1` at the tile's translated
 /// coordinate on NoC #1, `CREDIT` of `ring::READY`, waiting on a `freed` word
@@ -495,9 +500,8 @@ fn ring_meter() {
 #[test]
 #[ignore = "benchmark"]
 fn ring_push_throughput() {
-    use tensix_isa::dm::Mover as DmMover;
     use tt_kernels::channel::Ring;
-    use tt_kernels::dm::{DataMover, EthWrites, WriteNoc};
+    use tt_kernels::dm::{EthWrites, WriteNoc};
     two_cards(|s| {
         let (p, dst) = (tile(s.a, 3, 4), tile(s.b, 3, 4));
         const SRC: u32 = 0x4_0000;
@@ -506,15 +510,7 @@ fn ring_push_throughput() {
         let data = pattern(LAP as usize, 0x2977);
         s.a.write_fenced(&s.wa, p, u64::from(SRC), &data).unwrap();
         let dram = s.a.dram_grid(&s.wa).unwrap();
-        let mut nc = DataMover::start_on(
-            s.a,
-            &s.wa,
-            p,
-            &dram,
-            DmMover::NC,
-            tt_firmware_images::DM_NC.1,
-        )
-        .unwrap();
+        let mut nc = start_nc(s, p, &dram);
         nc.set_write_noc(s.a, &s.wa, WriteNoc::Noc1).unwrap();
         nc.set_eth_writes(EthWrites::of(&[s.link.a]).unwrap())
             .unwrap();
@@ -544,10 +540,8 @@ fn ring_push_throughput() {
             s.a.write_fenced(&s.wa, p, u64::from(freed), &[0; 16])
                 .unwrap();
             let mut m = Mover::start_ring(
-                s.a,
-                &s.wa,
-                s.b,
-                &s.wb,
+                (s.a, &s.wa),
+                (s.b, &s.wb),
                 s.link,
                 tt_firmware_images::ETH_E1,
                 g,
@@ -563,10 +557,8 @@ fn ring_push_throughput() {
                 })
                 .collect();
             m.load_ring(
-                s.a,
-                &s.wa,
-                s.b,
-                &s.wb,
+                (s.a, &s.wa),
+                (s.b, &s.wb),
                 Dir::AToB,
                 Doorbell::Ready,
                 Some((p, freed)),
@@ -606,7 +598,7 @@ fn ring_push_throughput() {
                     last = nc.enqueue(s.a, &s.wa, chunk).unwrap();
                 }
                 nc.wait_for(s.a, &s.wa, last).unwrap();
-                m.wait_ring(s.a, &s.wa, s.b, &s.wb, Dir::AToB, done + pages)
+                m.wait_ring((s.a, &s.wa), (s.b, &s.wb), Dir::AToB, done + pages)
                     .unwrap_or_else(|e| panic!("push, {pages} x {slot} B, run {run}: {e}"));
                 host.push(t0.elapsed().as_secs_f64() * 1e6);
                 let (a0, b0) = (
@@ -673,10 +665,8 @@ fn ring_l1_to_l1() {
             const PAGES: u32 = 64;
             for data_only in [false, true] {
                 let mut m = Mover::start_ring(
-                    s.a,
-                    &s.wa,
-                    s.b,
-                    &s.wb,
+                    (s.a, &s.wa),
+                    (s.b, &s.wb),
                     s.link,
                     tt_firmware_images::ETH_E1,
                     g,
@@ -698,10 +688,8 @@ fn ring_l1_to_l1() {
                     })
                     .collect();
                 m.load_ring(
-                    s.a,
-                    &s.wa,
-                    s.b,
-                    &s.wb,
+                    (s.a, &s.wa),
+                    (s.b, &s.wb),
                     Dir::AToB,
                     Doorbell::Ready,
                     None,
@@ -825,20 +813,16 @@ fn e1_read_rate() {
                 .collect();
             for pages in [1u32, PAGES] {
                 let mut m = Mover::start_ring(
-                    s.a,
-                    &s.wa,
-                    s.b,
-                    &s.wb,
+                    (s.a, &s.wa),
+                    (s.b, &s.wb),
                     s.link,
                     tt_firmware_images::ETH_E1,
                     g,
                 )
                 .unwrap();
                 m.load_ring(
-                    s.a,
-                    &s.wa,
-                    s.b,
-                    &s.wb,
+                    (s.a, &s.wa),
+                    (s.b, &s.wb),
                     Dir::AToB,
                     Doorbell::Ready,
                     None,
@@ -902,12 +886,12 @@ fn e1_read_rate() {
 /// slots, all at once, against the same NC writing another Tensix tile's L1;
 /// and with a `CREDIT` of the ring's doorbell after every page (the T7 wait a
 /// credit). Host-timed from the first enqueue to the last list's end (E1 is
-/// parked: nothing reads the slots). Several producers is how the zero-copy
-/// design pushes anyway: each producing unit its own output.
+/// parked: nothing reads the slots). Several producers model
+/// each producing unit pushing its own output.
 #[test]
 #[ignore = "benchmark"]
 fn nc_write_rate() {
-    use tensix_isa::dm::{op, Mover as DmMover};
+    use tensix_isa::dm::op;
     use tensix_isa::eth::mover::ring;
     use tt_kernels::dm::{DataMover, EthWrites, L1Writes, WriteNoc};
     two_cards(|s| {
@@ -917,10 +901,8 @@ fn nc_write_rate() {
         // `a_long_list_of_writes_and_credits_into_a_parked_e1_finishes`),
         // where every push bench crediting a running E1 passed.
         let _live = Mover::start_ring(
-            s.a,
-            &s.wa,
-            s.b,
-            &s.wb,
+            (s.a, &s.wa),
+            (s.b, &s.wb),
             s.link,
             tt_firmware_images::ETH_E1,
             RingGeometry {
@@ -939,15 +921,7 @@ fn nc_write_rate() {
                 let t = tile(s.a, x, y);
                 s.a.write_fenced(&s.wa, t, 0x4_0000, &pattern(16384, u32::from(x)))
                     .unwrap();
-                let mut nc = DataMover::start_on(
-                    s.a,
-                    &s.wa,
-                    t,
-                    &dram,
-                    DmMover::NC,
-                    tt_firmware_images::DM_NC.1,
-                )
-                .unwrap();
+                let mut nc = start_nc(s, t, &dram);
                 nc.set_write_noc(s.a, &s.wa, WriteNoc::Noc1).unwrap();
                 nc.set_eth_writes(EthWrites::of(&[s.link.a]).unwrap())
                     .unwrap();
@@ -1091,13 +1065,11 @@ fn nc_write_rate() {
 fn credit_probe(what: &str, writes: bool, credit_tensix: bool, paced: bool) {
     use tensix_isa::dm::{op, Mover as DmMover};
     use tensix_isa::eth::mover::ring;
-    use tt_kernels::dm::{DataMover, EthWrites, L1Writes, WriteNoc};
+    use tt_kernels::dm::{EthWrites, L1Writes, WriteNoc};
     two_cards(|s| {
         let _live = Mover::start_ring(
-            s.a,
-            &s.wa,
-            s.b,
-            &s.wb,
+            (s.a, &s.wa),
+            (s.b, &s.wb),
             s.link,
             tt_firmware_images::ETH_E1,
             RingGeometry {
@@ -1126,15 +1098,7 @@ fn credit_probe(what: &str, writes: bool, credit_tensix: bool, paced: bool) {
         .unwrap();
         s.a.write_fenced(&s.wa, word, u64::from(target), &[0; 16])
             .unwrap();
-        let mut nc = DataMover::start_on(
-            s.a,
-            &s.wa,
-            p,
-            &dram,
-            DmMover::NC,
-            tt_firmware_images::DM_NC.1,
-        )
-        .unwrap();
+        let mut nc = start_nc(s, p, &dram);
         nc.set_write_noc(s.a, &s.wa, WriteNoc::Noc1).unwrap();
         nc.set_eth_writes(EthWrites::of(&[s.link.a]).unwrap())
             .unwrap();

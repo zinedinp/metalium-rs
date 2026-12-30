@@ -1,9 +1,10 @@
 //! A product of several tile rows as 2-D blocks of output tiles, each job streaming `K` in chunks
-//! and keeping its partials in L1 (`tensor::BlockStream`, `docs/plans/prefill-operand-reuse.md`),
+//! and keeping its partials in L1 (`tensor::BlockStream`, `docs/guide/matmul.md`),
 //! is bit for bit the other paths: every output tile's `K` chain is the same, in the same order.
 //! The negative control accumulates the chunks last first and must differ.
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{self, BlockStream};
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
@@ -93,7 +94,12 @@ fn product<T: tt_device::Transport>(
     fidelity: Fidelity,
 ) -> Vec<f32> {
     let out = s
-        .matmul_dram(a, at, b, bt, SrcRoute::Tf32FromFp32, fidelity, BUDGET * 40)
+        .matmul_dram(
+            Operand::new(a, at),
+            Operand::new(b, bt),
+            (SrcRoute::Tf32FromFp32, fidelity),
+            BUDGET * 40,
+        )
         .unwrap();
     let v = s.download(&out).unwrap();
     s.free(out).unwrap();
@@ -318,7 +324,7 @@ fn blocked_products_are_exact_where_the_arithmetic_is() {
     });
 }
 
-/// Every pair order (`matmul::PairOrder`, `docs/plans/prefill-operand-reuse.md` P4) is the faces
+/// Every pair order (`matmul::PairOrder`, `docs/guide/matmul.md`) is the faces
 /// order bit for bit: blocked and on the other paths, `A` or `B` transposed, `B` stored BF16, one
 /// to four fidelity phases, products of one row and of sixteen (`LiveRows`), the special values;
 /// and exact against host integer sums. The host checker (`matmul::order`) holds each order's

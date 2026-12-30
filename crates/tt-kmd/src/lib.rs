@@ -14,7 +14,7 @@
 //!   of wall clock and then declares a timeout. Callers need a wall-clock budget.
 //! * **Nothing is isolated.** The simulator hands out a fresh chip per test. Here
 //!   the chip keeps whatever the last run left in it — `Dst` in particular has no
-//!   power-on reset value (`Dst.md:15`) — so a harness must scrub deliberately.
+//!   power-on reset value (`Dst.md`) — so a harness must scrub deliberately.
 //! * **Other processes exist.** TLB window ownership is arbitrated by the driver
 //!   ([`Kmd::allocate_tlb`]), and the soft-reset register's read-modify-write has
 //!   no cross-process protection at all ([`Kmd::lock`]).
@@ -33,7 +33,8 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use mapping::Mapping;
-use tensix_isa::noc::ChipId;
+use tensix_isa::noc::{ChipId, NocCoord, NocId};
+use tt_device::tlb::Ordering;
 use tt_device::{Bar, ConfigOffset, Transport, TransportError};
 
 /// `TENSTORRENT_DRIVER_VERSION` at the pinned tag, mirrored from `PINS.toml`.
@@ -102,19 +103,42 @@ pub struct TlbReservation {
 /// Open a device node read-write and refuse a driver whose ioctl ABI is not the
 /// one `abi` describes.
 fn open_checked(path: &Path) -> Result<File, TransportError> {
+    #[cfg(feature = "dev-lock")]
+    held_card_only(path, std::env::var("TT_LOCK_CARD").ok().as_deref())?;
     let fd = File::options().read(true).write(true).open(path)?;
     let info = ioctl::get_driver_info(fd.as_fd())?;
     if info.driver_version != PINNED_API_VERSION {
-        return Err(TransportError::Io(std::io::Error::other(format!(
+        return Err(TransportError::Driver(format!(
             "{} speaks tt-kmd ioctl API version {}, but tt-kmd is built against {}. \
              The structs in `tt_kmd::abi` describe a different ABI than the loaded \
              module; re-pin [tt-kmd] in PINS.toml against `modinfo tenstorrent`.",
             path.display(),
             info.driver_version,
             PINNED_API_VERSION,
-        ))));
+        )));
     }
     Ok(fd)
+}
+
+/// Dev-only (`dev-lock`, which tt-tests enables and no shipped crate does): refuse a device node
+/// other than the one card a single-card lock holds: the shared hosts' card
+/// lock (`tt-lock.sh 0|1|all`) exports `TT_LOCK_CARD`, and a job holding one card while another job
+/// holds the other must never open it (a two-card bench, a mesh test that ignores `--device`). Unset
+/// or `all`, every node opens as before.
+#[cfg(any(feature = "dev-lock", test))]
+fn held_card_only(path: &Path, lock: Option<&str>) -> Result<(), TransportError> {
+    let Some(card) = lock.filter(|l| *l != "all") else {
+        return Ok(());
+    };
+    let node = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if node == card {
+        return Ok(());
+    }
+    Err(TransportError::Driver(format!(
+        "{} refused: this job holds card {card} only (TT_LOCK_CARD={card}); a job that opens \
+         another card runs under the lock of every card (tt-lock.sh all)",
+        path.display()
+    )))
 }
 
 /// A driver file descriptor held only for its crash-cleanup write.
@@ -131,18 +155,16 @@ pub struct CleanupWrite {
 }
 
 impl CleanupWrite {
-    /// Open `/dev/tenstorrent/<index>` and register `data -> (x, y, addr)` on
-    /// `noc` to be written when this handle is dropped or the process dies.
-    pub fn register(
+    /// Open `/dev/tenstorrent/<index>` and register `data` to be written to
+    /// `addr` of `tile` when this handle is dropped or the process dies.
+    pub fn register<N: NocId>(
         index: u16,
-        x: u8,
-        y: u8,
-        noc: u8,
+        tile: NocCoord<N>,
         addr: u64,
         data: u32,
     ) -> Result<Self, TransportError> {
         let fd = open_checked(&Path::new(DEV_DIR).join(index.to_string()))?;
-        ioctl::set_noc_cleanup(fd.as_fd(), true, x, y, noc, addr, data)?;
+        ioctl::set_noc_cleanup(fd.as_fd(), tile, addr, data)?;
         Ok(CleanupWrite { _fd: fd })
     }
 }
@@ -192,19 +214,19 @@ impl Kmd {
                 .iter()
                 .find(|m| m.mapping_id == id)
                 .ok_or_else(|| {
-                    std::io::Error::other(format!("{} reports no mapping {id}", path.display()))
+                    TransportError::Driver(format!("{} reports no mapping {id}", path.display()))
                 })?;
             // The driver reports the BAR's true length. If it disagrees with the
             // size this workspace has compiled in, every offset computed above
             // this trait is measured against the wrong aperture -- so refuse
             // rather than truncate.
             if m.mapping_size != bar.size() {
-                return Err(TransportError::Io(std::io::Error::other(format!(
+                return Err(TransportError::Driver(format!(
                     "{} reports {bar:?} as {} bytes; tt-device is built for {}",
                     path.display(),
                     m.mapping_size,
                     bar.size(),
-                ))));
+                )));
             }
             Ok(Mapping::new(
                 fd.as_fd(),
@@ -216,8 +238,7 @@ impl Kmd {
         // Uncached, not write-combining. The TLB configuration array and the NIU
         // registers both live in BAR0 and are documented as dword-only registers;
         // write-combining is free to merge and reorder stores, which for a
-        // write-only configuration register is silent corruption. A WC aperture
-        // for bulk L1 staging is a Phase 9 question, not a bring-up one.
+        // write-only configuration register is silent corruption.
         let bar0 = find(abi::mapping_id::RESOURCE0_UC, Bar::Bar0)?;
         let bar2 = find(abi::mapping_id::RESOURCE1_UC, Bar::Bar2)?;
         let bar4 = find(abi::mapping_id::RESOURCE2_UC, Bar::Bar4)?;
@@ -306,47 +327,35 @@ impl Kmd {
     /// Present as an oracle, not as the runtime path: configuring the same window
     /// both ways and comparing is how the hand-written 96-bit encoder earns
     /// silicon evidence.
-    pub fn configure_tlb_via_driver(
+    pub fn configure_tlb_via_driver<N: NocId>(
         &self,
         index: u32,
         addr: u64,
-        x_end: u16,
-        y_end: u16,
-        noc: u8,
-        ordering: u8,
+        tile: NocCoord<N>,
+        ordering: Ordering,
     ) -> Result<(), TransportError> {
-        Ok(ioctl::configure_tlb(
-            self.fd(),
-            index,
+        let config = abi::NocTlbConfig {
             addr,
-            x_end,
-            y_end,
-            noc,
-            ordering,
-        )?)
+            x_end: tile.x().into(),
+            y_end: tile.y().into(),
+            noc: N::INDEX,
+            ordering: ordering as u8,
+            ..Default::default()
+        };
+        Ok(ioctl::configure_tlb(self.fd(), index, config)?)
     }
 
-    /// Ask the driver to perform `data -> (x, y, addr)` when this fd closes.
+    /// Ask the driver to write `data` to `addr` of `tile` when this fd closes.
     ///
     /// Intended to hold every baby RISC-V in reset, so that a test which segfaults
     /// or is killed cannot leave a core running against the next one.
-    pub fn set_cleanup_write(
+    pub fn set_cleanup_write<N: NocId>(
         &self,
-        x: u8,
-        y: u8,
-        noc: u8,
+        tile: NocCoord<N>,
         addr: u64,
         data: u32,
     ) -> Result<(), TransportError> {
-        Ok(ioctl::set_noc_cleanup(
-            self.fd(),
-            true,
-            x,
-            y,
-            noc,
-            addr,
-            data,
-        )?)
+        Ok(ioctl::set_noc_cleanup(self.fd(), tile, addr, data)?)
     }
 
     /// Take one of the driver's arbitrated locks; `false` if another process holds it.
@@ -383,7 +392,7 @@ impl Kmd {
         let p = format!("/sys/bus/pci/devices/{}/tenstorrent", self.bdf);
         let dir = std::fs::read_dir(&p)?
             .next()
-            .ok_or_else(|| std::io::Error::other(format!("{p} is empty")))??;
+            .ok_or_else(|| TransportError::Driver(format!("{p} is empty")))??;
         Ok(std::fs::read_to_string(dir.path().join(name))?
             .trim()
             .to_string())
@@ -391,74 +400,43 @@ impl Kmd {
 }
 
 fn check_bounds(bar: Bar, offset: u64, len: usize) -> tt_device::Result<()> {
-    let oob = TransportError::OutOfBounds {
-        bar,
-        offset,
-        len: len as u64,
-    };
-    match offset.checked_add(len as u64) {
+    let len = len as u64;
+    match offset.checked_add(len) {
         Some(end) if end <= bar.size() => Ok(()),
-        _ => Err(oob),
-    }
-}
-
-impl tt_device::HostMemory for host::HostBuffer {
-    fn noc_address(&self) -> u64 {
-        host::HostBuffer::noc_address(self)
-    }
-    fn len(&self) -> usize {
-        host::HostBuffer::len(self)
-    }
-    fn read(&self, offset: usize, dst: &mut [u8]) {
-        dst.copy_from_slice(&self.as_slice()[offset..offset + dst.len()]);
-    }
-    fn write(&mut self, offset: usize, src: &[u8]) {
-        self.as_mut_slice()[offset..offset + src.len()].copy_from_slice(src);
-    }
-    fn with_bytes(&mut self, f: &mut dyn FnMut(&mut [u8])) {
-        f(self.as_mut_slice())
+        _ => Err(TransportError::OutOfBounds { bar, offset, len }),
     }
 }
 
 impl Transport for Kmd {
+    /// The driver hands out windows: `tt-smi` and every other process on this card claim theirs
+    /// from it, so a window this process did not claim can be another's.
+    fn arbitrates_windows(&self) -> bool {
+        true
+    }
+
+    /// One window from the driver ([`Kmd::allocate_tlb`]), kept until this fd closes: its id is the
+    /// window's index into the configuration array.
+    fn claim_window(&mut self, kind: tt_device::tlb::WindowKind) -> tt_device::Result<u16> {
+        let r = self.allocate_tlb(kind.size())?;
+        u16::try_from(r.index).map_err(|_| tt_device::TransportError::OutOfBounds {
+            bar: kind.bar(),
+            offset: r.index as u64,
+            len: kind.size(),
+        })
+    }
+
     fn host_memory(&mut self, len: usize) -> tt_device::Result<Box<dyn tt_device::HostMemory>> {
         Ok(Box::new(self.pin_host(len)?))
     }
 
     fn bar_read(&mut self, bar: Bar, offset: u64, dst: &mut [u8]) -> tt_device::Result<()> {
-        let end = offset
-            .checked_add(dst.len() as u64)
-            .ok_or(TransportError::OutOfBounds {
-                bar,
-                offset,
-                len: dst.len() as u64,
-            })?;
-        if end > bar.size() {
-            return Err(TransportError::OutOfBounds {
-                bar,
-                offset,
-                len: dst.len() as u64,
-            });
-        }
+        check_bounds(bar, offset, dst.len())?;
         self.bar(bar).read(offset as usize, dst);
         Ok(())
     }
 
     fn bar_write(&mut self, bar: Bar, offset: u64, src: &[u8]) -> tt_device::Result<()> {
-        let end = offset
-            .checked_add(src.len() as u64)
-            .ok_or(TransportError::OutOfBounds {
-                bar,
-                offset,
-                len: src.len() as u64,
-            })?;
-        if end > bar.size() {
-            return Err(TransportError::OutOfBounds {
-                bar,
-                offset,
-                len: src.len() as u64,
-            });
-        }
+        check_bounds(bar, offset, src.len())?;
         self.bar(bar).write(offset as usize, src);
         Ok(())
     }
@@ -490,5 +468,26 @@ impl Transport for Kmd {
 
     fn chip(&self) -> ChipId {
         self.chip
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    /// A single-card lock opens its own card's node only; `all` and no lock open any.
+    #[test]
+    fn a_single_card_lock_opens_only_its_card() {
+        let n = |i: u16| Path::new(DEV_DIR).join(i.to_string());
+        assert!(held_card_only(&n(0), Some("0")).is_ok());
+        assert!(held_card_only(&n(1), Some("1")).is_ok());
+        let e = held_card_only(&n(1), Some("0")).unwrap_err().to_string();
+        assert!(
+            e.contains("/dev/tenstorrent/1 refused") && e.contains("card 0 only"),
+            "{e}"
+        );
+        assert!(held_card_only(&n(0), Some("1")).is_err());
+        assert!(held_card_only(&n(1), Some("all")).is_ok());
+        assert!(held_card_only(&n(1), None).is_ok());
     }
 }

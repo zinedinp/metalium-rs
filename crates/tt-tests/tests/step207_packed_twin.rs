@@ -1,5 +1,5 @@
 //! A one-row element-wise result written packed by the op that makes it
-//! (`docs/completed-plans/decode-to-bandwidth.md` Phase 3, `Session::set_packed_twins`): a `[1, K]` F32 result
+//! (`docs/guide/matmul.md`, `Session::set_packed_twins`): a `[1, K]` F32 result
 //! over a long `K` also writes each output tile's data row into a `[K / 32, 32]` twin from the
 //! slots its scatter writes out (`tensor::packed_twin_writes`), so a product's packed `A` and
 //! RMSNorm's statistic read it with no packing op.
@@ -97,15 +97,7 @@ fn product<T: tt_device::Transport>(
     w: &DramTensor,
 ) -> Vec<u32> {
     let p = s
-        .matmul_dram(
-            a,
-            false,
-            w,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            1 << 40,
-        )
+        .matmul_dram(a, w, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
         .unwrap();
     let v = bits(&s.download(&p).unwrap());
     s.free(p).unwrap();
@@ -237,15 +229,7 @@ fn a_captured_twin_replays_as_the_ops_run_fresh() {
             let y = s.eltwise(add(), &x, Some(&dz)).unwrap();
             let r = s.rms(&y, 1e-5).unwrap();
             let p = s
-                .matmul_dram(
-                    &y,
-                    false,
-                    &w,
-                    false,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
-                    1 << 40,
-                )
+                .matmul_dram(&y, &w, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
                 .unwrap();
             s.free(y).unwrap();
             (r, p)

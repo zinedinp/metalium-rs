@@ -4,7 +4,7 @@
 //! that dtype) and BFP8, BFP4 and BFP2 (block floating point, physical storage of a logical F32
 //! tensor that the device decodes as it computes, `burn_tt::storage`). A seventh, [`Format::Bf16Stored`],
 //! is BF16 storage of a logical F32 matrix: computed in F32 on the same values, at half the bytes
-//! ([`Plan::bf16_weights`], `docs/completed-plans/bf16-weight-storage.md`). A [`Plan`] names the format
+//! ([`Plan::bf16_weights`], `docs/guide/storage-formats.md`). A [`Plan`] names the format
 //! of each matrix by a substring of its parameter path (`layers.3.mlp.down_proj.weight`), and
 //! [`apply`] rewrites a model's matrices accordingly.
 //!
@@ -19,9 +19,11 @@ use burn::module::{Module, ModuleMapper, Param};
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Tensor, TensorData};
 use burn_tt::storage::{StorageBackend, StorageFormat, TensorStorageExt};
+use serde::{Deserialize, Serialize};
 
 /// A number format a matrix or an activation can be held in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Format {
     F32,
     Bf16,
@@ -37,7 +39,7 @@ pub enum Format {
 
 impl Format {
     /// Bits of a block-floating-point datum, `None` for the ordinary floats.
-    fn bfp_width(self) -> Option<u32> {
+    pub(crate) fn bfp_width(self) -> Option<u32> {
         match self {
             Format::Bfp8 => Some(8),
             Format::Bfp4 => Some(4),
@@ -75,7 +77,7 @@ pub struct WeightOptions {
     /// 0.95; `step269_performance_contract`), to be judged again on the 8B-class model (W5).
     pub mlp_bfp4: bool,
     /// Under the performance contract, F32 activations into the products: the measurement's
-    /// baseline. By default (since 2026-11-11, roadmap W1) the contract's products read BF16
+    /// baseline. By default the contract's products read BF16
     /// activations: each norm's output and the MLP's `silu(gate) * up` rounded once to BF16 where
     /// it is made and read as it lies by the products after it, which give F32; the residual
     /// stream, the attention block and every op's arithmetic stay F32 (`Llama::for_inference`).
@@ -83,13 +85,13 @@ pub struct WeightOptions {
     pub f32_activations: bool,
     /// A tied model's output head kept as a projection of its own (`Llama::untied`), stored in the
     /// contract's weight format beside the BF16 table its lookup reads: two copies of the table.
-    /// Opt-in (roadmap, "a default holds a weight's bytes once"; owner, 2026-11-12): by default a
+    /// Opt-in, since a default holds a weight's bytes once: by default a
     /// tied model stores its table once, BF16, which its lookup and its head (`last @ table^T`,
     /// `burn_tt::matmul_wide`) both read. Its cost on SmolLM2-1.7B: the BFP8 head's 113 MB of GDDR
     /// more, for the BF16 head's extra bytes a decode step (`performance-log.md`).
     pub untied_head: bool,
     /// Under the performance contract, an F32 KV cache: the measurement's baseline. By default
-    /// (since 2026-11-12, roadmap W1) the contract's cache is BF16, each step's keys and values
+    /// the contract's cache is BF16, each step's keys and values
     /// rounded once as they are written (after RoPE) and attention reading them as they lie
     /// (`Llama::for_inference`, `burn_tt::attention_wide`): half the bytes a step attends over and
     /// half the cache's GDDR. The reference contract's cache is F32 either way.
@@ -99,11 +101,15 @@ pub struct WeightOptions {
     /// nothing on the card reads the table; the rows are the device lookup's bit for bit.
     pub host_embedding: bool,
     /// Under the performance contract, the full-attention layers' KV cache stored block-float
-    /// (BFP8 or BFP4, `docs/plans/block-float-kv.md`): a position's keys and values in about a half
+    /// (BFP8 or BFP4): a position's keys and values in about a half
     /// or a quarter of a BF16 cache's bytes, written as encoded rows and read where they lie by
     /// attention, the arithmetic F32 on the values they decode to. `None`: BF16 (or F32 with
     /// [`Self::f32_kv_cache`]). Qwen3.5 only.
     pub kv_block_float: Option<burn_tt::storage::BfpFormat>,
+    /// Under the performance contract, a prompt chunk of any whole tile rows attends by the online
+    /// attention (`burn_tt::attention_online`), not only one long enough to be faster so: it holds one
+    /// block of keys in L1 and no scores in GDDR, which a long context has no room for. Qwen3.5 only.
+    pub online_attention: bool,
 }
 
 /// The format of each named tensor: the first rule whose pattern is a substring of the name wins,
@@ -185,9 +191,8 @@ impl Plan {
     ///   holding the rounded values ([`Emulated`]).
     ///
     /// Under both, the embedding table is a BF16 tensor ([`Format::Bf16`], exact for these
-    /// weights): its lookup reads its rows as they lie (roadmap W1, the BF16 lookup), and a tied
-    /// head reads the same table (roadmap W1, one tied table; [`WeightOptions::untied_head`] opts
-    /// out).
+    /// weights): its lookup reads its rows as they lie, and a tied
+    /// head reads the same table ([`WeightOptions::untied_head`] opts out).
     ///
     /// [`Numerics::Reference`]: burn_tt::Numerics::Reference
     /// [`Numerics::Performance`]: burn_tt::Numerics::Performance
@@ -235,6 +240,76 @@ impl Plan {
             .iter()
             .find(|(pattern, _)| name.contains(pattern.as_str()))
             .map_or(Format::F32, |(_, f)| *f)
+    }
+}
+
+/// The formats a quantized checkpoint was made for (`tt-quant`), kept beside its weights as
+/// [`QuantManifest::FILE`]. The weights are an ordinary checkpoint of BF16 values, each matrix's
+/// already on its format's grid, so storing it in that format is exact, whoever packs it; stored in
+/// another it is rounded again, so the two files belong together.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuantManifest {
+    /// [`QuantManifest::VERSION`] when written.
+    pub format_version: u32,
+    /// The checkpoint the weights were quantized from.
+    pub base_model: String,
+    /// SHA-256 of the calibration set.
+    pub calibration: String,
+    /// The format of every matrix, by its parameter path in the model as inference holds it (its
+    /// projections fused: `layers.3.mlp.gate_up.weight`).
+    pub formats: std::collections::BTreeMap<String, Format>,
+    /// The accuracy its formats were chosen for, in words, and what was measured of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<Kept>,
+}
+
+/// What a quantized model keeps of the original on text it was not calibrated on: means over
+/// `positions` next-token predictions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Kept {
+    pub positions: usize,
+    /// The correlation of a position's logits with the original's.
+    pub pcc: f64,
+    /// The share whose likeliest token is the original's.
+    pub top1: f64,
+    /// The Kullback-Leibler divergence from the original's distribution, in nats.
+    pub kl: f64,
+}
+
+impl QuantManifest {
+    pub const FILE: &str = "quant_manifest.json";
+    pub const VERSION: u32 = 1;
+
+    /// The manifest of the checkpoint in `dir`.
+    pub fn read(dir: &std::path::Path) -> Result<Self, String> {
+        let path = dir.join(Self::FILE);
+        let at = |e: String| format!("{}: {e}", path.display());
+        let text = std::fs::read(&path).map_err(|e| at(e.to_string()))?;
+        let manifest: Self = serde_json::from_slice(&text).map_err(|e| at(e.to_string()))?;
+        if manifest.format_version != Self::VERSION {
+            return Err(at(format!(
+                "version {}, not {}",
+                manifest.format_version,
+                Self::VERSION
+            )));
+        }
+        Ok(manifest)
+    }
+
+    pub fn write(&self, dir: &std::path::Path) -> Result<(), String> {
+        let path = dir.join(Self::FILE);
+        let text = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// The plan that stores each matrix in its format.
+    pub fn plan(&self) -> Plan {
+        self.formats
+            .iter()
+            .fold(Plan::new(), |plan, (name, format)| plan.rule(name, *format))
     }
 }
 
@@ -406,12 +481,14 @@ impl<B: Backend, Q: Quantizer<B>> ModuleMapper<B> for Apply<'_, Q> {
 
 /// `model` with every matrix put into the format `plan` names for it.
 pub fn apply<B: Backend, M: Module<B>>(model: M, plan: &Plan, quantizer: &impl Quantizer<B>) -> M {
+    // Part of a model's load wherever it is called (a nested span where the load has its own).
+    let _load = burn_tt::startup::span(burn_tt::startup::Stage::Load);
     apply_at(model, "", plan, quantizer)
 }
 
-/// [`apply`] for one part of a model, `at` being its path in the whole (`layers.3`). The rules
-/// match the whole model's names, so a rule that names a layer (`layers.0.`) still finds its
-/// tensors when the layers are put into their formats one at a time.
+/// [`apply`] for one part of a model, `at` being its path in the whole (`layers.3`). The rules match
+/// the whole model's names, so a rule that names a layer (`layers.0.`) still finds its tensors when
+/// the layers are put into their formats one at a time.
 pub fn apply_at<B: Backend, M: Module<B>>(
     part: M,
     at: &str,
@@ -472,6 +549,59 @@ mod tests {
             formats(Numerics::Performance, true),
             [Bf16, Bfp8, Bfp8, Bfp4, Bfp4, Bfp4, Bfp8, Bfp8]
         );
+    }
+
+    #[test]
+    fn a_manifest_read_back_plans_the_same_formats() {
+        let name = |l: usize| format!("layers.{l}.mlp.gate_up.weight");
+        let formats = [Format::Bfp4, Format::Bfp2, Format::Bf16Stored];
+        // Layers 1, 11 and 21, whose names must not match each other's.
+        let manifest = QuantManifest {
+            format_version: QuantManifest::VERSION,
+            base_model: "m".into(),
+            calibration: "c".into(),
+            formats: (0..3).map(|i| (name(10 * i + 1), formats[i])).collect(),
+            goal: Some("PCC >= 0.99".into()),
+            kept: Some(Kept {
+                positions: 7,
+                pcc: 0.991,
+                top1: 0.95,
+                kl: 0.02,
+            }),
+        };
+        // One written before there were goals.
+        let plain =
+            r#"{"format_version": 1, "base_model": "m", "calibration": "c", "formats": {}}"#;
+        assert_eq!(
+            serde_json::from_str::<QuantManifest>(plain).unwrap().kept,
+            None
+        );
+        let dir = std::env::temp_dir().join(format!("quant-manifest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        manifest.write(&dir).unwrap();
+        let read = QuantManifest::read(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(read, Ok(manifest.clone()));
+        let plan = manifest.plan();
+        for (i, format) in formats.into_iter().enumerate() {
+            assert_eq!(plan.format(&name(10 * i + 1)), format);
+        }
+        assert_eq!(plan.format(&name(2)), Format::F32);
+    }
+
+    /// What lets a card hold a matrix of any format in BFP8 while mixes are measured
+    /// (`crate::glimmer::traced::TracedTexts`).
+    #[test]
+    fn bfp8_has_every_value_of_the_narrower_formats() {
+        for format in [Format::Bfp4, Format::Bfp2] {
+            let held = bfp_round_trip(&data(), 32, format);
+            assert_ne!(held, data());
+            assert_eq!(bfp_round_trip(&held, 32, Format::Bfp8), held, "{format:?}");
+            // An exponent above any value's own, as a rounding may choose: 1, 0 and -1 of it.
+            let step = [0.25f32, 0.0, -0.25, 0.0].repeat(8);
+            assert_eq!(bfp_round_trip(&step, 32, Format::Bfp8), step);
+        }
+        assert_ne!(bfp_round_trip(&data(), 32, Format::Bfp8), data());
     }
 
     fn data() -> Vec<f32> {

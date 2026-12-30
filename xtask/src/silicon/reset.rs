@@ -1,0 +1,160 @@
+//! `cargo xtask card-reset`.
+
+use std::path::Path;
+use std::process::Command;
+
+use crate::cli;
+use crate::cmd;
+use crate::silicon::CardLock;
+use crate::util::workspace_root;
+
+pub const COMMAND: cli::Command = cli::Command {
+    name: "card-reset",
+    takes: 0..=0,
+    valued: &[],
+    bare: &["--dry-run"],
+    help: Some(USAGE),
+};
+
+const USAGE: &str = "\
+usage: cargo xtask card-reset [--dry-run]
+
+  Resets the cards the job's card lock holds (TT_LOCK_PCI, set by tt-lock.sh
+  0|1|all), and no other, in one tt-smi call; under tt-lock.sh all it then checks
+  that every end of the two cards' links expects TT-link sequence 0, resetting
+  again at most twice more (card 0, then card 1, a call each).
+
+  --dry-run  print the calls and stop";
+
+/// `cargo xtask card-reset [--dry-run]` (also `reset-cards`): reset the cards the job's lock holds
+/// (`TT_LOCK_PCI`, set by tt-lock.sh) and no other, in ONE call of tt-smi (`TT_SMI`, else
+/// `~/.tenstorrent-venv/bin/tt-smi`, else `tt-smi` on the path). Refused without a lock: a reset of
+/// a card another job holds kills that job.
+///
+/// Under the lock of both cards it then checks the links between them ([`crate::card_links`]):
+/// every end of the first two links must expect TT-link sequence number 0, read by
+/// `crates/tt-kmd/examples/link_seq.rs` (built before the reset) and printed; while an end does
+/// not, the reset is repeated at most twice more as card 0, then card 1, a call each
+/// ([`crate::card_links::reset_calls`]), then refused by name. Under one card's lock the card is reset
+/// alone and its links are not read (the other card belongs to another job).
+pub fn card_reset(args: &cli::Args) -> Result<(), String> {
+    let lock = CardLock::from_env().held;
+    let pci = std::env::var("TT_LOCK_PCI").ok();
+    let smi_args = reset_command(lock.as_deref(), pci.as_deref())?;
+    let smi = std::env::var("TT_SMI").ok().unwrap_or_else(|| {
+        let venv = std::env::var("HOME").unwrap_or_default() + "/.tenstorrent-venv/bin/tt-smi";
+        if Path::new(&venv).exists() {
+            venv
+        } else {
+            "tt-smi".into()
+        }
+    });
+    let both = lock.as_deref() == Some("all");
+    let bdfs: Vec<String> = smi_args[1..].to_vec();
+    let build = [
+        "build",
+        "--release",
+        "-q",
+        "-p",
+        "tt-kmd",
+        "--features",
+        "dev-lock",
+        "--example",
+        "link_seq",
+    ];
+    let read: Vec<String> = [
+        "run",
+        "--release",
+        "-q",
+        "-p",
+        "tt-kmd",
+        "--features",
+        "dev-lock",
+    ]
+    .iter()
+    .chain(&["--example", "link_seq", "--"])
+    .map(|s| s.to_string())
+    .chain(bdfs.iter().cloned())
+    .collect();
+    println!("card-reset: first {smi} {}", smi_args.join(" "));
+    if both {
+        println!(
+            "card-reset: then cargo {}; while an end does not expect 0, at most twice more: \
+             {smi} -r {}, then {smi} -r {}, and the read again",
+            read.join(" "),
+            bdfs[0],
+            bdfs[1]
+        );
+    } else {
+        println!(
+            "card-reset: one card's lock: its links are not read. A mesh needs both cards reset \
+             in one call (tt-lock.sh all cargo xtask card-reset): the other card's ends still \
+             expect this card's old TT-link sequence numbers, and Mesh::new refuses the links"
+        );
+    }
+    if args.has("--dry-run") {
+        return Ok(());
+    }
+    let root = workspace_root();
+    if both {
+        cmd::run(cmd::cargo().args(build).current_dir(&root))
+            .map_err(|e| format!("building link_seq: {e}"))?;
+    }
+    let reset = |attempt: u32| {
+        for call in crate::card_links::reset_calls(attempt, &bdfs) {
+            println!("card-reset: reset {attempt}: {smi} {}", call.join(" "));
+            cmd::run(Command::new(&smi).args(&call))
+                .map_err(|e| format!("{smi} {}: {e}", call.join(" ")))?;
+        }
+        Ok(())
+    };
+    if !both {
+        reset(1)?;
+        println!(
+            "card-reset: one card reset alone: the other card may now hold old packets; the next \
+             two-card job must run cargo xtask card-reset under tt-lock.sh all"
+        );
+        return Ok(());
+    }
+    let check = || {
+        let text = cmd::text(cmd::cargo().args(&read).current_dir(&root))
+            .map_err(|e| format!("reading the links with link_seq: {e}"))?;
+        let read = crate::card_links::parse(&text)?;
+        println!(
+            "card-reset: read: {} links up; {}",
+            read.links,
+            crate::card_links::summary(&read)
+        );
+        crate::card_links::verdict(&read)
+    };
+    let (summary, retries) = crate::card_links::reset_until_fresh(reset, check)?;
+    println!("card-reset: all four ends at 0 after {retries} retries ({summary})");
+    Ok(())
+}
+
+/// tt-smi's arguments resetting the PCI functions `pci` names, which must be the lock's cards.
+pub(super) fn reset_command(lock: Option<&str>, pci: Option<&str>) -> Result<Vec<String>, String> {
+    let (Some(lock), Some(pci)) = (lock, pci) else {
+        return Err(
+            "no card lock (TT_LOCK_CARD, TT_LOCK_PCI unset): reset only under \
+                    tt-lock.sh 0|1|all, and only its cards"
+                .into(),
+        );
+    };
+    let functions: Vec<&str> = pci.split_whitespace().collect();
+    let want = if lock == "all" { 2 } else { 1 };
+    if functions.len() != want
+        || !functions.iter().all(|f| {
+            f.len() == 12
+                && f.chars()
+                    .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        })
+    {
+        return Err(format!(
+            "TT_LOCK_PCI={pci:?} does not name the {want} PCI function(s) of TT_LOCK_CARD={lock}"
+        ));
+    }
+    let mut out = vec!["-r".to_string()];
+    out.extend(functions.iter().map(|f| f.to_string()));
+    Ok(out)
+}

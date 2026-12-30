@@ -1,5 +1,5 @@
 //! The time of every block on a coarse grid, with and without `A` pulled, for a blocked prefill
-//! product and each `B` format (`docs/completed-plans/dataflow-compiler.md` F4b.2, H9): the landscape a
+//! product and each `B` format (`docs/learnings/dataflow-compiler.md`, H9): the landscape a
 //! measured block choice (`tensor::BlockStream::Measured`) picks from, so its candidates
 //! (`tensor::block_stream_candidates`) can be judged against the best there is, not against the
 //! model that proposes them.
@@ -12,6 +12,9 @@
 //! those the product can run as here (`tensor::block_stream_fits`). Each product's `Auto` block and
 //! the fastest found are run again and checked against exact integer arithmetic on the host.
 //!
+//! `TT_SWEEP_CONTRACT=performance` sweeps the performance contract's product instead: `A` stored as
+//! BF16, HiFi2. `TT_SWEEP_ONLY` (`mb,kq,nb;...`) times those blocks alone, beside `Auto`'s.
+//!
 //! `TT_PAIR_SHAPES` (`m,k,n;...`, default the four F4b shapes) and `TT_SWEEP_FORMATS` (default
 //! every format) choose what a run sweeps; each block is captured twice, mostly host time (one
 //! capture a block took ~0.6 s, a shape and its five formats ~40 minutes). Every line is in the run's output file as it
@@ -22,6 +25,7 @@
 
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::tensor::Product;
 use tt_kernels::tensor::{self, BlockStream, DramTensor, Reuse};
 use tt_kernels::tile_op::reuse::AUTO_HOLDERS;
 use tt_tests::harness::BUDGET;
@@ -70,6 +74,25 @@ fn formats() -> Vec<String> {
     )
 }
 
+/// `TT_SWEEP_CONTRACT`: the performance contract's `A` and fidelity, or the reference's.
+fn performance() -> bool {
+    match std::env::var("TT_SWEEP_CONTRACT").as_deref() {
+        Err(_) | Ok("reference") => false,
+        Ok("performance") => true,
+        Ok(v) => panic!("TT_SWEEP_CONTRACT={v}: performance, or reference"),
+    }
+}
+
+/// `TT_SWEEP_ONLY`: the blocks to time, for those of the grid.
+fn only() -> Option<Vec<[usize; 3]>> {
+    let v = std::env::var("TT_SWEEP_ONLY").ok()?;
+    let block = |b: &str| {
+        let sides: Vec<usize> = b.split(',').map(|x| x.trim().parse().unwrap()).collect();
+        sides.try_into().expect("TT_SWEEP_ONLY: mb,kq,nb;...")
+    };
+    Some(v.split(';').map(block).collect())
+}
+
 /// `a @ b` as `block` with `reuse`, checked against exact arithmetic at a lattice of entries.
 #[allow(clippy::too_many_arguments)]
 fn check(
@@ -79,6 +102,7 @@ fn check(
     [m, k, n]: [usize; 3],
     block: BlockStream,
     reuse: Reuse,
+    fidelity: Fidelity,
     what: &str,
 ) {
     s.set_block_stream(block);
@@ -86,11 +110,8 @@ fn check(
     let c = s
         .matmul_dram(
             a,
-            false,
             b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
+            (SrcRoute::edges(a.format(), b.format()).unwrap(), fidelity),
             BUDGET * 400,
         )
         .unwrap();
@@ -125,7 +146,15 @@ fn block_sweep() {
         };
         for [m, k, n] in shapes() {
             let (av, bv) = (values(m * k, 1), values(k * n, 3));
-            let a = s.upload(&av, m, k).unwrap();
+            let mut a = s.upload(&av, m, k).unwrap();
+            let fidelity = match performance() {
+                true => {
+                    let narrow = s.store_bf16(&a).unwrap();
+                    s.free(std::mem::replace(&mut a, narrow)).unwrap();
+                    Fidelity::HiFi2
+                }
+                false => Fidelity::HiFi4,
+            };
             let b = s.upload(&bv, k, n).unwrap();
             let bb = s.store_bf16(&b).unwrap();
             let mut weights: Vec<(&str, DramTensor, Vec<f32>)> = Vec::new();
@@ -150,7 +179,7 @@ fn block_sweep() {
                     continue;
                 }
                 let q = s
-                    .block_question_of((&a, false), (bt, false), Fidelity::HiFi4)
+                    .block_question_of(&a, bt, fidelity)
                     .unwrap()
                     .expect("a blocked product");
                 let candidates: Vec<[usize; 3]> = tensor::block_stream_candidates(&q, None)
@@ -162,8 +191,14 @@ fn block_sweep() {
                     println!("MEASURE sweep {shape} B {format}: Auto does not block it");
                     continue;
                 }
-                let mut grid: Vec<[usize; 3]> = candidates.clone();
-                for mb in MBS {
+                let only = only();
+                let mut grid: Vec<[usize; 3]> = match &only {
+                    Some(blocks) => [vec![candidates[0]], blocks.clone()].concat(),
+                    None => candidates.clone(),
+                };
+                grid.dedup();
+                grid.retain(|&b| tensor::block_stream_fits(&q, b));
+                for mb in MBS.into_iter().filter(|_| only.is_none()) {
                     for kq in KQS {
                         for nb in NBS {
                             let block = [mb, kq, nb];
@@ -182,16 +217,7 @@ fn block_sweep() {
                 for &block in &grid {
                     for reuse in [Reuse::Off, pull] {
                         let us = s
-                            .time_product(
-                                (&a, false),
-                                (bt, false),
-                                SrcRoute::Tf32FromFp32,
-                                Fidelity::HiFi4,
-                                BUDGET * 400,
-                                BlockStream::Fixed(block),
-                                reuse,
-                                1,
-                            )
+                            .time_product(Product::new(&a, bt, (SrcRoute::edges(a.format(), bt.format()).unwrap(), fidelity)), BUDGET * 400, BlockStream::Fixed(block), reuse, 1)
                             .unwrap_or_else(|e| panic!("{shape} {format} {block:?} {reuse:?}: {e}"));
                         let tflops = flops / us / 1e6;
                         let tag = match reuse {
@@ -216,6 +242,7 @@ fn block_sweep() {
                     [m, k, n],
                     BlockStream::Fixed(block),
                     reuse,
+                    fidelity,
                     &format!("{shape} B {format} best {block:?} {reuse:?}"),
                 );
                 check(
@@ -225,6 +252,7 @@ fn block_sweep() {
                     [m, k, n],
                     BlockStream::Auto,
                     Reuse::Off,
+                    fidelity,
                     &format!("{shape} B {format} Auto"),
                 );
                 for (what, us) in [("auto", auto_us), ("best", best_us)] {
@@ -310,7 +338,7 @@ fn block_confirm() {
                 }
             };
             let q = s
-                .block_question_of((&a, false), (&bt, false), Fidelity::HiFi4)
+                .block_question_of(&a, &bt, Fidelity::HiFi4)
                 .unwrap()
                 .expect("a blocked product");
             let Some(auto) = tensor::block_stream_candidates(&q, None)
@@ -336,6 +364,7 @@ fn block_confirm() {
                     [m, k, n],
                     BlockStream::Fixed(block),
                     reuse,
+                    Fidelity::HiFi4,
                     &format!("{shape} B {format} {block:?} {reuse:?}"),
                 );
             }
@@ -343,16 +372,7 @@ fn block_confirm() {
             for _ in 0..rounds {
                 for (i, &(block, reuse)) in runs.iter().enumerate() {
                     let us = s
-                        .time_product(
-                            (&a, false),
-                            (&bt, false),
-                            SrcRoute::Tf32FromFp32,
-                            Fidelity::HiFi4,
-                            BUDGET * 400,
-                            BlockStream::Fixed(block),
-                            reuse,
-                            1,
-                        )
+                        .time_product(Product::new(&a, &bt, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4)), BUDGET * 400, BlockStream::Fixed(block), reuse, 1)
                         .unwrap_or_else(|e| panic!("{shape} {format} {block:?}: {e}"));
                     times[i].push(flops / us / 1e6);
                 }
@@ -429,7 +449,7 @@ fn block_measured() {
                     }
                 };
                 let q = s
-                    .block_question_of((&a, false), (&bt, false), Fidelity::HiFi4)
+                    .block_question_of(&a, &bt, Fidelity::HiFi4)
                     .unwrap()
                     .expect("a blocked product");
                 let Some(auto) = tensor::block_stream_candidates(&q, None).first().map(|c| c.block)
@@ -451,7 +471,7 @@ fn block_measured() {
                 let start = std::time::Instant::now();
                 s.begin_trace().unwrap();
                 let c = s
-                    .matmul_dram(&a, false, &bt, false, SrcRoute::Tf32FromFp32, Fidelity::HiFi4, BUDGET * 400)
+                    .matmul_dram(&a, &bt, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET * 400)
                     .unwrap();
                 let id = s.end_trace().unwrap();
                 s.sync().unwrap();
@@ -469,6 +489,7 @@ fn block_measured() {
                     [m, k, n],
                     BlockStream::Fixed(choice.block),
                     choice.reuse,
+                    Fidelity::HiFi4,
                     &format!("{shape} B {format} measured {choice:?}"),
                 );
                 let runs = [(choice.block, choice.reuse), (auto, Reuse::Off)];
@@ -476,16 +497,7 @@ fn block_measured() {
                 for _ in 0..rounds {
                     for (i, &(block, reuse)) in runs.iter().enumerate() {
                         let us = s
-                            .time_product(
-                                (&a, false),
-                                (&bt, false),
-                                SrcRoute::Tf32FromFp32,
-                                Fidelity::HiFi4,
-                                BUDGET * 400,
-                                BlockStream::Fixed(block),
-                                reuse,
-                                1,
-                            )
+                            .time_product(Product::new(&a, &bt, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4)), BUDGET * 400, BlockStream::Fixed(block), reuse, 1)
                             .unwrap();
                         times[i].push(flops / us / 1e6);
                     }

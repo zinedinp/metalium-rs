@@ -1,4 +1,4 @@
-//! T4 step 3 of `docs/plans/tensor-parallelism.md`, dual-chip simulator: the tensor-parallel
+//! Tensor parallelism (`docs/guide/multi-card.md`), dual-chip simulator: the tensor-parallel
 //! engine (`burn_tt::tp::TpEngine`) op by op, driven through its `Engine` methods as the Burn
 //! server drives them.
 //!
@@ -20,12 +20,12 @@
 //!   yet to read, and the consumer's result is wrong.
 //!
 //! * element-wise chains (main's G2.1/G2.2 graphs, one op of an interned `sfpu::chain` kind, as
-//!   burn-fusion's `dag` fuser sends them through `Engine::eltwise_op`): over two or three
+//!   burn-fusion's `dag` fuser sends them through `EltwiseOps::eltwise_op`): over two or three
 //!   operands split alike they run on each card's columns with no exchange, one card's bit for
 //!   bit; a chain with a row sum gathers its operands first. **Negative control:** a split operand
 //!   beside a replicated one is gathered (the engine before the merge gathered every chain).
 //!
-//! * attention by head (T4 v2 part 2): a layer whose `qkv` is dealt by heads and whose KV cache
+//! * attention by head: a layer whose `qkv` is dealt by heads and whose KV cache
 //!   is placed by heads (`place_heads`, half its columns a card) runs RoPE, the cache's writes
 //!   and decode attention on each card's heads, eager and traced, multi-head, grouped-query and
 //!   an odd count of key/value heads, every output bit for bit one card's, gathering only the
@@ -35,7 +35,7 @@
 //!   other op, a chunk's rows a card read by any other op, and a head not whole tiles are refused
 //!   by name.
 //!
-//! * the greedy pick on a row held split (T4 item 11, a tied head's logits): each card's argmax
+//! * the greedy pick on a row held split (a tied head's logits): each card's argmax
 //!   of its columns as one partial, one small exchange, the choice over both on both cards: the
 //!   single card's id bit for bit over crafted rows (ties across and within the halves, NaN in
 //!   either, both or a whole half, `-0`/`+0`, infinities, all `-inf`, ragged, a tile row of rows,
@@ -49,33 +49,47 @@
 //!   the fix (a capture's start joined it eagerly, the capture holding no join) it failed from its
 //!   first round.
 //!
-//! * the step's meter (T4 item 12): the decode step's trace holds the exchanges the model's
+//! * the step's meter: the decode step's trace holds the exchanges the model's
 //!   dimensions predict (two a layer, the Megatron layout's partials), each labelled by what made
 //!   the result, each sender's entries moving its tensors' bytes, each sender's `SENT` advancing by
 //!   the records' transfers over a replay; with `tp::probe_no_exchanges`, the step replays with
 //!   every gather but the pick's the exchange op alone (nothing else sent, the logits no longer the
 //!   real run's), and the probe off again, the real run's bit for bit (**positive control**).
 //!
-//! * one product per projection a card (T4 item 13a): a card holds a fused weight's shares as one
+//! * one product per projection a card: a card holds a fused weight's shares as one
 //!   weight, and card 0 runs as many ops for a product over it as for the weight replicated, its
 //!   replays one card's and the host's bit for bit. **Negative control**
 //!   (`tp::probe_parts_one_tile_off`): a card's second part one tile column off changes the product.
 //!
-//! * the Megatron layout (T4 item 14, the only layout since 2026-11-30: v1's gathers at the
+//! * the Megatron layout (the only layout: gathers at the
 //!   product and the columns layout are retired): row-parallel products bit for bit the one-card
 //!   oracle (`TT_ROW_PARALLEL=halves`) and the host's, and Burn's Llama on two cards bit for bit
 //!   the oracle on ttsim's one-chip engine. **Negative controls:** a `K` half one tile off, card
 //!   1's rows doubled.
+//!
+//! * planned L1 residency on a mesh capture (`docs/guide/l1-residency.md`): each card plans
+//!   its own capture, and a plan pass, its planned capture and the one applying the kept plan
+//!   replay the host's product bit for bit, what the exchanges move kept in GDDR. **Negative
+//!   control:** card 0's plan with its resident tensors at one offset replays wrong bits.
+//!
+//! * an op one card refuses (its GDDR full at every room up to what the op needs) keeps nothing on
+//!   either, and leaves its operands as they were. **Control:** before the engine freed the other
+//!   card's result, card 0 kept one for each element-wise op card 1 refused.
 //!
 //! The performance contract's BF16 results cannot run here (ttsim packs no BF16): its gate is
 //! silicon's (`silicon_tp_decode`). A BF16 cache by heads is gated here with BF16 rows uploaded.
 
 #![cfg(not(feature = "silicon"))]
 
+use burn_tt::engine::{
+    AttentionOps, BufferOps, CaptureOps, EltwiseOps, MatmulOps, PlacementOps, ProbeOps, ReduceOps,
+    ReplayOps, RoundedOps, RowOps, RowWriteOps, TopKOps,
+};
 use burn_tt::tp::TpEngine;
-use burn_tt::{BufferId, Engine, InputPayload, OutputKind, OutputPayload};
+use burn_tt::{BufferId, EngineTrace, InputPayload, OutputKind, OutputPayload};
 use tensix_isa::eth::Ethernet;
 use tt_device::Device;
+use tt_kernels::index::Repeats;
 use tt_kernels::link::Link;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::mesh::Mesh;
@@ -238,7 +252,7 @@ fn a_corrupted_half_changes_the_product_in_every_stored_format() {
     });
 }
 
-/// v2's first part (`docs/plans/tensor-parallelism.md` T4 step 7): `silu(gate) * up` on a split
+/// `silu(gate) * up` on a split
 /// `gate|up` product runs on each card's columns and stays split, so the chain gathers
 /// `silu * up`'s columns once (the next product's `A`), never `gate|up`'s; every result bit for
 /// bit one card's, eager and traced. A block not split alike (one tile column off) runs whole: gathered first, still bit for bit.
@@ -355,7 +369,7 @@ fn silu_times_up_on_alike_splits_stays_split() {
 }
 
 /// burn-fusion's element-wise graphs (`burn_tt::fusion::dag`) reach the engine as one op of an
-/// interned chain kind (`tt_kernels::sfpu::chain`) over whole buffers (`Engine::eltwise_op`).
+/// interned chain kind (`tt_kernels::sfpu::chain`) over whole buffers (`EltwiseOps::eltwise_op`).
 #[test]
 fn element_wise_chains_on_alike_splits_stay_split() {
     use tt_kernels::kind;
@@ -587,6 +601,149 @@ fn traced_split_products_replay_as_fresh_runs() {
     });
 }
 
+/// Planned L1 residency on a mesh capture (`docs/guide/l1-residency.md`): each card plans its
+/// own capture (a plan pass, then a capture applying it, then one applying the plan kept under its
+/// key), and the tensors the exchange moves stay in GDDR, where the E1s read and write them
+/// (`residency::Reason::Agent`): a column-split product, element-wise ops on its result, a
+/// row-parallel product (one exchange of its partials) and a scale, three times over, each replay
+/// the host's product bit for bit. The exchanges move the engine's gather reserve, which a plan
+/// pass that grew it and the capture after it both see outside the capture; a capture's own tensor
+/// an exchange moves is kept in GDDR (`residency::tests::tensors_an_agent_moves_stay_in_gddr`).
+/// Before the reserve was left out of the capture's log, the planned capture found op 0 moving
+/// other tensors than its plan pass, queued nothing more, and its first exchange never sent.
+/// **Control:** card 0's plan with every resident tensor at one offset
+/// (`Session::probe_mutate_plan`) replays wrong bits.
+#[test]
+fn a_planned_mesh_capture_keeps_what_the_exchanges_move_in_gddr() {
+    use tt_kernels::kind;
+    use tt_kernels::residency::{Place, Reason};
+    with_engine(12, 1024, |e| {
+        e.set_residency(tt_kernels::session::RESIDENCY_REGION)
+            .unwrap();
+        let (m, k0, k, n, unit) = (1, 64, 256, 96, 64);
+        let (wc, w) = (integers(71, k0 * k), integers(72, k * n));
+        let x = e.upload(&integers(70, m * k0), m, k0).unwrap();
+        let c = e.upload(&wc, k0, k).unwrap();
+        e.place_split(c, 1, &[(k, unit)]).unwrap();
+        let b = e.upload(&w, k, n).unwrap();
+        e.place_split(b, 0, &[(k, unit)]).unwrap();
+        // Three times over, so the first passes' exchanged buffers are freed inside the capture (a
+        // freed destination waits two exchanges, `a_freed_destination_waits_two_exchanges`), as a
+        // model's are: the last pass's result is the output.
+        let graph = |e: &mut E<'_>| -> BufferId {
+            let mut last: Option<BufferId> = None;
+            for _ in 0..3 {
+                let (y, _) = e.matmul_dram(x, false, c, false).unwrap();
+                // `h` is still to be read when `h2` is written: 1.5 y.
+                let (h, _) = e.eltwise(kind::MUL_SCALAR, 0.5, y, None).unwrap();
+                let (h2, _) = e.eltwise(kind::MUL_SCALAR, 2.0, h, None).unwrap();
+                let (h3, _) = e.eltwise(kind::ADD, 0.0, h2, Some(h)).unwrap();
+                let before = e.exchanges();
+                let (z, _) = e.matmul_dram(h3, false, b, false).unwrap();
+                assert_eq!(e.exchanges() - before, 1, "one exchange, the partials'");
+                let (o, _) = e.eltwise(kind::MUL_SCALAR, 0.25, z, None).unwrap();
+                for id in [y, h, h2, h3, z].into_iter().chain(last) {
+                    e.free(id);
+                }
+                last = Some(o);
+            }
+            last.expect("three passes")
+        };
+        let check = |e: &mut E<'_>, trace: EngineTrace, o: BufferId, what: &str| {
+            for round in 0..3u64 {
+                let a = integers(80 + round, m * k0);
+                let run = e
+                    .run_generic_trace(
+                        trace,
+                        &[(x, InputPayload::F32(a.clone()))],
+                        &[(o, OutputKind::F32)],
+                    )
+                    .unwrap();
+                let y: Vec<f32> = host_matmul(&a, &wc, m, k0, k)
+                    .iter()
+                    .map(|v| v * 1.5)
+                    .collect();
+                let want: Vec<f32> = host_matmul(&y, &w, m, k, n)
+                    .iter()
+                    .map(|v| v * 0.25)
+                    .collect();
+                let Some(OutputPayload::F32(got)) = run.outputs.into_iter().next() else {
+                    panic!("an F32 output");
+                };
+                assert_eq!(bits(&got), bits(&want), "{what}, round {round}");
+            }
+        };
+
+        e.begin_trace_planning().unwrap();
+        let o = graph(e);
+        let pass = e.end_trace().unwrap();
+        assert!(e.has_pending_plan().unwrap(), "a card planned its capture");
+        let applied = e
+            .mesh()
+            .card(0)
+            .probe_last_plan()
+            .expect("card 0 planned its capture");
+        let (g, p) = (&applied.graph, &applied.plan);
+        // What the exchanges move is the engine's gather reserve, allocated outside the
+        // capture (`Session::empty_outside_pool`), or else marked and kept in GDDR.
+        for t in (0..g.tensors.len()).filter(|&t| g.tensors[t].agent) {
+            assert_eq!(p.place[t], Place::Gddr(Reason::Agent), "tensor {t}");
+            assert!(!p.dropped.contains(&t), "tensor {t}'s writes kept");
+        }
+        assert!(p.resident().count() > 0, "something else is resident");
+        // Control: card 0's plan with every resident tensor at one offset, each written onto
+        // others still to be read.
+        assert!(e.mesh().card(0).probe_mutate_plan(|g, plan| {
+            for place in plan.place.iter_mut() {
+                if let Place::Resident { offset, .. } = place {
+                    *offset = 0;
+                }
+            }
+            assert!(plan.check(g).is_err(), "the check took the overlaps");
+        }));
+        e.release_trace(pass);
+        e.free(o);
+        assert!(
+            e.begin_trace_planned(0x0c0).unwrap(),
+            "the mutated plan applied"
+        );
+        let o = graph(e);
+        let bad = e.end_trace().unwrap();
+        let caught =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(e, bad, o, "mutated")));
+        assert!(
+            caught.is_err(),
+            "control: resident tensors written onto each other changed nothing"
+        );
+        e.release_trace(bad);
+        e.free(o);
+
+        e.begin_trace_planning().unwrap();
+        let o = graph(e);
+        let pass = e.end_trace().unwrap();
+        assert!(e.has_pending_plan().unwrap());
+        e.release_trace(pass);
+        e.free(o);
+
+        let key = 0x0c1;
+        assert!(e.begin_trace_planned(key).unwrap(), "the plan applied");
+        let o = graph(e);
+        let planned = e.end_trace().unwrap();
+        check(e, planned, o, "planned");
+        e.release_trace(planned);
+        e.free(o);
+
+        assert!(e.begin_trace_cached(key).unwrap(), "the plan kept");
+        let o = graph(e);
+        let cached = e.end_trace().unwrap();
+        check(e, cached, o, "cached");
+        e.release_trace(cached);
+        for id in [o, x, c, b] {
+            e.free(id);
+        }
+    });
+}
+
 /// A capture that reads another trace's split result whole (a sampler's choice over a decode
 /// step's logits, `crates/tt-serve`): the join is recorded in it and replayed with it, so each of
 /// its replays reads the other trace's last replay's columns from both cards. **Negative
@@ -682,15 +839,7 @@ fn consumer_reads_intact(e: &mut E<'_>) -> bool {
     let la = s.upload(&fractions(53, 16384), 1, 16384).unwrap();
     let lb = s.upload(&fractions(54, 16384 * 384), 16384, 384).unwrap();
     let long = s
-        .matmul_dram(
-            &la,
-            false,
-            &lb,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            1 << 40,
-        )
+        .matmul_dram(&la, &lb, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
         .unwrap();
     // The consumer (`y1 + 0`), then the gather freed and the next one made.
     let (c1, _) = e
@@ -734,7 +883,7 @@ fn a_freed_destination_waits_two_exchanges() {
     );
 }
 
-// ---- v2 part 2: attention by head (`docs/plans/tensor-parallelism.md` T4 item 9) ----
+// ---- attention by head (`docs/guide/multi-card.md`) ----
 
 use burn_tt::BlockArg;
 use tt_kernels::attention::{Item, Placement};
@@ -912,10 +1061,22 @@ fn decode(e: &mut E<'_>, a: Attn, l: &mut Layer, i: &Inputs, in_place: bool) -> 
         )
         .unwrap();
     if in_place {
-        e.scatter_rows_into(l.cache[0], i.rows, whole(k, [1, kvw]), true)
-            .unwrap();
-        e.scatter_rows_into(l.cache[1], i.rows, block(qw + kvw, kvw), true)
-            .unwrap();
+        e.scatter_rows_into(
+            l.cache[0],
+            i.rows,
+            whole(k, [1, kvw]),
+            true,
+            Repeats::LastWins,
+        )
+        .unwrap();
+        e.scatter_rows_into(
+            l.cache[1],
+            i.rows,
+            block(qw + kvw, kvw),
+            true,
+            Repeats::LastWins,
+        )
+        .unwrap();
     } else {
         let mv = BlockMove {
             from: [0, qw + kvw],
@@ -1079,7 +1240,7 @@ fn decode_by_head_matches(e: &mut E<'_>, a: Attn) -> bool {
     same
 }
 
-/// Attention by head (T4 v2 part 2), decode: the cache placed by heads, RoPE, the cache's writes
+/// Attention by head, decode: the cache placed by heads, RoPE, the cache's writes
 /// and one-op attention on each card's heads; multi-head, grouped-query and an odd count of
 /// key/value heads; eager and traced; every output bit for bit one card's. **Negative control**
 /// (`tp::probe_heads_at_part_start`, every card's heads rebased to its part's first column):
@@ -1226,7 +1387,7 @@ fn chunk_by_head_matches(e: &mut E<'_>, a: Attn) -> bool {
     same
 }
 
-/// Attention by head (T4 v2 part 2), a prompt chunk: its batched products run every item on both
+/// Attention by head, a prompt chunk: its batched products run every item on both
 /// cards (an item whose cache block is the other card's pointed at this card's part, its rows
 /// garbage here), the scores and probabilities held as each card's rows (never gathered), the
 /// context's copy a column split again; then decode steps; multi-head, grouped-query and an odd
@@ -1314,6 +1475,7 @@ fn a_cache_by_heads_is_read_by_its_ops_alone() {
                 tt_kernels::sfpu::reduce::ReduceOp::Sum,
                 tt_kernels::sfpu::reduce::Axis::Rows,
                 None,
+                false,
             ),
             "a reduction over a chunk's rows a card",
             "rows of attention by head",
@@ -1462,8 +1624,14 @@ fn a_bf16_cache_by_heads_is_one_cards_bit_for_bit() {
             for side in &mut sides {
                 if p == 1 {
                     for (c, v) in side.iter().zip(kv) {
-                        e.scatter_rows_into(*c, i.rows, whole(v, [1, kvw]), true)
-                            .unwrap();
+                        e.scatter_rows_into(
+                            *c,
+                            i.rows,
+                            whole(v, [1, kvw]),
+                            true,
+                            Repeats::LastWins,
+                        )
+                        .unwrap();
                     }
                 } else {
                     for (c, v) in side.iter_mut().zip(kv) {
@@ -1920,7 +2088,7 @@ fn the_models_route_by_head_controls_bite() {
     }
 }
 
-// The step's meter (`docs/plans/tensor-parallelism.md` T4 item 12): the decode step's exchanges
+// The step's meter (`docs/guide/multi-card.md`): the decode step's exchanges
 // recorded by what made each gathered result, numbered as each sender sends them, with their
 // bytes; and the step's compute alone, every exchange but the pick's taken out in place.
 
@@ -1938,7 +2106,7 @@ fn metered_step(meters: &[burn_tt::tp::TraceMeter]) -> (u32, tt_kernels::mesh::M
     (step[0].replays, step[0].last.clone())
 }
 
-/// The meter over the model's own route (T4 item 12 (b)): the decode step's trace holds the
+/// The meter over the model's own route: the decode step's trace holds the
 /// exchanges TINY's dimensions predict in the Megatron layout ([`predicted_megatron`]), in
 /// order, each labelled by what made the result, each sender's entries moving exactly its
 /// tensors' tile bytes, and each sender's `SENT` advancing over a replay by exactly the records'
@@ -1983,7 +2151,7 @@ fn the_step_meter_records_each_exchange_by_what_made_it() {
     }
 }
 
-/// The step's compute alone (T4 item 12 (a)): with `probe_no_exchanges`, the decode step's
+/// The step's compute alone: with `probe_no_exchanges`, the decode step's
 /// trace captures every gather (the pick's would stay; this route has none) as the exchange op
 /// alone; it replays (no hang), neither sender sends anything, and its logits are no longer the
 /// real run's (the exchanges were really taken out). **Positive control:** the probe off again,
@@ -2029,7 +2197,7 @@ fn the_no_exchange_probe_replays_the_step_without_its_transfers() {
 }
 
 /// Card 0's ops in trace `t`: each op's first list's name and the units it ran on.
-fn card0_ops(e: &mut E<'_>, t: u64) -> Vec<(&'static str, usize)> {
+fn card0_ops(e: &mut E<'_>, t: EngineTrace) -> Vec<(&'static str, usize)> {
     e.trace_ops(t)
         .unwrap()
         .iter()
@@ -2042,7 +2210,7 @@ fn card0_ops(e: &mut E<'_>, t: u64) -> Vec<(&'static str, usize)> {
         .collect()
 }
 
-/// T4 item 13a: a card holds a fused weight's shares (`[q_c | k_c | v_c]`) as one weight and runs
+/// A card holds a fused weight's shares (`[q_c | k_c | v_c]`) as one weight and runs
 /// **one product per projection**, as one card does, each output column written where it lies in
 /// the whole-width result (`Session::matmul_dram_into_runs`). In a trace, card 0 runs as many ops
 /// for the product over the dealt weight (three segments, two, a ragged last one, segments dealt
@@ -2137,7 +2305,7 @@ fn a_fused_weights_card_runs_one_product() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The Megatron layout (`docs/plans/tensor-parallelism.md` T4 item 14): a row-parallel weight
+// The Megatron layout (`docs/guide/multi-card.md`): a row-parallel weight
 // (`place_split` along `dim` 0) dealt by its `K` rows, each card its half's F32 partial, one
 // exchange of the partials, the halves added on both cards, card 0's first, rounded once. Gated
 // bit for bit against the one-card oracle (`Session::matmul_dram_halves_as`, what
@@ -2239,15 +2407,7 @@ fn one_chain(e: &mut E<'_>, a: &[f32], m: usize, k: usize, w: &[f32], n: usize) 
     let s = e.mesh().card(0);
     let (ta, tw) = (s.upload(a, m, k).unwrap(), s.upload(w, k, n).unwrap());
     let c = s
-        .matmul_dram(
-            &ta,
-            false,
-            &tw,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            1 << 40,
-        )
+        .matmul_dram(&ta, &tw, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
         .unwrap();
     let got = s.download_bits(&c).unwrap();
     for t in [ta, tw, c] {
@@ -2328,15 +2488,7 @@ fn row_parallel_products_are_the_one_card_oracle() {
                     let s = e.mesh().card(0);
                     let (t0, tc) = (s.upload(&a0, m, k0).unwrap(), s.upload(&wc, k0, k).unwrap());
                     let ty = s
-                        .matmul_dram(
-                            &t0,
-                            false,
-                            &tc,
-                            false,
-                            SrcRoute::Tf32FromFp32,
-                            Fidelity::HiFi4,
-                            1 << 40,
-                        )
+                        .matmul_dram(&t0, &tc, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
                         .unwrap();
                     let y_one = s.download(&ty).unwrap();
                     for t in [t0, tc, ty] {
@@ -2387,7 +2539,7 @@ fn row_parallel_controls_bite() {
         let swapped = product(e, xf, bf);
         burn_tt::tp::probe_halves_card1_first(false);
         assert_eq!(bits(&swapped), want, "two halves added card 1's first");
-        // The dense partials (one row: T4 item 15): read 16 bytes late, or each tile's rows taken
+        // The dense partials (one row): read 16 bytes late, or each tile's rows taken
         // from row 1, the product is not exact.
         assert!(
             tt_kernels::tensor::dense_slots(m, n).is_some(),
@@ -2436,15 +2588,7 @@ fn row_parallel_controls_bite() {
             s.upload(&w1, 64, 64).unwrap(),
         );
         let plain = s
-            .matmul_dram(
-                &t1,
-                false,
-                &tw,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
-                1 << 40,
-            )
+            .matmul_dram(&t1, &tw, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
             .unwrap();
         assert_eq!(bits(&got), s.download_bits(&plain).unwrap(), "one chain");
     });
@@ -2551,7 +2695,7 @@ fn traced_row_parallel_products_replay_as_fresh_runs() {
     });
 }
 
-// The model's own route in the Megatron layout (T4 item 14): Burn's Llama (TINY, F32) through
+// The model's own route in the Megatron layout: Burn's Llama (TINY, F32) through
 // `TracedGenerator`, two cards against one card's oracle. The oracle runs on ttsim's one-chip
 // engine (the engine `TT_ROW_PARALLEL=halves` changes on silicon's one card: `DramBuffers`), in a
 // fork of its own, its logits written to a file: the two-chip build serves the tensor-parallel
@@ -2600,7 +2744,7 @@ fn read_rows(name: &str, parent: u32) -> Vec<Vec<u32>> {
 
 /// A decode step's exchanges in the Megatron layout: two a layer, each card's F32 partial of `o`
 /// (`K` = the query heads' width) and of `down` (`K` = `ff`) in its dense form (a decode row's:
-/// `tensor::dense_slots` slots, T4 item 15), read by the halves' sum; nothing else (the context and
+/// `tensor::dense_slots` slots), read by the halves' sum; nothing else (the context and
 /// `silu * up` read where they lie; TINY's tied table runs whole).
 fn predicted_megatron() -> Vec<(String, u64)> {
     let c = &TINY;
@@ -2693,7 +2837,7 @@ fn the_models_megatron_route_is_the_one_card_oracles_bit_for_bit() {
     }
 }
 
-/// T4 item 16 (b): a row-parallel product's sum is held, and the residual's add takes the two
+/// A row-parallel product's sum is held, and the residual's add takes the two
 /// partials as they lie (`kind_sfpu::ADD_ADD`, `x + (p0 + p1)`; the other card's half put back
 /// in its rows first, merged into the add's op): bit for bit the one-card oracle's sum then its
 /// add (`x + s` and `s + x`), eager and in a trace replayed with new inputs, where the sum and the
@@ -2820,5 +2964,101 @@ fn a_held_sum_is_taken_by_the_residuals_add() {
             wrong, want,
             "card 0's half twice, and the add was the oracle's"
         );
+    });
+}
+
+/// Free bytes of each card, nothing queued.
+fn free_bytes(e: &mut E<'_>) -> [(u64, u64); 2] {
+    e.mesh().sync().unwrap();
+    [0, 1].map(|c| e.mesh().card(c).dram_free_bytes_by_channel().unwrap())
+}
+
+/// `op` with card `full`'s GDDR filled but for `room` slots a channel, from none until it fits: each
+/// refusal leaves both cards' free bytes as they were. How many times it was refused.
+fn refused_on_one_card(
+    e: &mut E<'_>,
+    full: usize,
+    what: &str,
+    op: impl Fn(&mut E<'_>) -> Result<Vec<BufferId>, burn_tt::TtError>,
+) -> u32 {
+    use tensix_isa::dm::TILE_SLOT;
+    use tt_kernels::tensor::{Elem, TensorError};
+    // What the engine and the sessions keep is made by a run that fits.
+    for id in op(e).unwrap_or_else(|x| panic!("{what}: {x}")) {
+        e.free(id);
+    }
+    let before = free_bytes(e);
+    for room in 0..64 {
+        let (channel, all) = before[full];
+        let channels = all / channel;
+        let mut left = channel / TILE_SLOT - room;
+        let mut filler = Vec::new();
+        let mut run = left;
+        while left > 0 {
+            let card = e.mesh().card(full);
+            match card.empty(32 * (run * channels) as usize, 32, Elem::F32) {
+                Ok(t) => {
+                    filler.push(t);
+                    left -= run;
+                    run = left;
+                }
+                Err(TensorError::OutOfMemory { largest, .. }) => run = largest / TILE_SLOT,
+                Err(x) => panic!("filling card {full}: {x}"),
+            }
+        }
+        let made = op(e);
+        for t in filler {
+            e.mesh().card(full).free(t).unwrap();
+        }
+        let fits = made.is_ok();
+        for id in made.into_iter().flatten() {
+            e.free(id);
+        }
+        assert_eq!(
+            free_bytes(e),
+            before,
+            "{what}, card {full} with {room} slots a channel: bytes kept"
+        );
+        if fits {
+            return room as u32;
+        }
+    }
+    panic!("{what}: 64 slots a channel did not fit it");
+}
+
+#[test]
+fn an_op_one_card_refuses_keeps_nothing_on_either() {
+    with_engine(12, 64, |e| {
+        let (k, n) = (256usize, 1024usize);
+        let x = e.upload(&fractions(1, 32 * n), 32, n).unwrap();
+        let a = e.upload(&fractions(2, k), 1, k).unwrap();
+        let w = e.upload(&fractions(3, k * n), k, n).unwrap();
+        for full in [0, 1] {
+            let sum = refused_on_one_card(e, full, "a sum", |e| {
+                let (y, _) = e.eltwise(tt_kernels::kind::ADD, 0.0, x, Some(x))?;
+                Ok(vec![y])
+            });
+            let product = refused_on_one_card(e, full, "a product", |e| {
+                Ok(vec![e.matmul_dram(a, false, w, false)?.0])
+            });
+            println!("card {full}: a sum refused {sum} times, a product {product}");
+            assert!(sum > 0 && product > 0, "nothing was refused");
+        }
+        // A weight whose split one card refuses is still the weight.
+        let want = bits(&e.download(w).unwrap());
+        let before = free_bytes(e);
+        let slots = |b: (u64, u64)| (b.1 / tensix_isa::dm::TILE_SLOT) as usize;
+        for dim in [0, 1] {
+            let segments = [[(k, 32)], [(n, 32)]][dim];
+            let full =
+                e.mesh()
+                    .card(1)
+                    .empty(32 * slots(before[1]), 32, tt_kernels::tensor::Elem::F32);
+            let split = e.place_split(w, dim, &segments);
+            e.mesh().card(1).free(full.unwrap()).unwrap();
+            assert!(split.is_err(), "dimension {dim}: card 1 had no room");
+            assert_eq!(free_bytes(e), before, "dimension {dim}: bytes kept or lost");
+            assert_eq!(bits(&e.download(w).unwrap()), want, "dimension {dim}");
+        }
     });
 }

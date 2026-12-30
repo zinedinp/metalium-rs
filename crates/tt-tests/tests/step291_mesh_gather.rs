@@ -1,4 +1,4 @@
-//! T2 and T3 of `docs/plans/tensor-parallelism.md`, dual-chip simulator: a
+//! A mesh (`docs/guide/multi-card.md`), dual-chip simulator: a
 //! session on each card ([`tt_kernels::mesh::Mesh`]) and the exchange that
 //! joins an `N`-split product, driven by the cards (a `CREDIT` rings the
 //! sending E1, the receiving E1 signals a credit word a `WAIT_CREDIT` waits
@@ -119,7 +119,7 @@ fn bits(v: &[f32]) -> Vec<u32> {
 }
 
 fn product(s: &mut S<'_>, a: &DramTensor, b: &DramTensor) -> DramTensor {
-    s.matmul_dram(a, false, b, false, ROUTE, Fidelity::HiFi4, BUDGET * 40)
+    s.matmul_dram(a, b, (ROUTE, Fidelity::HiFi4), BUDGET * 40)
         .unwrap()
 }
 
@@ -304,9 +304,27 @@ fn a_withheld_half_is_reported_not_hung() {
         mesh.sync().unwrap();
         mesh.park_receiver(1).unwrap();
         let got = mesh.exchange([&own[0], &own[1]]).unwrap();
+        let err = mesh
+            .card(1)
+            .sync()
+            .expect_err("card 1 waited for nothing and said nothing");
+        // The time-out names what it waited for: the exchange's credit wait on ARRIVED.
+        let why = err.to_string();
+        eprintln!("{why}");
+        let diagnosis = mesh.diagnose();
+        eprintln!("{diagnosis}");
         assert!(
-            mesh.card(1).sync().is_err(),
-            "card 1 waited for nothing and said nothing"
+            why.contains("WAIT_CREDIT")
+                && why.contains(&format!("credit {}", tt_kernels::mesh::ARRIVED)),
+            "the time-out names its credit wait: {why}"
+        );
+        assert!(
+            diagnosis.contains("card 0's unit 0 BELL")
+                && diagnosis.contains("card 1's unit 0 BELL")
+                && diagnosis.contains("unit 0's queued lists [4 mesh exchange]")
+                && diagnosis.contains("link 0's receiver on card 1 (E1 at")
+                && diagnosis.contains("link 1's sender on card 1 (E1 at"),
+            "both cards' exchange state: {diagnosis}"
         );
         let _ = got;
     });
@@ -391,6 +409,57 @@ fn a_traced_chain_into_preallocated_buffers_replays() {
         assert!(mesh
             .exchange_into([&mine, &narrow], [&wide, &other])
             .is_err());
+    });
+}
+
+/// Exchanges of many transfers, past every slot of the links' windows (`queue::WINDOW`) several
+/// times over, one behind the other in a trace: each tensor arrives bit for bit, and the exchange
+/// after it sends what arrived.
+#[test]
+fn exchanges_past_a_links_window_arrive_bit_for_bit() {
+    use tt_kernels::tensor::Elem;
+    with_mesh(|mesh| {
+        // 640 KiB a card: eleven transfers of a 64-KiB slot.
+        let (rows, cols) = (160usize, 1024usize);
+        let x = [fractions(60, rows * cols), fractions(61, rows * cols)];
+        let mut bufs = Vec::new();
+        for (c, x) in x.iter().enumerate() {
+            let s = mesh.card(c);
+            let p = s.upload(x, rows, cols).unwrap();
+            let q = s.empty(rows, cols, Elem::F32).unwrap();
+            bufs.push([p, q]);
+        }
+        mesh.sync().unwrap();
+        mesh.begin_trace().unwrap();
+        for i in 0..3 {
+            let (from, to) = (i % 2, 1 - i % 2);
+            mesh.exchange_into(
+                [&bufs[0][from], &bufs[1][from]],
+                [&bufs[0][to], &bufs[1][to]],
+            )
+            .unwrap();
+        }
+        let trace = mesh.end_trace().unwrap();
+        // Each run leaves buffer 0 the card's own tensor again and buffer 1 the other card's.
+        mesh.replay(&trace).unwrap();
+        mesh.sync().unwrap();
+        for c in 0..2 {
+            for (i, t) in bufs[c].iter().enumerate() {
+                let got = mesh.card(c).download(t).unwrap();
+                let from = if i == 0 { c } else { 1 - c };
+                assert_eq!(bits(&got), bits(&x[from]), "card {c}, buffer {i}");
+            }
+        }
+        mesh.release(trace).unwrap();
+    });
+}
+
+/// The simulator's twin of `silicon_tp_gather::exchanges_are_read_as_they_land`: its NoC answers at
+/// once, so it holds the order of a window's transfers but not what they wait for.
+#[test]
+fn exchanges_are_read_as_they_land() {
+    with_mesh(|mesh| {
+        tt_tests::tp::exchanges_are_read_as_they_land(mesh, &[(1, 32), (32, 256), (128, 512)], 2);
     });
 }
 
@@ -692,7 +761,7 @@ fn each_card_runs_on_both_cards_in_card_order() {
     });
 }
 
-/// T4 step 2: an `N`-split product gathered into one whole-width tensor a card, each card's
+/// An `N`-split product gathered into one whole-width tensor a card, each card's
 /// half written into its column view (`Session::matmul_dram_into`) and the exchange sending that
 /// view into the same view on the other card (`Mesh::exchange_into` on views): no join op. Bit
 /// for bit the single card's product and the host's; a ragged split; the performance contract's
@@ -731,7 +800,7 @@ fn an_n_split_product_gathered_into_views_needs_no_join() {
     });
 }
 
-/// T4 step 2, as a decode step has it: a chain of split products, each gathered into views and
+/// As a decode step has it: a chain of split products, each gathered into views and
 /// read whole as the next product's `A`, in a mesh trace replayed with new inputs: every row the
 /// single card's chain, bit for bit.
 #[test]
@@ -795,4 +864,73 @@ fn a_traced_chain_of_gathers_keeps_its_barriers_with_a_card_behind() {
         unordered.is_err(),
         "the exchange's barriers pruned, and the chain still matched: the gate cannot see it"
     );
+}
+
+/// A mesh trace whose sender lists are streamed ([`Mesh::replay`], `link::QueueStream`; forced
+/// here through rings of 4 slots, since the simulator's captures are far smaller than the
+/// region): the chain of exchanges replays bit for bit, refilled at once and refilled slowly.
+/// Negative control: LIMIT never advanced past the first window, the replay fails by name
+/// (`MeshError::Stream`) and both cards' exchange waits are cancelled by their abort words, so
+/// each card's sync reports it rather than waiting out its deadline.
+#[test]
+fn a_streamed_trace_replays_and_a_stalled_stream_fails_by_name() {
+    use tt_kernels::link::StreamFault;
+    use tt_kernels::mesh::{probe_stream, MeshError};
+    const CHAIN: usize = 6;
+    const COLS: usize = 2048;
+    let run = |delay: u32| {
+        with_mesh(|mesh| {
+            let x = [fractions(60, COLS), fractions(61, COLS)];
+            let start: Vec<DramTensor> = (0..2)
+                .map(|c| mesh.card(c).upload(&x[c], 1, COLS).unwrap())
+                .collect();
+            mesh.sync().unwrap();
+            mesh.begin_trace().unwrap();
+            let mut cur = [start[0].clone(), start[1].clone()];
+            for _ in 0..CHAIN {
+                cur = mesh.exchange([&cur[0], &cur[1]]).unwrap();
+            }
+            let trace = mesh.end_trace().unwrap();
+            probe_stream(Some(4), None, delay);
+            for _ in 0..2 {
+                mesh.replay(&trace).unwrap();
+                mesh.sync().unwrap();
+            }
+            let stats = mesh.stream_stats();
+            eprintln!("delay {delay}: {stats:?}");
+            for (c, s) in stats.iter().enumerate() {
+                let s = s.expect("streamed");
+                assert!(s.entries > 4, "card {c}: {s:?}: more entries than slots");
+            }
+            for c in 0..2 {
+                let got = mesh.card(c).download(&cur[c]).unwrap();
+                assert_eq!(bits(&got), bits(&x[c]), "card {c}");
+            }
+            mesh.usable().unwrap();
+            probe_stream(Some(4), Some(StreamFault::NoAdvance), 0);
+            match mesh.replay(&trace) {
+                Err(MeshError::Stream { card, why }) => {
+                    eprintln!("stalled: card {card}: {why}");
+                    assert!(why.contains("sent nothing"), "{why}");
+                }
+                other => panic!("a stream that never advanced: {other:?}"),
+            }
+            for c in 0..2 {
+                assert!(
+                    mesh.card(c).sync().is_err(),
+                    "card {c}'s cancelled exchange said nothing"
+                );
+            }
+            probe_stream(None, None, 0);
+            // The senders stopped: a later replay is refused by name at once, not waited out, and
+            // who asks is told so.
+            assert!(matches!(mesh.usable(), Err(MeshError::Stopped { .. })));
+            match mesh.replay(&trace) {
+                Err(MeshError::Stopped { why }) => assert!(why.contains("sent nothing"), "{why}"),
+                other => panic!("a replay after a failed stream: {other:?}"),
+            }
+        })
+    };
+    run(0);
+    run(200_000);
 }

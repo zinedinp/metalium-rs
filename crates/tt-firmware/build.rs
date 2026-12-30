@@ -8,7 +8,7 @@
 //! Ethernet image uses `link_e1.x`.
 //! Per-binary link arguments are the only way to vary this within one crate.
 //!
-//! The mailbox base is a `--defsym` taken from `tt-isa` (a build-dependency), not
+//! The mailbox base is a `--defsym` taken from `tensix-isa` (a build-dependency), not
 //! a number in a link script: the host polls the same constant, so the two cannot
 //! drift. For the same reason the link scripts of B's mover (`link_b.x`) and of
 //! the three role images (`link_role_t{0,1,2}.x`) are written here, into
@@ -62,11 +62,16 @@ fn main() {
             tensix_isa::mailbox::role::BASE + t * tensix_isa::mailbox::role::STRIDE,
         );
     }
-    // The `.ttinsn` experiment image, linked as the T1 role image is
-    // (`docs/completed-plans/ttinsn-push-experiment.md`). Only when the feature is on: cargo
+    // The `.ttinsn` experiment image, at T1's default reset PC (`docs/guide/kernel-fusion.md`): it is
+    // larger than a role's slot and never loaded beside the mover. Only when the feature is on: cargo
     // refuses link arguments for a binary it is not building.
     if std::env::var_os("CARGO_FEATURE_TTINSN_EXPERIMENT").is_some() {
-        link("ttinsn_t1", "link_role_t1.x", tensix_isa::mailbox::MAILBOX_BASE);
+        link("ttinsn_t1", "link_t1.x", tensix_isa::mailbox::MAILBOX_BASE);
+    }
+    // As above: only when the feature that builds it is on.
+    if std::env::var_os("CARGO_FEATURE_PROFILE").is_some() {
+        link("counter_probe_b", "link_b.x", tensix_isa::mailbox::MAILBOX_BASE);
+        link("dm_b_probe", "link_b.x", tensix_isa::dm::MAILBOX_BASE);
     }
     for f in [
         "link.x",
@@ -82,6 +87,10 @@ fn main() {
 
 fn link(bin: &str, script: &str, mailbox: u64) {
     println!("cargo:rustc-link-arg-bin={bin}=-T{script}");
+    if script == "link_b.x" {
+        // Before `sections.x`'s: the jump at 0 is where RISCV B starts.
+        println!("cargo:rustc-link-arg-bin={bin}=--entry=_reset");
+    }
     println!("cargo:rustc-link-arg-bin={bin}=--defsym=__mailbox={mailbox:#x}");
 }
 
@@ -95,11 +104,16 @@ fn write_slot_scripts(out: &std::path::Path) {
          * B's entry point is hardwired to L1 offset 0 and it has no reset-PC\n \
          * override, so the image lives at 0 and may grow up to the first role\n \
          * slot (`tensix_isa::dm::IMAGE_MAX`): past it the link fails rather than\n \
-         * clobbering T0's role image. */\n\
+         * clobbering T0's role image. The ARC firmware writes a counter at\n \
+         * `tensix_isa::l1::ARC_COUNTER`, so the image starts with a jump over it. */\n\
          MEMORY\n{{\n  L1    (rwx) : ORIGIN = {:#010X}, LENGTH = {:#X}\n{LOCAL}\n}}\n\n\
-         INCLUDE sections.x\n",
+         SECTIONS\n{{\n  .reset : {{ KEEP(*(.text.reset)) }} > L1\n}}\n\n\
+         INCLUDE sections.x\n\n\
+         ASSERT(_reset == {:#X} && _start >= {:#X}, \"B's code lies in the ARC's counter\")\n",
         dm::IMAGE_BASE,
-        dm::IMAGE_MAX
+        dm::IMAGE_MAX,
+        dm::IMAGE_BASE,
+        tensix_isa::l1::ARC_COUNTER.end,
     );
     std::fs::write(out.join("link_b.x"), b).expect("write link_b.x");
     for (t, base) in roles::BASE.iter().enumerate() {

@@ -11,7 +11,7 @@
 //! others enqueued nothing for it, and the same pair, repeated with fresh operands, is right
 //! every time.
 //!
-//! A capture keeps the rule (`docs/completed-plans/replay-fixed-cost.md` P1): a captured op's barrier
+//! A capture keeps the rule (`docs/guide/traced-execution.md`, "Barriers"): a captured op's barrier
 //! counts the units it ran on, a unit that sat ops out waits (a wait-only `BARRIER` in its
 //! stream) before its next op and at the trace's end, and a replay adds the arrivals the
 //! capture counted. Held to the host's products on fresh operands at every replay, with ops
@@ -83,16 +83,8 @@ fn host_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
 }
 
 fn mm<T: tt_device::Transport>(s: &mut Session<T>, a: &DramTensor, b: &DramTensor) -> DramTensor {
-    s.matmul_dram(
-        a,
-        false,
-        b,
-        false,
-        SrcRoute::Tf32FromFp32,
-        Fidelity::HiFi4,
-        BUDGET,
-    )
-    .unwrap()
+    s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
+        .unwrap()
 }
 
 #[test]

@@ -2,11 +2,16 @@
 //!
 //! Generated dispatch (`xtask/src/gen_burn.rs`) opens an [`enter`] guard
 //! for native and unsupported methods. Async methods enter when polled.
-//! Downloads and uploads (`server.rs`) are charged
+//! Downloads and uploads (`server/client/transfer.rs`) are charged
 //! to the innermost op running on the calling thread, and the tensor
 //! constructors (`tensor.rs`) say whether an op's result was made on the
 //! device or on the host. [`report`] is the process-wide table; [`with_report`]
 //! is one thread's, for a gate.
+//!
+//! The process-wide tables cost an op a lock and two clock reads, so they are kept only once asked
+//! for: from the first call of [`report`], [`report_reset`], [`server_report`],
+//! [`server_report_reset`] or `crate::traffic::device_time` on, or from the start under
+//! `TT_REPORT=1` and the profile mode. Read or reset one before the work to measure.
 //!
 //! `TT_REPORT=1` prints the table at exit. `TT_STRICT=1` (or [`set_strict`],
 //! or [`strictly`] for one thread's block)
@@ -18,9 +23,11 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Mutex, Once};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
+
+use crate::config::BurnTtConfig;
 
 /// One op's counts. `on_device` and `on_host` count calls by where their
 /// result was made; a call whose result is neither (a shape, a view of a
@@ -42,7 +49,7 @@ pub struct OpStat {
     pub uploads: u64,
     pub uploaded: u64,
     /// Bytes a host-staged matmul copied to the device and back: operands
-    /// that were not resident, per batch element (`ops.rs`'s batched path).
+    /// that were not resident, per batch element (`ops/matmul.rs`'s batched path).
     pub staged: u64,
     /// Calls dispatched through the explicit matrix elementwise route.
     pub matrix_eltwise: u64,
@@ -141,7 +148,31 @@ impl fmt::Display for Report {
     }
 }
 
-/// Every thread's counts.
+/// Whether the process-wide tables are kept; from the start under `TT_REPORT=1`, which also prints
+/// [`report`] at exit.
+static REPORTING: LazyLock<AtomicBool> = LazyLock::new(|| {
+    let on = BurnTtConfig::get().report;
+    if on {
+        extern "C" fn print() {
+            eprintln!("burn-tt report (TT_REPORT=1):\n{}", report());
+        }
+        // SAFETY: registers a plain `extern "C"` function with no arguments, as `atexit` requires.
+        unsafe { libc::atexit(print) };
+    }
+    AtomicBool::new(on)
+});
+
+/// Are the process-wide tables kept? What an op asks before it locks one or reads a clock.
+pub(crate) fn reporting() -> bool {
+    REPORTING.load(Ordering::Relaxed)
+}
+
+/// Keep the process-wide tables from now on.
+pub(crate) fn start_reporting() {
+    REPORTING.store(true, Ordering::Relaxed);
+}
+
+/// Every thread's counts, while [`reporting`].
 static GLOBAL: Mutex<Option<HashMap<&'static str, OpStat>>> = Mutex::new(None);
 
 struct Frame {
@@ -161,7 +192,7 @@ thread_local! {
     static STRICT_HERE: Cell<u32> = const { Cell::new(0) };
 }
 
-/// Apply `f` to `op`'s counts, on this thread's table and the global one.
+/// Apply `f` to `op`'s counts, on this thread's table and, while [`reporting`], the global one.
 fn bump(op: &'static str, hand_written: Option<bool>, f: impl Fn(&mut OpStat)) {
     let apply = |m: &mut HashMap<&'static str, OpStat>| {
         let s = m.entry(op).or_insert_with(|| OpStat {
@@ -174,12 +205,14 @@ fn bump(op: &'static str, hand_written: Option<bool>, f: impl Fn(&mut OpStat)) {
         f(s);
     };
     LOCAL.with(|l| apply(&mut l.borrow_mut()));
-    apply(
-        GLOBAL
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get_or_insert_with(HashMap::new),
-    );
+    if reporting() {
+        apply(
+            GLOBAL
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_or_insert_with(HashMap::new),
+        );
+    }
 }
 
 /// The op running on this thread, innermost first.
@@ -205,17 +238,6 @@ pub struct OpGuard {
 /// Enter op `op` (`hand_written`: `burn-tt` implements it; otherwise it is
 /// explicitly unsupported). Called by generated dispatch.
 pub fn enter(op: &'static str, hand_written: bool) -> OpGuard {
-    static AT_EXIT: Once = Once::new();
-    AT_EXIT.call_once(|| {
-        if std::env::var("TT_REPORT").is_ok_and(|v| v == "1") {
-            extern "C" fn print() {
-                eprintln!("burn-tt report (TT_REPORT=1):\n{}", report());
-            }
-            // SAFETY: registers a plain `extern "C"` function with no
-            // arguments, as `atexit` requires.
-            unsafe { libc::atexit(print) };
-        }
-    });
     STACK.with(|s| {
         s.borrow_mut().push(Frame {
             op,
@@ -305,12 +327,44 @@ impl Drop for PartGuard {
     }
 }
 
+thread_local! {
+    /// What every job queued on this thread is charged to while set ([`charge`]), whichever op
+    /// queues it.
+    static CHARGED: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+/// Charges every job queued on this thread to `name` until dropped, whichever ops queue them: a
+/// composed path run in place of one op (`"attention/partials composed"`), named as one row in the
+/// report, in a capture's records and in the profile instead of as its parts' ops. Calls and where
+/// results were made stay each op's.
+pub(crate) fn charge(name: &'static str) -> ChargeGuard {
+    ChargeGuard {
+        previous: CHARGED.with(|c| c.replace(Some(name))),
+    }
+}
+
+/// Restores the enclosing charge ([`charge`]) when dropped.
+#[must_use]
+pub(crate) struct ChargeGuard {
+    previous: Option<&'static str>,
+}
+
+impl Drop for ChargeGuard {
+    fn drop(&mut self) {
+        CHARGED.with(|c| c.set(self.previous));
+    }
+}
+
 /// A job is being queued on a server thread: charge it to the innermost op
 /// on this thread (or the part of it running, [`part`]), and return that name
 /// for [`served`]. A job queued outside every op (a trace's capture, a
 /// caller's own `burn-tt` API) is timed under [`OUTSIDE`] and counted in no
 /// op's row.
 pub(crate) fn queued() -> &'static str {
+    if let Some(name) = CHARGED.with(Cell::get) {
+        bump(name, Some(true), |s| s.jobs += 1);
+        return name;
+    }
     let charged = STACK.with(|s| s.borrow().last().map(|f| (f.part, f.op)));
     match charged {
         Some((Some(part), _)) => {
@@ -357,16 +411,19 @@ pub(crate) fn served(op: &'static str, time: Duration) {
 
 /// Server-thread time by the op that queued each job, most time first. It is
 /// process-wide and asynchronous: a job is counted once it has run, so wait for
-/// the device (a readback, `Backend::sync`) before reading it.
+/// the device (a readback, `Backend::sync`) before reading it. Counted from the first call on, if
+/// nothing asked before (the module's docs).
 pub fn server_report() -> Vec<ServerStat> {
+    start_reporting();
     let m = SERVER.lock().unwrap_or_else(|p| p.into_inner());
     let mut v: Vec<ServerStat> = m.iter().flat_map(|m| m.values().cloned()).collect();
     v.sort_by(|a, b| (b.time, a.op).cmp(&(a.time, b.op)));
     v
 }
 
-/// Forget the server-thread times counted so far.
+/// Forget the server-thread times counted so far, and count from here on.
 pub fn server_report_reset() {
+    start_reporting();
     *SERVER.lock().unwrap_or_else(|p| p.into_inner()) = None;
 }
 
@@ -399,8 +456,12 @@ pub(crate) fn uploaded(rows: usize, cols: usize) {
 }
 
 pub(crate) fn uploaded_width(rows: usize, cols: usize, width: usize) {
+    uploaded_bytes((rows * cols * width) as u64);
+}
+
+/// A tensor uploaded as `bytes` (a packed one's tiles).
+pub(crate) fn uploaded_bytes(bytes: u64) {
     let op = current().unwrap_or(OUTSIDE);
-    let bytes = (rows * cols * width) as u64;
     bump(op, None, |s| {
         s.uploads += 1;
         s.uploaded += bytes;
@@ -433,8 +494,10 @@ pub(crate) fn staged(mkn: [usize; 3]) {
     }
 }
 
-/// Everything every thread has done so far.
+/// Everything every thread has done since the first call, if nothing asked before (the module's
+/// docs).
 pub fn report() -> Report {
+    start_reporting();
     Report::from_map(
         GLOBAL
             .lock()
@@ -448,8 +511,9 @@ fn report_of_thread() -> Report {
 }
 
 /// Forget everything counted so far, on every thread's global table and on
-/// this thread's.
+/// this thread's, and count from here on.
 pub fn report_reset() {
+    start_reporting();
     *GLOBAL.lock().unwrap_or_else(|p| p.into_inner()) = None;
     LOCAL.with(|l| l.borrow_mut().clear());
 }
@@ -532,73 +596,21 @@ fn refuses() -> bool {
     (STRICT_HERE.with(Cell::get) > 0 || strict()) && HOST_OK.with(Cell::get) == 0
 }
 
-/// The process-wide strict state, with the same `u8` values the environment
-/// knob and [`set_strict`] have always used.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StrictState {
-    Unset = 0,
-    Off = 1,
-    On = 2,
-}
-
-impl StrictState {
-    fn from_stored(v: u8) -> Self {
-        match v {
-            0 => Self::Unset,
-            1 => Self::Off,
-            2 => Self::On,
-            // Every writer stores one of the three; keep the old `v == 2`
-            // reading for any other value.
-            _ => Self::Off,
-        }
-    }
-}
+static STRICT: LazyLock<AtomicBool> = LazyLock::new(|| AtomicBool::new(BurnTtConfig::get().strict));
 
 /// Turn strict mode on or off for the process (`TT_STRICT=1` sets it on).
 pub fn set_strict(on: bool) {
-    let state = if on {
-        StrictState::On
-    } else {
-        StrictState::Off
-    };
-    STRICT.store(state as u8, Ordering::Relaxed);
+    STRICT.store(on, Ordering::Relaxed);
 }
 
 /// Is strict mode on ([`set_strict`], or `TT_STRICT=1`)?
 pub fn strict() -> bool {
-    match StrictState::from_stored(STRICT.load(Ordering::Relaxed)) {
-        StrictState::Unset => {
-            let on = std::env::var("TT_STRICT").is_ok_and(|v| v == "1");
-            let state = if on {
-                StrictState::On
-            } else {
-                StrictState::Off
-            };
-            STRICT.store(state as u8, Ordering::Relaxed);
-            on
-        }
-        StrictState::On => true,
-        StrictState::Off => false,
-    }
+    STRICT.load(Ordering::Relaxed)
 }
-
-static STRICT: AtomicU8 = AtomicU8::new(StrictState::Unset as u8);
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn strict_stored_values_keep_the_env_contract() {
-        assert_eq!(StrictState::Unset as u8, 0);
-        assert_eq!(StrictState::Off as u8, 1);
-        assert_eq!(StrictState::On as u8, 2);
-        assert_eq!(StrictState::from_stored(0), StrictState::Unset);
-        assert_eq!(StrictState::from_stored(1), StrictState::Off);
-        assert_eq!(StrictState::from_stored(2), StrictState::On);
-        assert_eq!(StrictState::from_stored(u8::MAX), StrictState::Off);
-    }
 
     #[test]
     fn transfers_are_charged_to_the_innermost_op_and_results_to_their_op() {

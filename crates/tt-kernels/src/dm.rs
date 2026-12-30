@@ -7,131 +7,23 @@
 
 use std::time::{Duration, Instant};
 
-use tensix_isa::dataflow::{Channel, Endpoint};
-use tensix_isa::dm::{self, op, record, Descriptor, Entry, Mover, Transform};
-use tensix_isa::dram::{Dram, DramRange};
-use tensix_isa::mailbox::{offset, status};
+use tensix_isa::dm::{self, op, Descriptor, Mover, MoverError};
+use tensix_isa::dram::DramRange;
 use tensix_isa::noc::niu::Niu;
 use tensix_isa::noc::{NocCoord, NocId};
 use tt_device::core_control::CYCLES_PER_POLL;
-use tt_device::{Device, Transport, TransportError, Window};
+use tt_device::{Device, Transport, Window};
 
-/// Why a data-mover operation did not complete.
-#[derive(Debug)]
-pub enum DmError {
-    Transport(TransportError),
-    /// A descriptor the mover would refuse, refused here first, with its
-    /// `tensix_isa::dm::error` code.
-    Invalid(u32),
-    /// The mover refused the descriptor with this code.
-    Mover(u32),
-    /// Not finished within the deadline.
-    TimedOut {
-        seq: u32,
-        done: u32,
-    },
-    /// B did not reach its prologue.
-    NotStarted,
-    /// The write NoC asked for is one this mover's image does not have: only
-    /// NC writes on NoC #1 (`tensix_isa::dm::write_noc`); B writes on NoC #0.
-    WriteNoc {
-        mover: dm::Mover,
-        noc: WriteNoc,
-    },
-    /// Queued list `list` failed with this code (`tensix_isa::dm::QUEUE_ERROR`);
-    /// the queue has stopped.
-    Queued {
-        list: u32,
-        code: u32,
-    },
-    /// The mover's list ring (`ring` entries, `tensix_isa::dm::LIST_MAX`, and its
-    /// `tensix_isa::dm::QUEUE_LEN` slots) has no room for `need` more entries
-    /// unless list `held` finishes first, and `held` waits for the host
-    /// ([`DataMover::enqueue_held`]: a gate the host opens after queueing):
-    /// waiting would never end. Queue less, or open the gate
-    /// ([`DataMover::release_held`]) first.
-    RingFull {
-        need: u32,
-        ring: u32,
-        held: u32,
-    },
-}
+mod check;
+mod error;
+mod queue;
+mod stall;
+mod start;
 
-impl From<TransportError> for DmError {
-    fn from(e: TransportError) -> Self {
-        DmError::Transport(e)
-    }
-}
-
-impl std::fmt::Display for DmError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            DmError::Transport(e) => write!(f, "{e}"),
-            DmError::Invalid(c) => write!(
-                f,
-                "descriptor refused before submission (code {c}, {})",
-                tensix_isa::dm::error::name(*c)
-            ),
-            DmError::Mover(c) => write!(
-                f,
-                "the data mover refused the descriptor (code {c}, {})",
-                tensix_isa::dm::error::name(*c)
-            ),
-            DmError::TimedOut { seq, done } => {
-                write!(f, "descriptor {seq} did not finish (last finished: {done})")
-            }
-            DmError::NotStarted => write!(f, "RISCV B did not start the data mover"),
-            DmError::WriteNoc { mover, noc } => {
-                write!(f, "{:?} writes on NoC #0 only; {noc:?} is NC's", mover.core)
-            }
-            DmError::Queued { list, code } => {
-                write!(
-                    f,
-                    "queued list {list} failed (code {code}, {}); the queue has stopped",
-                    tensix_isa::dm::error::name(*code)
-                )
-            }
-            DmError::RingFull { need, ring, held } => write!(
-                f,
-                "the mover's {ring}-entry list ring has no room for {need} more entries until \
-                 list {held} finishes, and list {held} waits for the host (a gate not yet \
-                 opened): queue less, or open the gate first"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for DmError {}
-
-pub type Result<T> = std::result::Result<T, DmError>;
-
-/// Where a list of `n` entries fits in the queue's ring (`tensix_isa::dm::LIST`,
-/// `LIST_MAX` entries) beside the lists in flight, oldest first, the next
-/// free entry being `write_at`: after the newest, or wrapped to the start
-/// before the oldest. Never across the end: the mover reads a list as one run.
-fn ring_room(
-    in_flight: &std::collections::VecDeque<(u32, u32, u32)>,
-    write_at: u32,
-    n: u32,
-) -> Option<u32> {
-    let max = dm::LIST_MAX;
-    let Some(&(_, oldest, _)) = in_flight.front() else {
-        return Some(0);
-    };
-    if write_at > oldest {
-        if write_at + n <= max {
-            Some(write_at)
-        } else if n <= oldest {
-            Some(0)
-        } else {
-            None
-        }
-    } else if write_at + n <= oldest {
-        Some(write_at)
-    } else {
-        None
-    }
-}
+pub use check::{check_pair, check_program_restore, EthWrites, L1Writes};
+pub use error::{DmError, Result};
+pub use stall::{PeerQuestion, PEER_WATCH, PEER_WATCH_CYCLES};
+pub use start::FOUND_WORDS;
 
 /// What a mover's in-flight cap cost it ([`DataMover::throttle`]).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -171,90 +63,6 @@ impl From<Niu> for WriteNoc {
     }
 }
 
-/// What the host does about a list that reads or writes L1 outside the data arena
-/// (`tensix_isa::l1::DATA`): the mover's own regions, the images and the mailboxes are not a list's to name.
-/// Enforced unless `TT_CONTAIN` is `report` (print each violation and carry on, the survey that found
-/// the whole simulator suite names none) or `off`. Both modes' hosts; a list that was checked cannot
-/// aim a read at the mover's key, ring or image.
-#[derive(Copy, Clone, Eq, PartialEq)]
-enum Containment {
-    Off,
-    /// Print each violation to stderr (the survey of which lists name other regions).
-    Report,
-    Enforce,
-}
-
-fn containment() -> Containment {
-    use std::sync::OnceLock;
-    static MODE: OnceLock<Containment> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("TT_CONTAIN").as_deref() {
-        Ok("report") => Containment::Report,
-        Ok("off") => Containment::Off,
-        _ => Containment::Enforce,
-    })
-}
-
-/// A program-restore list's check ([`DataMover::enqueue_program_restore`]): on B, at most
-/// `dm::LIST_MAX` entries, each a plain `READ` (no transform) whose whole L1 range lies in
-/// `tensix_isa::l1::PROGRAM_CACHE`, decoded against the chip's `usable` channels as the mover will.
-pub fn check_program_restore(mover: Mover, usable: u32, reads: &[[u32; 8]]) -> Result<()> {
-    if reads.is_empty() || reads.len() > dm::LIST_MAX as usize {
-        return Err(DmError::Invalid(dm::error::LENGTH));
-    }
-    if mover != Mover::B {
-        return Err(DmError::Invalid(dm::error::DIRECTION));
-    }
-    for e in reads {
-        if e[0] != op::READ {
-            return Err(DmError::Invalid(dm::error::OP));
-        }
-        match Entry::decode(usable, *e).map_err(DmError::Invalid)? {
-            Entry::Move {
-                descriptor,
-                transform: Transform::None,
-            } if tensix_isa::l1::PROGRAM_CACHE
-                .contains(descriptor.l1 as u64, descriptor.range.len()) => {}
-            _ => return Err(DmError::Invalid(dm::error::RANGE)),
-        }
-    }
-    Ok(())
-}
-
-/// `op`'s access of `len` bytes at L1 address `l1` lies in `arena`: the data arena, or the trace
-/// arena while a capture plans into it ([`DataMover::set_arena`]).
-fn contained(arena: tensix_isa::l1::Region, op: u32, l1: u32, len: u64) -> Result<()> {
-    let mode = containment();
-    if mode == Containment::Off || arena.contains(l1 as u64, len) {
-        return Ok(());
-    }
-    if mode == Containment::Report {
-        eprintln!("CONTAIN op={op:#x} l1={l1:#x} len={len}");
-        return Ok(());
-    }
-    Err(DmError::Invalid(dm::error::RANGE))
-}
-
-/// [`Entry::decode`], and a read or write's L1 range must be in `arena` ([`contained`]).
-fn decode_contained(
-    arena: tensix_isa::l1::Region,
-    usable: u32,
-    e: [u32; 8],
-) -> std::result::Result<(), u32> {
-    match Entry::decode(usable, e)? {
-        Entry::Move { descriptor, .. } => {
-            contained(arena, e[0], descriptor.l1, descriptor.range.len())
-                .map_err(|_| dm::error::RANGE)?;
-        }
-        Entry::CopyBytes { src, dst, count } => {
-            for at in [src, dst] {
-                contained(arena, e[0], at, count as u64).map_err(|_| dm::error::RANGE)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 /// The resident mover on one tile.
 pub struct DataMover<N: NocId> {
     tile: NocCoord<N>,
@@ -270,6 +78,9 @@ pub struct DataMover<N: NocId> {
     write_at: u32,
     /// What the image said it can do (`dm::CAPS`), read as it started.
     caps: u32,
+    /// What the mover's own words held before the host zeroed them to start it
+    /// ([`DataMover::found_at_start`]).
+    found: [u32; FOUND_WORDS.len()],
     /// Where this mover's [`op::WRITE_L1`] entries may write ([`DataMover::set_l1_writes`]): none
     /// until the session says.
     l1_writes: L1Writes,
@@ -292,141 +103,6 @@ pub struct DataMover<N: NocId> {
 }
 
 impl<N: NocId> DataMover<N> {
-    /// Load `image` (`tt_firmware_images::DM_B`'s bytes) on `tile`'s RISCV B and
-    /// start it, for the channels of `dram`.
-    ///
-    /// `tile` must be the coordinate the host addresses the tile by: the mover
-    /// uses it as the return address of its reads.
-    pub fn start<T: Transport>(
-        d: &mut Device<T>,
-        w: &Window,
-        tile: NocCoord<N>,
-        dram: &Dram,
-        image: &[u8],
-    ) -> Result<Self> {
-        Self::start_on(d, w, tile, dram, Mover::B, image)
-    }
-
-    /// [`DataMover::start`] on `mover`'s core: RISCV B, or RISCV NC with
-    /// `tt_firmware_images::DM_NC`'s bytes, loaded at the top of L1 and
-    /// reached through the stub at NC's reset PC
-    /// (`Device::load_and_start_nc`). Each mover has its own mailbox, ring and
-    /// scratch (`tensix_isa::dm::Mover`), so B's and NC's run side by side.
-    pub fn start_on<T: Transport>(
-        d: &mut Device<T>,
-        w: &Window,
-        tile: NocCoord<N>,
-        dram: &Dram,
-        mover: Mover,
-        image: &[u8],
-    ) -> Result<Self> {
-        if image.len() as u64 > mover.image_max {
-            return Err(DmError::NotStarted);
-        }
-        d.write32(w, tile, mover.at(dm::MY_X), tile.x() as u32)?;
-        d.write32(w, tile, mover.at(dm::MY_Y), tile.y() as u32)?;
-        d.write32(w, tile, mover.at(dm::USABLE), dram.usable_mask() as u32)?;
-        // L1 survives between processes: a stale `TRACE` from a profiled run
-        // would have the mover store to a timestamper ttsim does not model.
-        for word in [
-            mover.at(dm::SEQ),
-            mover.at(dm::DONE),
-            mover.at(dm::ERROR),
-            mover.at(dm::TRACE),
-            mover.at(dm::THROTTLE_STALLS),
-            mover.at(dm::THROTTLE_CYCLES),
-            mover.at(dm::WRITE_NOC),
-            mover.at(dm::READ_FAST),
-            mover.at(dm::CAPS),
-            mover.at(dm::QUEUE_HEAD),
-            mover.at(dm::QUEUE_DONE),
-            mover.at(dm::QUEUE_ERROR),
-            mover.at(dm::QUEUE_ERROR_AT),
-            mover.at(dm::TRACE_PROGRESS),
-        ] {
-            d.write32(w, tile, word, 0)?;
-        }
-        // B's own reads' cap: `TILE_IN_FLIGHT_CAP`, or `TT_IN_FLIGHT_CAP` (a development knob,
-        // decode-to-bandwidth.md Phase 8, "The stream's rate": whether a lower cap evens the NoC's
-        // service between units). NC's writes keep the tile cap.
-        let cap = match mover.core {
-            tensix_isa::tensix::Core::B => std::env::var("TT_IN_FLIGHT_CAP")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(dm::TILE_IN_FLIGHT_CAP),
-            _ => dm::TILE_IN_FLIGHT_CAP,
-        };
-        d.write32(w, tile, mover.at(dm::IN_FLIGHT_CAP), cap)?;
-        if mover.core == tensix_isa::tensix::Core::B {
-            // The prefetch reads' cap: `PREFETCH_CAP_DEFAULT`, or `TT_PREFETCH_CAP` (a development
-            // knob, decode-to-bandwidth.md Phase 8; 0 is `TILE_IN_FLIGHT_CAP`).
-            let cap = std::env::var("TT_PREFETCH_CAP")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(dm::PREFETCH_CAP_DEFAULT);
-            d.write32(w, tile, mover.at(dm::PREFETCH_CAP), cap)?;
-            // A weight stream's reads' cap: `STREAM_CAP_DEFAULT`, or `TT_STREAM_CAP` (a development
-            // knob, decode-to-bandwidth.md Phase 8; 0 is `TILE_IN_FLIGHT_CAP`).
-            // `TT_STREAM_CAP_BF16`, a BF16 weights' stream's (`dm::stream_caps`).
-            let env = |key: &str, default: u32| {
-                std::env::var(key)
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(default)
-            };
-            let caps = dm::stream_caps(
-                env("TT_STREAM_CAP", dm::STREAM_CAP_DEFAULT),
-                env("TT_STREAM_CAP_BF16", dm::STREAM_CAP_BF16_DEFAULT),
-            );
-            d.write32(w, tile, mover.at(dm::STREAM_CAP), caps)?;
-        }
-        let status_at = mover.mailbox + offset::STATUS;
-        d.write32(w, tile, status_at, 0)?;
-        match mover.core {
-            tensix_isa::tensix::Core::NC => {
-                d.load_and_start_nc(w, tile, image, mover.image_base)?
-            }
-            core => d.load_and_start(w, tile, core, image, mover.image_base)?,
-        }
-        let started = d.wait_for_mailbox(
-            w,
-            tile,
-            status_at,
-            mover.mailbox + offset::PANIC_CODE,
-            1_000_000,
-            |s| s == status::RUNNING,
-        )?;
-        started.map_err(|_| DmError::NotStarted)?;
-        // What this image was built to do: written as `firmware_main` starts, after the
-        // status word the wait above is for.
-        let caps = d
-            .wait_for_mailbox(
-                w,
-                tile,
-                mover.at(dm::CAPS),
-                mover.mailbox + offset::PANIC_CODE,
-                1_000_000,
-                |c| c & dm::caps::VALID != 0,
-            )?
-            .map_err(|_| DmError::NotStarted)?;
-        Ok(DataMover {
-            tile,
-            mover,
-            usable: dram.usable_mask(),
-            seq: 0,
-            head: 0,
-            in_flight: Default::default(),
-            write_at: 0,
-            caps,
-            l1_writes: L1Writes::default(),
-            held: Vec::new(),
-            eth_writes: EthWrites::default(),
-            write_noc: std::cell::Cell::new(WriteNoc::Noc0),
-            arena: tensix_isa::l1::DATA,
-            deadline: Duration::from_secs(1),
-        })
-    }
-
     pub fn tile(&self) -> NocCoord<N> {
         self.tile
     }
@@ -439,14 +115,14 @@ impl<N: NocId> DataMover<N> {
             .into_iter()
             .any(|w| !w.is_empty() && (w.start < listed.base || w.end > listed.end))
         {
-            return Err(DmError::Invalid(dm::error::RANGE));
+            return Err(DmError::Invalid(MoverError::RANGE));
         }
         if writes
             .tiles
             .iter()
             .any(|&(x, y)| !tensix_isa::noc::grid::is_tensix_geometry(x, y))
         {
-            return Err(DmError::Invalid(dm::error::RANGE));
+            return Err(DmError::Invalid(MoverError::RANGE));
         }
         self.l1_writes = writes;
         Ok(())
@@ -459,18 +135,18 @@ impl<N: NocId> DataMover<N> {
     /// and base firmware on E0 uses NoC #0. Host state only.
     pub fn set_eth_writes(&mut self, writes: EthWrites) -> Result<()> {
         if self.mover != dm::Mover::NC && !writes.tiles.is_empty() {
-            return Err(DmError::Invalid(dm::error::DIRECTION));
+            return Err(DmError::Invalid(MoverError::DIRECTION));
         }
         self.eth_writes = writes;
         Ok(())
     }
 
     /// Let this mover's lists name `arena` in L1: `tensix_isa::l1::DATA`, or `tensix_isa::l1::TRACE_ARENA`
-    /// while a capture plans into it (`docs/completed-plans/decode-to-bandwidth.md` Phase 8, P3). Host state
+    /// while a capture plans into it (`docs/guide/l1-residency.md`). Host state
     /// only: what a list is checked against before it is queued.
     pub fn set_arena(&mut self, arena: tensix_isa::l1::Region) -> Result<()> {
         if arena != tensix_isa::l1::DATA && arena != tensix_isa::l1::TRACE_ARENA {
-            return Err(DmError::Invalid(dm::error::RANGE));
+            return Err(DmError::Invalid(MoverError::RANGE));
         }
         self.arena = arena;
         Ok(())
@@ -545,27 +221,28 @@ impl<N: NocId> DataMover<N> {
         self.caps & dm::caps::STAMPS != 0
     }
 
-    /// Issue this mover's GDDR reads through the fast path from its next list
-    /// (`tensix_isa::dm::READ_FAST`), or back through the path that writes every
-    /// initiator register per request. Off at start. Only RISCV B reads: NC's
-    /// image ignores it.
-    ///
-    /// The fast path is `noc_async_read_set_state` / `_with_state` on request
-    /// initiator 1 of NoC #0 (`NoC/MemoryMap.md`, "NIU Request Initiators"): the
-    /// words that do not change between reads are written once per list and
-    /// each request writes only the address words and what changed. Its output
-    /// is gated byte-identical to the other path's on the simulator and on card
-    /// 0 (`step118_mover_fast_path`: initiator 1 keeps its registers). It saves
-    /// about 17 ns of the ~0.48 us a request costs, 3-4% on every shape
-    /// (`silicon_perf::mover_read_fast_path`), so it stays opt-in.
-    pub fn set_read_fast<T: Transport>(
+    /// Split each barrier from this mover's next list (`tensix_isa::dm::SPLIT_BARRIERS`): arrive at
+    /// once, and wait only before the first later entry that is not its own control. Only RISCV
+    /// B's images have it (the `profile` image too); NC's and the gather probe's ignore it.
+    pub fn set_split_barriers<T: Transport>(
         &self,
         d: &mut Device<T>,
         w: &Window,
-        fast: bool,
+        on: bool,
     ) -> Result<()> {
-        d.write32(w, self.tile, self.mover.at(dm::READ_FAST), u32::from(fast))?;
+        d.write32(
+            w,
+            self.tile,
+            self.mover.at(dm::SPLIT_BARRIERS),
+            u32::from(on),
+        )?;
         Ok(())
+    }
+
+    /// How many entries this mover has run under a split barrier since it started
+    /// (`tensix_isa::dm::SPLIT_EARLY`, wrapping): RISCV B's, for gates.
+    pub fn split_early<T: Transport>(&self, d: &mut Device<T>, w: &Window) -> Result<u32> {
+        Ok(d.read32(w, self.tile, self.mover.at(dm::SPLIT_EARLY))?)
     }
 
     /// Send this mover's GDDR writes out through `noc` from its next list
@@ -621,53 +298,6 @@ impl<N: NocId> DataMover<N> {
         self.run(d, w, op::WRITE, to, port, from_l1)
     }
 
-    /// Run a list of entries ([`Entry`]: reads, writes, transposed tile reads)
-    /// as one descriptor: the list is written to L1 in one bulk write, and the
-    /// mover waits for all of it before reporting done.
-    pub fn run_list<T: Transport>(
-        &mut self,
-        d: &mut Device<T>,
-        w: &Window,
-        entries: &[[u32; 8]],
-    ) -> Result<()> {
-        for chunk in entries.chunks(dm::LIST_MAX as usize) {
-            self.submit_list(d, w, chunk)?;
-            self.wait(d, w)?;
-        }
-        Ok(())
-    }
-
-    /// The first half of [`DataMover::run_list`] for at most
-    /// `tensix_isa::dm::LIST_MAX` entries: check them, write them and start the
-    /// mover, without waiting. [`DataMover::wait`] is the other half; the host
-    /// can start other tiles' work in between.
-    pub fn submit_list<T: Transport>(
-        &mut self,
-        d: &mut Device<T>,
-        w: &Window,
-        entries: &[[u32; 8]],
-    ) -> Result<()> {
-        if entries.is_empty() {
-            return Ok(());
-        }
-        if entries.len() > dm::LIST_MAX as usize {
-            return Err(DmError::Invalid(dm::error::LENGTH));
-        }
-        // The mover's own checks, run first, so a bad entry costs no PCIe.
-        self.check(entries)?;
-        let bytes: Vec<u8> = entries
-            .iter()
-            .flatten()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        d.l1_write(w, self.tile, self.mover.list, &bytes)?;
-        d.write32(w, self.tile, self.mover.at(dm::OP), op::LIST)?;
-        d.write32(w, self.tile, self.mover.at(dm::LEN), entries.len() as u32)?;
-        self.seq = self.seq.wrapping_add(1).max(1);
-        d.write32(w, self.tile, self.mover.at(dm::SEQ), self.seq)?;
-        Ok(())
-    }
-
     fn run<T: Transport>(
         &mut self,
         d: &mut Device<T>,
@@ -688,440 +318,16 @@ impl<N: NocId> DataMover<N> {
         // The mover's own check, run first, so a bad descriptor costs no PCIe.
         let [(_, o), (_, c), (_, p), (_, off), (_, a), (_, n)] = words;
         if !self.mover.permits(o) {
-            return Err(DmError::Invalid(dm::error::DIRECTION));
+            return Err(DmError::Invalid(MoverError::DIRECTION));
         }
-        Descriptor::decode(self.usable as u32, o, c, p, off, a, n).map_err(DmError::Invalid)?;
+        Descriptor::decode(self.usable as u32, o, c, p, off, a, n)
+            .map_err(|word| DmError::Invalid(MoverError::from_word(word)))?;
         for (at, v) in words {
             d.write32(w, self.tile, at, v)?;
         }
         self.seq = self.seq.wrapping_add(1).max(1);
         d.write32(w, self.tile, self.mover.at(dm::SEQ), self.seq)?;
         self.wait(d, w)
-    }
-
-    /// Check `entries` as the mover will, so a bad entry costs no PCIe: a
-    /// plain entry decoded, a record expanded and every entry it makes decoded.
-    fn check(&self, entries: &[[u32; 8]]) -> Result<()> {
-        self.check_as(self.mover, entries)
-    }
-
-    /// [`DataMover::check`] for `mover`'s direction: a packet's writer
-    /// section is NC's, whichever mover it is queued on.
-    fn check_as(&self, mover: Mover, entries: &[[u32; 8]]) -> Result<()> {
-        if entries.is_empty() || entries.len() > dm::LIST_MAX as usize {
-            return Err(DmError::Invalid(dm::error::LENGTH));
-        }
-        let usable = self.usable as u32;
-        if entries[0][0] == op::PAIR {
-            if self.mover != Mover::B
-                || tensix_isa::dataflow::packet_length(entries[0]).map_err(DmError::Invalid)?
-                    != entries.len()
-            {
-                return Err(DmError::Invalid(dm::error::LENGTH));
-            }
-            self.check_as(Mover::B, &entries[1..1 + entries[0][1] as usize])?;
-            let writer_end = 1 + entries[0][1] as usize + entries[0][2] as usize;
-            self.check_as(Mover::NC, &entries[1 + entries[0][1] as usize..writer_end])?;
-            check_pair(&entries[..writer_end]).map_err(DmError::Invalid)?;
-            if entries[0][4] != 0 {
-                if entries[writer_end][0] != op::BARRIER {
-                    return Err(DmError::Invalid(dm::error::OP));
-                }
-                self.check_as(Mover::B, &entries[writer_end..])?;
-            }
-            return Ok(());
-        }
-        let mut i = 0;
-        while i < entries.len() {
-            let n = record::len(entries[i][0]);
-            if !mover.permits(entries[i][0]) {
-                return Err(DmError::Invalid(dm::error::DIRECTION));
-            }
-            if n == 1 {
-                decode_contained(self.arena, usable, entries[i]).map_err(DmError::Invalid)?;
-                let e = entries[i];
-                let ethernet = matches!(e[0], op::WRITE_L1 | op::CREDIT)
-                    && u8::try_from(e[1])
-                        .ok()
-                        .zip(u8::try_from(e[2]).ok())
-                        .is_some_and(|(x, y)| tensix_isa::noc::grid::is_ethernet_translated(x, y));
-                if ethernet {
-                    if mover != dm::Mover::NC || self.write_noc.get() != WriteNoc::Noc1 {
-                        return Err(DmError::Invalid(dm::error::DIRECTION));
-                    }
-                    if !self.eth_writes.tiles.contains(&(e[1] as u8, e[2] as u8)) {
-                        return Err(DmError::Invalid(dm::error::RANGE));
-                    }
-                } else if matches!(
-                    entries[i][0],
-                    op::WRITE_L1 | op::WRITE_L1_MCAST | op::READ_L1 | op::CREDIT
-                ) && !self.l1_writes.admits(entries[i])
-                {
-                    return Err(DmError::Invalid(dm::error::RANGE));
-                }
-                // A credit word waited on is this tile's, in what its lists may name, or one of
-                // its op-level credit words (`tensix_isa::dm::CREDITS`), which no arena holds.
-                let credits = tensix_isa::dm::CREDITS..tensix_isa::dm::CREDITS_END;
-                if entries[i][0] == op::WAIT_CREDIT && !credits.contains(&(entries[i][1] as u64)) {
-                    contained(self.arena, op::WAIT_CREDIT, entries[i][1], 4)?;
-                }
-            } else {
-                let rec = entries
-                    .get(i..i + n)
-                    .ok_or(DmError::Invalid(dm::error::LENGTH))?;
-                record::expand(rec, |e| decode_contained(self.arena, usable, e))
-                    .map_err(DmError::Invalid)?;
-            }
-            i += n;
-        }
-        Ok(())
-    }
-
-    /// Queue a list (`tensix_isa::self.mover.at(dm::QUEUE_HEAD)`) and return its number, without
-    /// waiting for it -- only, if the ring or the slots are full, for the
-    /// oldest lists to finish. [`DataMover::wait_for`] waits for a number.
-    /// The single-descriptor path ([`DataMover::submit_list`]) must not be in
-    /// use meanwhile.
-    pub fn enqueue<T: Transport>(
-        &mut self,
-        d: &mut Device<T>,
-        w: &Window,
-        entries: &[[u32; 8]],
-    ) -> Result<u32> {
-        self.check(entries)?;
-        self.enqueue_checked(d, w, entries)
-    }
-
-    /// [`DataMover::enqueue`] for a list whose completion **the host** must enable -- one held at
-    /// a gate (`op::WAIT_CREDIT` on a word the host sets once everything is queued) or any other
-    /// wait only the host ends. It must fit the ring now, with nothing to wait for; and until
-    /// [`DataMover::release_held`], an enqueue that would have to wait for room is refused
-    /// ([`DmError::RingFull`]) rather than left waiting for a list that cannot finish (two gated
-    /// benches deadlocked so: a 513-entry list in two chunks behind the 512-entry ring,
-    /// `docs/learnings/silicon-operating-notes.md`).
-    pub fn enqueue_held<T: Transport>(
-        &mut self,
-        d: &mut Device<T>,
-        w: &Window,
-        entries: &[[u32; 8]],
-    ) -> Result<u32> {
-        self.check(entries)?;
-        let n = entries.len() as u32;
-        let fits = |m: &Self| m.room(n).is_some() && m.in_flight.len() < dm::QUEUE_LEN as usize;
-        if !fits(self) {
-            self.refresh(d, w)?;
-        }
-        if !fits(self) {
-            return Err(DmError::RingFull {
-                need: n,
-                ring: dm::LIST_MAX,
-                held: self
-                    .held
-                    .first()
-                    .copied()
-                    .or(self.in_flight.front().map(|f| f.0))
-                    .unwrap_or(0),
-            });
-        }
-        let list = self.enqueue_checked(d, w, entries)?;
-        self.held.push(list);
-        Ok(list)
-    }
-
-    /// The host has enabled list `list` ([`DataMover::enqueue_held`]): its gate is open, and an
-    /// enqueue may wait for it again.
-    pub fn release_held(&mut self, list: u32) {
-        self.held.retain(|&h| h != list);
-    }
-
-    /// Check `entries` as [`DataMover::enqueue`] will before it writes them:
-    /// the same decode, so a caller that times the check apart from the queue
-    /// ([`DataMover::enqueue_checked`]) refuses exactly what `enqueue` would.
-    pub fn check_list(&self, entries: &[[u32; 8]]) -> Result<()> {
-        self.check(entries)
-    }
-
-    /// [`DataMover::enqueue`] for entries [`DataMover::check_list`] passed on
-    /// this mover just now. Nothing checks them again: an unchecked list can
-    /// hang a card, so a caller passes the very entries it checked.
-    pub fn enqueue_checked<T: Transport>(
-        &mut self,
-        d: &mut Device<T>,
-        w: &Window,
-        entries: &[[u32; 8]],
-    ) -> Result<u32> {
-        self.enqueue_form(d, w, entries)
-    }
-
-    /// [`DataMover::enqueue`] with nothing checked at all: for the gates that send a card a
-    /// malformed or forged entry on purpose, to see that the card refuses it. Never for a list
-    /// that came from anywhere else.
-    #[doc(hidden)]
-    pub fn enqueue_raw<T: Transport>(
-        &mut self,
-        d: &mut Device<T>,
-        w: &Window,
-        entries: &[[u32; 8]],
-    ) -> Result<u32> {
-        self.enqueue_form(d, w, entries)
-    }
-
-    /// Queue `reads`, each a program's words that the B mover copies from GDDR into this unit's
-    /// program cache (`Session::restore_programs`, `docs/plans/roadmap.md` item 1a). The one list
-    /// that may write the program cache: every other list's moves stay in the arena
-    /// ([`contained`]), and lists never name the cache (`tensix_isa::l1::LISTED`). Each entry must be
-    /// a plain `READ` on B whose whole L1 range lies in `tensix_isa::l1::PROGRAM_CACHE`; which ranges,
-    /// and that the words are a program the session placed there, is the caller's bookkeeping
-    /// (`ProgramCache::restore` returned `Upload` for exactly that range). A kernel after them
-    /// waits for them to land (the mover's `KERNEL` and `LAUNCH` wait for B's reads).
-    pub fn enqueue_program_restore<T: Transport>(
-        &mut self,
-        d: &mut Device<T>,
-        w: &Window,
-        reads: &[[u32; 8]],
-    ) -> Result<u32> {
-        self.check_program_restore(reads)?;
-        self.enqueue_form(d, w, reads)
-    }
-
-    /// [`DataMover::enqueue_program_restore`]'s check ([`check_program_restore`]).
-    pub fn check_program_restore(&self, reads: &[[u32; 8]]) -> Result<()> {
-        check_program_restore(self.mover, self.usable as u32, reads)
-    }
-
-    /// Queue `entries` as they are: what [`DataMover::enqueue_checked`] and the others share.
-    fn enqueue_form<T: Transport>(
-        &mut self,
-        d: &mut Device<T>,
-        w: &Window,
-        entries: &[[u32; 8]],
-    ) -> Result<u32> {
-        let n = entries.len() as u32;
-        let mut refreshed = false;
-        let first = loop {
-            // The host's own record of what is in flight is conservative --
-            // a list it has not seen finish holds its slot -- so it only
-            // reads the queue's progress (two uncached PCIe reads, most of an
-            // enqueue's cost on many tiles, checklist 9.17) when that record
-            // says the ring or the slots are full. A failed list is reported
-            // at the next wait or sync instead.
-            if let Some(at) = self.room(n) {
-                if self.in_flight.len() < dm::QUEUE_LEN as usize {
-                    break at;
-                }
-            }
-            if !refreshed {
-                self.refresh(d, w)?;
-                refreshed = true;
-                continue;
-            }
-            // Full: wait for the oldest list, which frees its slot and entries -- unless a
-            // list the host must enable is still queued: then the wait would never end.
-            self.held
-                .retain(|h| self.in_flight.iter().any(|f| f.0 == *h));
-            if let Some(&held) = self.held.first() {
-                return Err(DmError::RingFull {
-                    need: n,
-                    ring: dm::LIST_MAX,
-                    held,
-                });
-            }
-            let oldest = self
-                .in_flight
-                .front()
-                .expect("full means something in flight")
-                .0;
-            self.wait_for(d, w, oldest)?;
-        };
-        let bytes: Vec<u8> = entries
-            .iter()
-            .flatten()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        d.l1_write(
-            w,
-            self.tile,
-            self.mover.list + first as u64 * dm::ENTRY_BYTES,
-            &bytes,
-        )?;
-        let slot = self.mover.at(dm::QUEUE_SLOTS) + (self.head % dm::QUEUE_LEN) as u64 * 4;
-        d.write32(w, self.tile, slot, dm::queue_slot(first, n))?;
-        self.head = self.head.wrapping_add(1);
-        d.write32(w, self.tile, self.mover.at(dm::QUEUE_HEAD), self.head)?;
-        self.in_flight.push_back((self.head, first, n));
-        self.write_at = first + n;
-        Ok(self.head)
-    }
-
-    fn room(&self, n: u32) -> Option<u32> {
-        ring_room(&self.in_flight, self.write_at, n)
-    }
-
-    /// Read how far the queue has got, forgetting the lists that finished;
-    /// a failed list is reported, with its number.
-    ///
-    /// `QUEUE_DONE` first, and the error word only while a list is left: the mover counts a list
-    /// done only once it has succeeded, and stops at one that fails, so a queue done through its
-    /// last list has nothing to report. One uncached read a unit for a drained queue, where it was
-    /// two (and three more in [`DataMover::wait_for`]): a sync is a read a unit
-    /// (`docs/plans/replay-start.md` on `w9-replay-start`, "The sync").
-    pub fn refresh<T: Transport>(&mut self, d: &mut Device<T>, w: &Window) -> Result<u32> {
-        if self.in_flight.is_empty() {
-            return Ok(self.head);
-        }
-        let done = d.read32(w, self.tile, self.mover.at(dm::QUEUE_DONE))?;
-        while let Some(&(number, _, _)) = self.in_flight.front() {
-            if (done.wrapping_sub(number) as i32) >= 0 {
-                self.in_flight.pop_front();
-            } else {
-                break;
-            }
-        }
-        if !self.in_flight.is_empty() {
-            let error = d.read32(w, self.tile, self.mover.at(dm::QUEUE_ERROR))?;
-            if error != dm::error::NONE {
-                let at = d.read32(w, self.tile, self.mover.at(dm::QUEUE_ERROR_AT))?;
-                return Err(DmError::Queued {
-                    list: at,
-                    code: error,
-                });
-            }
-        }
-        Ok(done)
-    }
-
-    /// Wait until list `number` (from [`DataMover::enqueue`]) has finished.
-    /// Fails if a list fails, or if the queue makes no progress for the
-    /// deadline (on ttsim, for a budget of simulated cycles).
-    pub fn wait_for<T: Transport>(
-        &mut self,
-        d: &mut Device<T>,
-        w: &Window,
-        number: u32,
-    ) -> Result<()> {
-        let simulated = d.transport().is_simulated();
-        let first = self.refresh(d, w)?;
-        // Done already, as a sync finds most queues: no more reads.
-        if (first.wrapping_sub(number) as i32) >= 0 {
-            return Ok(());
-        }
-        let (mut last, mut since, mut ticks) = (first, Instant::now(), 0u64);
-        let mut trace_progress = d.read32(w, self.tile, self.mover.at(dm::TRACE_PROGRESS))?;
-        loop {
-            let done = self.refresh(d, w)?;
-            if (done.wrapping_sub(number) as i32) >= 0 {
-                return Ok(());
-            }
-            if done != last {
-                (last, since, ticks) = (done, Instant::now(), 0);
-            }
-            let stuck = if simulated {
-                ticks > 50_000_000
-            } else {
-                since.elapsed() > self.deadline
-            };
-            if stuck {
-                // A replay is one queue entry, but may contain thousands of
-                // kernels and copies. Completed chunks establish progress
-                // without extending the budget for an actually stalled chunk.
-                let progress = d.read32(w, self.tile, self.mover.at(dm::TRACE_PROGRESS))?;
-                if progress != trace_progress {
-                    trace_progress = progress;
-                    (since, ticks) = (Instant::now(), 0);
-                    continue;
-                }
-                if std::env::var("TT_STALL_DUMP").is_ok_and(|v| v == "1") {
-                    self.dump_stall(d, w);
-                }
-                return Err(DmError::TimedOut { seq: number, done });
-            }
-            d.tick(CYCLES_PER_POLL);
-            ticks += CYCLES_PER_POLL as u64;
-        }
-    }
-
-    /// A stalled tile's state, on stderr (`TT_STALL_DUMP=1`, a development switch read when a
-    /// list times out): both movers' descriptor, queue and trace-progress words, the pair counters
-    /// and NC's wait reasons (`tensix_isa::dataflow`), the
-    /// three roles' generation, acknowledgement, status and panic words, and the barrier words.
-    /// What it shows: whether the tile waits in a pair, for its roles or at a barrier.
-    fn dump_stall<T: Transport>(&self, d: &mut Device<T>, w: &Window) {
-        let nc = dm::Mover::NC;
-        let words = |d: &mut Device<T>, at: &[u64]| -> Vec<String> {
-            at.iter()
-                .map(|&a| match d.read32(w, self.tile, a) {
-                    Ok(v) => format!("{v:#x}"),
-                    Err(_) => "?".into(),
-                })
-                .collect()
-        };
-        let b = words(
-            d,
-            &[
-                dm::SEQ,
-                dm::DONE,
-                dm::ERROR,
-                dm::OP,
-                dm::QUEUE_HEAD,
-                dm::QUEUE_DONE,
-                dm::TRACE_PROGRESS,
-            ]
-            .map(|o| self.mover.at(o)),
-        );
-        let n = words(
-            d,
-            &[
-                dm::SEQ,
-                dm::DONE,
-                dm::ERROR,
-                dm::OP,
-                dm::L1_ADDR,
-                dm::LEN,
-                dm::TRACE_PROGRESS,
-            ]
-            .map(|o| nc.at(o)),
-        );
-        let flow = words(
-            d,
-            &(0..15)
-                .map(|i| tensix_isa::dataflow::INPUT + 4 * i)
-                .collect::<Vec<_>>(),
-        );
-        use tensix_isa::mailbox::role::Mailbox;
-        let roles = words(
-            d,
-            &(0..3u32)
-                .flat_map(|t| {
-                    let m = Mailbox::of(t);
-                    [m.generation(), m.ack(), m.status(), m.panic_code()]
-                })
-                .collect::<Vec<_>>(),
-        );
-        let barrier = words(
-            d,
-            &[
-                dm::BARRIER_COUNTER,
-                dm::BARRIER_POLL,
-                dm::BARRIER_RET,
-                dm::BARRIER_RELEASE,
-            ],
-        );
-        eprintln!(
-                "STALL tile {:?}: B [seq done error op qhead qdone progress] {b:?}; NC [seq done error op l1_addr len progress] {n:?}; \
-                 dataflow [input2 output2 abort role_progress3 wait_reason5 transfer2] {flow:?}; \
-                 roles [gen ack status panic]x3 {roles:?}; barrier [counter poll ret release] {barrier:?}",
-                self.tile
-            );
-    }
-
-    /// Wait for every list enqueued so far.
-    pub fn drain<T: Transport>(&mut self, d: &mut Device<T>, w: &Window) -> Result<()> {
-        self.wait_for(d, w, self.head)
-    }
-
-    /// Are lists enqueued and not yet seen finished?
-    pub fn busy(&self) -> bool {
-        !self.in_flight.is_empty()
     }
 
     /// Wait for the last descriptor submitted to finish, and report its error.
@@ -1147,6 +353,7 @@ impl<N: NocId> DataMover<N> {
                 return Err(DmError::TimedOut {
                     seq: self.seq,
                     done,
+                    stuck: String::new(),
                 });
             }
             d.tick(CYCLES_PER_POLL);
@@ -1161,336 +368,7 @@ impl<N: NocId> DataMover<N> {
     }
 }
 
-/// The Ethernet tiles a mover may write and credit ([`DataMover::set_eth_writes`]): each by
-/// its translated coordinate (`tensix_isa::eth::EthTile::translated`), which only an enabled tile
-/// of this chip's ARC set has, and only those whose E1 runs a ring. What in them is the card's
-/// decode (the ring's TX slots and doorbell).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct EthWrites {
-    pub tiles: Vec<(u8, u8)>,
-}
-
-impl EthWrites {
-    /// The translated coordinates of `tiles`; `None` if one has none (ttsim's E12 and E13).
-    pub fn of(tiles: &[tensix_isa::eth::EthTile]) -> Option<Self> {
-        let tiles = tiles
-            .iter()
-            .map(|t| t.translated())
-            .collect::<Option<Vec<_>>>()?;
-        Some(EthWrites { tiles })
-    }
-}
-
-/// Where a mover's [`op::WRITE_L1`] entries may write: into `window` of the L1 of one of `tiles`.
-/// The card checks only that a destination could be a Tensix tile and lies in `DATA`; a coordinate
-/// of a tile this chip does not have is a NoC access nothing answers, which hangs the NoC and can
-/// take the host down (`docs/learnings/ttsim-divergence.md` row 35). So the host refuses every
-/// `WRITE_L1` but those into the tiles its session runs on (each read off the chip's grid) and the
-/// window it keeps for them (a capture's persistent region, `docs/completed-plans/planned-l1-residency.md`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct L1Writes {
-    /// `(x, y)` as the session names its tiles.
-    pub tiles: Vec<(u8, u8)>,
-    /// Inside `tensix_isa::l1::DATA`; empty refuses every write.
-    pub window: std::ops::Range<u64>,
-    /// Where an [`op::READ_L1`] may also read, beyond `window`: a holder's slots, which its
-    /// readers copy (`crate::tile_op::reuse`), wherever the op's arena placed them. Inside
-    /// `tensix_isa::l1::LISTED`; empty admits reads only inside `window`. Reading moves nothing into
-    /// the tile read, so a capture's narrower write window (planned residency) leaves it.
-    pub reads: std::ops::Range<u64>,
-}
-
-impl L1Writes {
-    /// Whether [`op::WRITE_L1`] or [`op::WRITE_L1_MCAST`] entry `e` writes inside the window of
-    /// the tiles (one of them, or a rectangle all of whose tiles are), [`op::READ_L1`] entry
-    /// `e` reads inside the window or the read window of one of them, or [`op::CREDIT`] entry
-    /// `e` credits a word inside the window of one of them or of its [`tensix_isa::dm::CREDITS`] (as
-    /// a 16-byte [`op::WRITE_L1_MCAST`] may set one of those).
-    pub fn admits(&self, e: [u32; 8]) -> bool {
-        let (to, len) = if e[0] == op::CREDIT {
-            (e[3] as u64, 4)
-        } else {
-            (e[3] as u64, e[5] as u64)
-        };
-        let ours = |x: u8, y: u8| self.tiles.contains(&(x, y));
-        let tiles = match e[0] {
-            op::WRITE_L1 | op::READ_L1 | op::CREDIT => u8::try_from(e[1])
-                .ok()
-                .zip(u8::try_from(e[2]).ok())
-                .is_some_and(|(x, y)| ours(x, y)),
-            op::WRITE_L1_MCAST => {
-                let [x0, y0, x1, y1] = e[1].to_le_bytes();
-                x0 <= x1 && y0 <= y1 && (y0..=y1).all(|y| (x0..=x1).all(|x| ours(x, y)))
-            }
-            _ => false,
-        };
-        // The op-level credit words are no op's L1 (`tensix_isa::dm::CREDITS`): a credit to one of a
-        // session tile's is admitted whatever the window, as is a multicast of one word's 16
-        // bytes into them (a sender's ready count, `crate::tile_op::multicast`).
-        let in_credits = to >= tensix_isa::dm::CREDITS && to + len <= tensix_isa::dm::CREDITS_END;
-        let credits = in_credits
-            && (e[0] == op::CREDIT || (e[0] == op::WRITE_L1_MCAST && len == 16 && to % 16 == 0));
-        let inside = |w: &std::ops::Range<u64>| to >= w.start && to + len <= w.end;
-        let read = e[0] == op::READ_L1 && inside(&self.reads);
-        tiles && (credits || read || inside(&self.window))
-    }
-}
-
-/// A shared packet's ownership rules, beyond what each entry's decode checks:
-/// every credit names the header's capacity (the role scripts carry it too,
-/// from the same header), and the writer section only writes -- to GDDR, or
-/// to other tiles' L1 ([`op::WRITE_L1`], checked against the mover's
-/// [`L1Writes`]) -- so NC stays on NoC #1: an NC read would share B's NoC #0
-/// initiator. `entries` is the header, the reader section and the writer
-/// section.
-pub fn check_pair(entries: &[[u32; 8]]) -> std::result::Result<(), u32> {
-    let header = entries.first().ok_or(dm::error::LENGTH)?;
-    let capacity = header[3];
-    let readers = header[1] as usize;
-    if entries.len() != 1 + readers + header[2] as usize {
-        return Err(dm::error::LENGTH);
-    }
-    let endpoint = |writer: bool| {
-        if writer {
-            Endpoint::Writer
-        } else {
-            Endpoint::Reader
-        }
-    };
-    // One pass over entry heads: the sections were each checked entry by
-    // entry already (`DataMover::check`), so a record is judged by its kind.
-    let each = |section: &[[u32; 8]], writer: bool| -> std::result::Result<(), u32> {
-        let mut index = 0;
-        while index < section.len() {
-            let head = section[index];
-            let count = record::len(head[0]);
-            if count > 1 {
-                // Only the L1 -> GDDR records may be the writer's.
-                if writer && record::direction(head[0]) != Some(record::Direction::Write) {
-                    return Err(dm::error::OP);
-                }
-            } else {
-                match Entry::decode(u32::MAX, head)? {
-                    // The reader holds the producer's credits (input,
-                    // transfer) and the writer the consumer's (output,
-                    // transfer), every one at the header's capacity.
-                    Entry::Buffer {
-                        stream,
-                        action,
-                        capacity: c,
-                    } if c as u32 == capacity
-                        && Channel::of(stream, c)
-                            .is_some_and(|ch| ch.permits(endpoint(writer), action)) => {}
-                    Entry::Buffer { .. } => return Err(dm::error::OP),
-                    Entry::Move { descriptor, .. } if writer && descriptor.op == op::WRITE => {}
-                    Entry::L1Write { .. } | Entry::L1Multicast { .. } if writer => {}
-                    // A cross-core channel's credits, either way (`crate::channel`).
-                    Entry::Credit { .. } | Entry::WaitCredit { .. } if writer => {}
-                    Entry::CheckFlags { .. } if writer => {}
-                    _ if writer => return Err(dm::error::OP),
-                    _ => {}
-                }
-            }
-            index += count;
-        }
-        Ok(())
-    };
-    each(&entries[1..1 + readers], false)?;
-    each(&entries[1 + readers..], true)
-}
-
-#[cfg(test)]
-mod l1_writes {
-    use super::L1Writes;
-    use tensix_isa::dm::op;
-
-    /// A read window admits reads only: a holder's slots may be copied from, never written,
-    /// and a read outside both windows, or of a tile not the session's, is refused.
-    #[test]
-    fn the_read_window_admits_reads_and_no_writes() {
-        let w = L1Writes {
-            tiles: vec![(1, 2)],
-            window: 0x9_0000..0xA_0000,
-            reads: 0x2_0000..0x8_0000,
-        };
-        let read = |x, from, len| [op::READ_L1, x, 2, from, 0x3_0000, len, 0, 0];
-        let write = |to, len| [op::WRITE_L1, 1, 2, to, 0x3_0000, len, 0, 0];
-        assert!(
-            w.admits(read(1, 0x2_0000, 0x1000)),
-            "a read in the read window"
-        );
-        assert!(
-            w.admits(read(1, 0x9_0000, 0x1000)),
-            "a read in the write window"
-        );
-        assert!(
-            !w.admits(read(1, 0x7_F000, 0x2000)),
-            "a read past the read window"
-        );
-        assert!(
-            !w.admits(read(1, 0x8_0000, 0x1000)),
-            "a read between the windows"
-        );
-        assert!(
-            !w.admits(read(3, 0x2_0000, 0x1000)),
-            "a read of a tile not ours"
-        );
-        assert!(
-            !w.admits(write(0x2_0000, 0x1000)),
-            "a write in the read window"
-        );
-        assert!(
-            w.admits(write(0x9_0000, 0x1000)),
-            "a write in the write window"
-        );
-        let none = L1Writes { reads: 0..0, ..w };
-        assert!(!none.admits(read(1, 0x2_0000, 0x1000)), "no read window");
-    }
-}
-
-#[cfg(test)]
-mod ring {
-    use super::ring_room;
-    use std::collections::VecDeque;
-    use tensix_isa::dm::LIST_MAX;
-
-    /// Lists go after the newest, wrap to the start once the end is too
-    /// near, never overlap a list in flight, and never cross the end.
-    #[test]
-    fn lists_fit_beside_what_is_in_flight() {
-        let mut q = VecDeque::new();
-        assert_eq!(ring_room(&q, 77, 10), Some(0), "empty: from the start");
-        q.push_back((1, 0, 300));
-        assert_eq!(ring_room(&q, 300, 200), Some(300));
-        assert_eq!(
-            ring_room(&q, 300, 213),
-            None,
-            "past the end, and nothing at the start"
-        );
-        q.push_back((2, 300, 200));
-        q.pop_front(); // list 1 done: 0..300 free
-        assert_eq!(ring_room(&q, 500, 100), Some(0), "wrapped");
-        q.push_back((3, 0, 100));
-        assert_eq!(ring_room(&q, 100, 200), Some(100), "up to the oldest");
-        assert_eq!(ring_room(&q, 100, 201), None, "into the oldest");
-        // A random soak: whatever is placed never overlaps what is in flight.
-        let mut s = 12345u32;
-        let (mut q, mut at, mut number) = (VecDeque::new(), 0u32, 0u32);
-        for _ in 0..10_000 {
-            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let n = 1 + (s >> 8) % 200;
-            if s % 3 == 0 && !q.is_empty() {
-                q.pop_front();
-                continue;
-            }
-            if let Some(first) = ring_room(&q, at, n) {
-                assert!(first + n <= LIST_MAX);
-                for &(_, f, len) in &q {
-                    assert!(
-                        first + n <= f || f + len <= first,
-                        "{first}+{n} over {f}+{len}"
-                    );
-                }
-                number += 1;
-                q.push_back((number, first, n));
-                at = first + n;
-            } else {
-                q.pop_front();
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod program_restore {
-    use super::{check_program_restore, DmError};
-    use tensix_isa::dm::{self, op, Mover};
-    use tensix_isa::l1::{DATA, PROGRAM_CACHE};
-
-    const USABLE: u32 = 0xff;
-
-    fn read(l1: u64, len: u32) -> [u32; 8] {
-        // GDDR offset with the L1 address's 64-byte residue, as the session stores it.
-        [
-            op::READ,
-            0,
-            0,
-            0x10_0000 + (l1 % 64) as u32,
-            l1 as u32,
-            len,
-            0,
-            0,
-        ]
-    }
-
-    fn code(r: Result<(), DmError>) -> u32 {
-        match r {
-            Ok(()) => dm::error::NONE,
-            Err(DmError::Invalid(c)) => c,
-            Err(e) => panic!("{e:?}"),
-        }
-    }
-
-    #[test]
-    fn a_read_into_the_program_cache_passes() {
-        let at = PROGRAM_CACHE.base + 0x40;
-        assert_eq!(
-            code(check_program_restore(Mover::B, USABLE, &[read(at, 4096)])),
-            0
-        );
-        let last = PROGRAM_CACHE.end - 64;
-        assert_eq!(
-            code(check_program_restore(Mover::B, USABLE, &[read(last, 64)])),
-            0
-        );
-    }
-
-    #[test]
-    fn anything_else_is_refused() {
-        let at = PROGRAM_CACHE.base + 0x40;
-        // Out of the cache: the arena, a range that starts in it and runs below, and past L1.
-        for e in [read(DATA.base, 4096), read(PROGRAM_CACHE.base - 64, 128)] {
-            assert_eq!(
-                code(check_program_restore(Mover::B, USABLE, &[e])),
-                dm::error::RANGE,
-                "{e:x?}"
-            );
-        }
-        assert_ne!(
-            code(check_program_restore(
-                Mover::B,
-                USABLE,
-                &[read(PROGRAM_CACHE.end - 64, 128)]
-            )),
-            dm::error::NONE
-        );
-        // Not a plain read.
-        let mut w = read(at, 64);
-        w[0] = op::WRITE;
-        assert_eq!(
-            code(check_program_restore(Mover::B, USABLE, &[w])),
-            dm::error::OP
-        );
-        // On NC, which only writes.
-        assert_eq!(
-            code(check_program_restore(Mover::NC, USABLE, &[read(at, 64)])),
-            dm::error::DIRECTION
-        );
-        // A misaligned GDDR offset, an empty list and one too long.
-        let mut m = read(at, 64);
-        m[3] += 16;
-        assert_eq!(
-            code(check_program_restore(Mover::B, USABLE, &[m])),
-            dm::error::ALIGNMENT
-        );
-        assert_eq!(
-            code(check_program_restore(Mover::B, USABLE, &[])),
-            dm::error::LENGTH
-        );
-        let long = vec![read(at, 64); dm::LIST_MAX as usize + 1];
-        assert_eq!(
-            code(check_program_restore(Mover::B, USABLE, &long)),
-            dm::error::LENGTH
-        );
-    }
-}
+/// Split barriers from a mover's start (`tensix_isa::dm::SPLIT_BARRIERS`): on (Inkling
+/// 2 Mini -2.73%; `docs/learnings/streaming-dataflow-architecture.md`). A session turns them off only for gates
+/// comparing the two (`Session::set_split_barriers`).
+pub const SPLIT_BARRIERS_DEFAULT: bool = true;

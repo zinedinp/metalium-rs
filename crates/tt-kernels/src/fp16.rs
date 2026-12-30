@@ -22,8 +22,6 @@
 //! coprocessor's own conversions stay available as measurement variants
 //! ([`Narrowing::Rounded`], [`Narrowing::RawPacker`], [`Widening::SrcRaw`]) so
 //! the probe can record what they do.
-use std::sync::Arc;
-
 use tensix_isa::{
     backend::{self, Before, ConfigWords},
     cfg::generated::{global, thcon},
@@ -36,8 +34,14 @@ use tt_device::Transport;
 
 use crate::{
     bf16::Bf16Tensor,
+    code::Programs,
     datapath,
-    sfpu::{kernel, Cond, Format, LReg, Program},
+    matmul::{late_math, LateMath},
+    memo::KeptPrograms,
+    sfpu::{
+        kernel::{self, LayoutKey},
+        Cond, Format, LReg, Program,
+    },
     tensor::{
         DramAlloc, DramTensor, Elem, Job, Pad, Placement, Result, Step, TensorError, TransferBatch,
         Work,
@@ -92,7 +96,7 @@ impl Fp16Tensor {
 }
 
 /// How F32 becomes FP16.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Narrowing {
     /// Exact binary16 by SFPU integer arithmetic and a halfword compaction.
     /// The shipped path.
@@ -106,7 +110,7 @@ pub enum Narrowing {
 }
 
 /// How FP16 becomes F32.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Widening {
     /// Exact binary16 by halfword expansion and SFPU integer arithmetic.
     /// The shipped path.
@@ -311,17 +315,17 @@ pub fn widen() -> Vec<Instruction> {
     p.finish()
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
 enum Mode {
     Narrow(Narrowing),
     Widen(Widening),
 }
 
-fn roles(layout: &kernel::Layout, mode: Mode) -> [Vec<Instruction>; 3] {
+fn roles(layout: &kernel::Layout, mode: Mode, late: LateMath) -> [Vec<Instruction>; 3] {
     let s = layout.sems;
     let mut unpack = datapath::thread_config();
     unpack.extend(datapath::clear_unpacker0_adcs());
-    let mut math = crate::matmul::math_prelude();
+    let mut math = crate::matmul::conversion_math(mode != Mode::Widen(Widening::SrcRaw), late);
     if mode == Mode::Widen(Widening::SrcRaw) {
         // Eight 128-datum chunks through SrcA and MOVA2D, as BF16 does.
         unpack = datapath::src_thread_config();
@@ -419,7 +423,12 @@ fn roles(layout: &kernel::Layout, mode: Mode) -> [Vec<Instruction>; 3] {
 fn jobs(input: &Placement, output: &Placement, mode: Mode) -> Result<Vec<Job>> {
     let layout = kernel::plan_layout(1, kernel::Operands::Unary)
         .map_err(|e| TensorError::Shape(e.to_string()))?;
-    let roles = Arc::new(roles(&layout, mode));
+    static KEPT: KeptPrograms<(LayoutKey, Mode, LateMath), Programs> =
+        KeptPrograms::new("FP16 conversion programs");
+    let key = (layout.key(), mode, late_math());
+    let programs = KEPT.get_or_build(key, &layout, |keep, &(_, mode, late), layout| {
+        keep.plain(roles(layout, mode, late))
+    });
     let (a, out) = (layout.a_at, layout.out_at);
     let halfwords = |src: u64, dst: u64, src_stride: u32, dst_stride: u32| {
         [
@@ -475,13 +484,7 @@ fn jobs(input: &Placement, output: &Placement, mode: Mode) -> Result<Vec<Job>> {
                     what: "FP16 gather",
                     entries: gather,
                 },
-                Step::Kernel {
-                    roles: roles.clone(),
-                    init: layout.init.clone(),
-                    mop: Box::new([None; 3]),
-                    loops: Default::default(),
-                    half: None,
-                },
+                Step::kernel(programs.clone(), layout.init.clone(), None),
                 Step::List {
                     what: "FP16 scatter",
                     entries: scatter,
@@ -542,34 +545,20 @@ pub(crate) fn compress(
         cols: input.cols,
         placement: alloc.alloc_slots(input.placement.tiles(), TILE_SLOT)?,
     };
-    let built = (|| {
-        if narrowing != Narrowing::Integer {
-            let jobs = jobs(&input.placement, &output.placement, Mode::Narrow(narrowing))?;
-            return Ok((jobs, None));
-        }
-        let staged = DramTensor::alloc(alloc, input.rows, input.cols)?;
-        staged.set_pad(Pad::Undefined);
-        let built = jobs(&input.placement, &staged.placement, Mode::Narrow(narrowing)).and_then(
-            |mut jobs| {
-                jobs.extend(compact_jobs(&staged.placement, &output.placement)?);
-                Ok(jobs)
-            },
-        );
-        match built {
-            Ok(jobs) => Ok((jobs, Some(staged))),
-            Err(error) => {
-                alloc.free(&staged.placement);
-                Err(error)
-            }
-        }
-    })();
-    match built {
-        Ok((jobs, staged)) => Ok((output, jobs, staged)),
-        Err(error) => {
-            alloc.free(&output.placement);
-            Err(error)
-        }
+    if narrowing != Narrowing::Integer {
+        let jobs = jobs(&input.placement, &output.placement, Mode::Narrow(narrowing))?;
+        return Ok((output, jobs, None));
     }
+    let staged = DramTensor::alloc(alloc, input.rows, input.cols)?;
+    staged.set_pad(Pad::Undefined);
+    // A tile's two stages are one job. Nothing orders an op's jobs across units, so a second stage
+    // in a job of its own read the staged tile before the first had written it.
+    let mut jobs = jobs(&input.placement, &staged.placement, Mode::Narrow(narrowing))?;
+    let compact = compact_jobs(&staged.placement, &output.placement)?;
+    for (job, compact) in jobs.iter_mut().zip(compact) {
+        job.extend(compact);
+    }
+    Ok((output, jobs, Some(staged)))
 }
 
 pub(crate) fn expand(
@@ -578,13 +567,7 @@ pub(crate) fn expand(
     widening: Widening,
 ) -> Result<Work> {
     let out = DramTensor::alloc(alloc, input.rows, input.cols)?;
-    let jobs = match jobs(&input.placement, &out.placement, Mode::Widen(widening)) {
-        Ok(jobs) => jobs,
-        Err(error) => {
-            alloc.free(&out.placement);
-            return Err(error);
-        }
-    };
+    let jobs = jobs(&input.placement, &out.placement, Mode::Widen(widening))?;
     out.set_pad(Pad::Undefined);
     let desc = crate::graph::OpDesc::placed("fp16 widen", [&input.placement], [&out.placement]);
     Ok(Work { out, jobs, desc })
@@ -622,10 +605,7 @@ impl<T: Transport> crate::session::Session<T> {
             // Freed after the jobs that read it; the scheduler defers the free.
             let _ = self.free(staged);
         }
-        if let Err(error) = submitted {
-            self.dram_alloc()?.free(&out.placement);
-            return Err(error);
-        }
+        submitted?;
         Ok(out)
     }
 
@@ -642,10 +622,7 @@ impl<T: Transport> crate::session::Session<T> {
         widening: Widening,
     ) -> Result<DramTensor> {
         let Work { out, jobs, desc } = expand(self.dram_alloc()?, input, widening)?;
-        if let Err(error) = self.submit_jobs(jobs, desc, RESET_BUDGET) {
-            self.dram_alloc()?.free(&out.placement);
-            return Err(error);
-        }
+        self.submit_jobs(jobs, desc, RESET_BUDGET)?;
         Ok(out)
     }
 
@@ -753,6 +730,23 @@ pub mod host {
 mod tests {
     use super::host::{f16_to_f32, f32_to_f16};
     use super::*;
+
+    /// The unpacker writes `Dst` with nothing ordering it after the math role's start
+    /// (`step94_bfp_storage`'s late math thread): that role must not clear it.
+    #[test]
+    fn a_math_role_whose_tile_is_unpacked_to_dst_does_not_clear_it() {
+        let layout = crate::sfpu::kernel::plan_layout(1, crate::sfpu::kernel::Operands::Unary);
+        let layout = layout.unwrap();
+        let clear = tensix_isa::isa::generated::encode::zeroacc(3, 0, 0, 0).unwrap();
+        for mode in [
+            Mode::Narrow(Narrowing::Integer),
+            Mode::Narrow(Narrowing::Rounded),
+            Mode::Narrow(Narrowing::RawPacker),
+            Mode::Widen(Widening::Integer),
+        ] {
+            assert!(!roles(&layout, mode, Default::default())[1].contains(&clear));
+        }
+    }
 
     fn run(program: &[Instruction], values: &[u32]) -> Vec<u32> {
         let mut model = crate::sfpu::interp::Vector::new();

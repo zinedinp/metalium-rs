@@ -14,8 +14,9 @@
 //! | none | inner parallel | the row's tile for every item (`flags` 1) |
 //! | outer parallel | none | the column's tile as it lies (`READ_RUN_COL_AS_IT_LIES`), once a run where held |
 //! | outer parallel, wrapped | inner parallel | the wrapped rows, a `READ_RUN` a wrap (`tensor::block_reads`) |
+//! | column blocks of `by` tiles | none | tile row `t / by` for item `t`, as it lies (`READ_RUN_COL_AS_IT_LIES` over a grid `by` wide) |
 //! | parallel | reduction | each item's tiles in turn, row-major |
-//! | reduction | parallel | each item's tiles in turn, column-major (`flags` 4) |
+//! | reduction | parallel | each item's tiles in turn, column-major (`READ_RUN_COLUMN_MAJOR`) |
 //!
 //! A domain of two parallel iterators and one reduction iterator, its runs blocks
 //! ([`super::distribute::Deal::blocks`]), reads its **contraction pair** as one `GATHER`: the
@@ -91,10 +92,9 @@ pub fn jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Vec<
                 entries: gather,
             },
             Step::Kernel {
-                roles: code.roles,
+                programs: code.programs,
                 init: code.init,
                 mop: Box::new([None; 3]),
-                loops: code.loops,
                 half,
             },
             Step::List {
@@ -192,10 +192,9 @@ pub fn chunked_jobs(op: &TileOp, chunk: usize) -> Result<Vec<Job>> {
                 entries: gather,
             });
             steps.push(Step::Kernel {
-                roles: code.roles,
+                programs: code.programs,
                 init: code.init,
                 mop: Box::new([None; 3]),
-                loops: code.loops,
                 half: None,
             });
             let mut scatter = Vec::with_capacity(3);
@@ -226,8 +225,10 @@ fn run_record(first: usize, count: usize, at: u64, flags: u32, ct: usize, rt: u3
 
 fn tiles_of(a: &Access) -> Result<tensix_isa::dm::record::TensorRef> {
     match &a.layout {
-        Layout::Tiles(r) | Layout::Packed { tiles: r, .. } => Ok(*r),
-        Layout::PackedRow(_) => Err(TensorError::Shape(
+        Layout::Tiles(r) | Layout::Packed { tiles: r, .. } | Layout::Stacked { tiles: r, .. } => {
+            Ok(*r)
+        }
+        Layout::PackedRow(_) | Layout::StackedRows { .. } => Err(TensorError::Shape(
             "an operand read packed one row is not a tile edge".into(),
         )),
     }
@@ -278,7 +279,25 @@ fn read(
                         iter: c,
                         wrap: None,
                     },
-                ) if c == *inner => push(run_record(run.start, len, at, 1, ct, 0)),
+                ) if c == *inner => push(run_record(
+                    run.start,
+                    len,
+                    at,
+                    record::READ_RUN_BROADCAST_ROW,
+                    ct,
+                    0,
+                )),
+                // A column-block operand: item `t` (row-major over the domain) reads tile row
+                // `t / by` of the operand's one tile column, the column broadcast's count over a
+                // grid `by` tiles wide, its tile read as it lies.
+                (Dim::Blocks { by }, Dim::Fixed) if by > 0 && ct % by == 0 => push(run_record(
+                    run.start,
+                    len,
+                    at,
+                    record::READ_RUN_COL_AS_IT_LIES,
+                    by,
+                    0,
+                )),
                 (Dim::Iter { iter, wrap: None }, Dim::Fixed) if iter == *outer => {
                     let count = if held { 1 } else { len };
                     push(run_record(
@@ -328,7 +347,7 @@ fn read(
                 span.start,
                 span.len(),
                 at,
-                4,
+                record::READ_RUN_COLUMN_MAJOR,
                 tiles(*p),
                 tiles(*k) as u32,
             )),
@@ -370,7 +389,7 @@ fn block_reads(first: usize, count: usize, period: usize, at: u64, ct: usize) ->
 /// A result's tiles for one run, from the slots at `at`.
 fn write(r: &Access, run: &std::ops::Range<usize>, at: u64, out: &mut Vec<[u32; 8]>) {
     match &r.layout {
-        Layout::Tiles(t) | Layout::Packed { tiles: t, .. } => {
+        Layout::Tiles(t) | Layout::Packed { tiles: t, .. } | Layout::Stacked { tiles: t, .. } => {
             let t = t.encode();
             out.extend([
                 [
@@ -390,6 +409,13 @@ fn write(r: &Access, run: &std::ops::Range<usize>, at: u64, out: &mut Vec<[u32; 
         Layout::PackedRow(twin) => {
             out.extend(tensor::packed_twin_writes(twin, run.start, run.len(), at))
         }
+        Layout::StackedRows { stack, rows } => out.extend(tensor::stack_writes(
+            stack,
+            *rows,
+            run.clone(),
+            at + tensix_isa::dm::TILE_DATA,
+            tensix_isa::dm::TILE_SLOT,
+        )),
     }
 }
 
@@ -450,6 +476,59 @@ fn edge_format(a: &Access, of: fn(tensix_isa::tile::L1Format) -> Option<u32>) ->
     of(f.l1()).ok_or_else(|| TensorError::Shape(format!("no gather reads a {f:?} edge")))
 }
 
+/// A gather's flags and `B` reference for a transposed `B` read a channel's run a request
+/// ([`super::Microkernel::channel_runs`], `tensor::channel_runs`): `op(B)`'s one column is `B`'s
+/// tiles `first..first + count` (`br`, the record's), and an interleaved tensor over `n` channels
+/// is, slot for slot, the same tensor laid by column over a grid `n` tiles wide (`TensorRef`:
+/// tile `t` on channel `t % n` at slot `t / n` either way, column `t % n` row `t / n`). With
+/// `first` on a channel boundary, the record reads that grid's `n` columns, `count / n` rows each
+/// from row `first / n`, by column into L1 (`record::REF_L1_BY_COLUMN`, `record::BSpan`): run
+/// `c` is `K` tiles `c, c + n, ...`, which the body's pairs name there. The tiles land whole, as
+/// the unpacker transposes them (so the record names `B` untransposed); `A` is the packed row's,
+/// read before the gather, never by it.
+fn channel_runs(
+    flags: u32,
+    br: tensix_isa::dm::record::TensorRef,
+    n: usize,
+    count: usize,
+    cols: std::ops::Range<usize>,
+) -> Result<(u32, [[u32; 8]; 2])> {
+    let first = br.first as usize;
+    if cols != (0..1)
+        || br.col_tiles != 0
+        || br.n as usize != n
+        || n == 0
+        || count % n != 0
+        || first % n != 0
+        || flags & record::GATHER_A_RESIDENT == 0
+        || flags & record::GATHER_B_TRANSPOSED == 0
+        || flags & record::GATHER_B_UNPACK_TRANSPOSE == 0
+    {
+        return Err(TensorError::Shape(format!(
+            "a gather of `B` by channel runs takes one column of a transposed, interleaved `B` \
+             whose {count} tiles from tile {first} make whole runs over its {n} channels, beside \
+             a resident `A` (columns {cols:?}, flags {flags:#x})"
+        )));
+    }
+    let run = count / n;
+    let columns = tensix_isa::dm::record::TensorRef {
+        ct: n as u32,
+        col_tiles: (first / n + run) as u32,
+        // A reference laid by column names no slot: the gather's format flags size it.
+        slot: 0,
+        ..br
+    };
+    let mut b = columns.encode();
+    b[0][4] |= record::REF_L1_BY_COLUMN;
+    crate::tensor::CHANNEL_RUN_GATHERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // The count of `K` tiles is the run's, `B` untransposed: bits 8-24 and its transpose flags.
+    let kt_bits = ((1u32 << 25) - 1) & !0xff;
+    let flags =
+        (flags & !kt_bits & !record::GATHER_B_TRANSPOSED & !record::GATHER_B_UNPACK_TRANSPOSE)
+            | (run as u32) << 8;
+    Ok((flags, b))
+}
+
 /// The jobs of a contraction dealt in blocks: a job a block, three steps a chunk of its terms, the
 /// chunks as the reduction's contract says:
 /// - [`Combine::InDst`]: one chunk of every term, staged in alternating halves where the deal is
@@ -461,7 +540,8 @@ fn edge_format(a: &Access, of: fn(tensix_isa::tile::L1Format) -> Option<u32>) ->
 /// A held first operand ([`Microkernel::holds`]) is not read again by a unit's run that needs
 /// the same tiles in the same slots: a packed one reads none, a tiled one is marked resident
 /// (`GATHER_A_RESIDENT`). A unit's first run, staged in place, reads its `STREAM`ed operand
-/// ahead where [`TileOp::ahead`] allows (a `BUSY_PREFETCH` list, the gather waiting for it).
+/// ahead where [`TileOp::ahead`] allows (a `BUSY_PREFETCH` list, the gather waiting for it); a unit's
+/// first block of one tile row reads its first two chunks' `B`, which fill both halves.
 fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Vec<Job>> {
     let units = units.max(1);
     let (pair, [p, k, q]) = contraction(op)?;
@@ -473,9 +553,10 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
     let weight = op.weight();
     let (a, b) = (&op.operands[pair.a], &op.operands[pair.b]);
     let (ra, rb) = (tiles_of(a)?, tiles_of(b)?);
-    let row = match a.layout {
-        Layout::Packed { row, .. } => Some(row),
-        _ => None,
+    let (row, stacked) = match a.layout {
+        Layout::Packed { row, .. } => (Some(row), None),
+        Layout::Stacked { rows, stack, .. } => (None, Some((stack, 32 / rows))),
+        _ => (None, None),
     };
     let result = op
         .results
@@ -490,6 +571,15 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
     if b_by_column && (pair.transposed[1] || rb.col_tiles == 0) {
         return Err(TensorError::Shape(
             "a body takes `B` by column, but `B` is transposed or not laid by column".into(),
+        ));
+    }
+    let b_runs = op.body.channel_runs(pair.b);
+    if b_runs.is_some() && (!pair.transposed[1] || !unpack_b || rb.col_tiles != 0 || row.is_none())
+    {
+        return Err(TensorError::Shape(
+            "a body takes `B` a channel's run after another, but `B` is not a transposed, \
+             interleaved operand beside a packed `A`"
+                .into(),
         ));
     }
     let holds = op.body.holds(pair.a);
@@ -520,7 +610,7 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
         let last_row = rows.end == rt && ragged != 0;
         let live = if last_row { ragged as u32 } else { 32 };
         // `A` read to its live rows: one row of each tile for a one-row product.
-        let thin = match last_row && a.live_rows && !ta && row.is_none() {
+        let thin = match last_row && a.live_rows && !ta && row.is_none() && stacked.is_none() {
             true if ragged <= 16 => ragged as u32,
             _ => 0,
         };
@@ -597,16 +687,25 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
                     row[1],
                 ]);
             }
+            // The tiles of a stacked `A` that hold a chunk's terms.
+            if let Some((stack, each)) = stacked {
+                let r = stack.encode();
+                let first = k0 / each;
+                let tiles = (k0 + count).div_ceil(each) - first;
+                let ct = stack.ct;
+                let run = [record::READ_RUN, first as u32, tiles as u32, at as u32];
+                gather.extend([[run[0], run[1], run[2], run[3], 0, ct, 0, 0], r[0], r[1]]);
+            }
             // The record names `A` from the first term its slots hold, `B` from the chunk's.
             let (mut ar, mut br) = (ra, rb);
             let a0 = terms.start;
             ar.first += if ta { a0 * ar.ct as usize } else { a0 } as u32;
             br.first += if tb { k0 } else { k0 * br.ct as usize } as u32;
-            let flags = u32::from(ta)
-                | u32::from(tb) << 1
+            let flags = if ta { record::GATHER_A_TRANSPOSED } else { 0 }
+                | if tb { record::GATHER_B_TRANSPOSED } else { 0 }
                 | record::gather_rows(thin)
                 | (count as u32) << 8
-                | if skip_a || resident || row.is_some() {
+                | if skip_a || resident || row.is_some() || stacked.is_some() {
                     record::GATHER_A_RESIDENT
                 } else {
                     0
@@ -633,6 +732,16 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
             if b_by_column {
                 bre[0][4] |= record::REF_L1_BY_COLUMN;
             }
+            // A body that takes a transposed `B` a channel's run after another has its gather
+            // read the same tiles as a `B` laid by column, a run a request (`channel_runs`).
+            let (flags, cols_word) = match b_runs {
+                Some(n) => {
+                    let (f, b) = channel_runs(flags, br, n, count, cols.clone())?;
+                    bre = b;
+                    (f, [0, n as u32])
+                }
+                None => (flags, [cols.start as u32, cols.len() as u32]),
+            };
             let mut gather = tensor::probe_gather(
                 gather,
                 [
@@ -643,8 +752,8 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
                         b_at as u32,
                         rows.start as u32,
                         rows.len() as u32,
-                        cols.start as u32,
-                        cols.len() as u32,
+                        cols_word[0],
+                        cols_word[1],
                     ],
                     are[0],
                     are[1],
@@ -720,16 +829,61 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
                     entries: early,
                 });
             }
+            // A decode step's block: `B`'s halves of the unit's first two chunks, each chunk's own
+            // record split in two, `B`'s reads ahead and `A`'s in place. The first chunk's
+            // half is the upper one (`matmul::BlockStreamLayout::placed`), so it alone may be free: the
+            // second's goes with it or not at all, and only the first's list waits for the reads.
+            let led = matches!(steps.first(),
+                Some(Step::List { what, .. }) if *what == tensor::BUSY_PREFETCH);
+            let block_ahead = matches!(combine, Combine::L1Halves { .. })
+                && (c == 0 || led)
+                && row.is_none()
+                && rows.len() == 1
+                && c < 2
+                && j < units
+                && !skip_b
+                && (!tb || unpack_b)
+                && (b_by_column || rb.col_tiles == 0)
+                && op
+                    .ahead
+                    .get(unit)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|top| b_at >= top);
+            let record = gather.iter().position(|e| e[0] == record::GATHER);
+            if let (true, Some(at)) = (block_ahead, record) {
+                let mut early = gather[at..at + super::ahead::GATHER_ENTRIES].to_vec();
+                early[0][1] |= record::GATHER_A_RESIDENT | record::GATHER_PREFETCH;
+                gather[at][1] |= record::GATHER_B_RESIDENT;
+                if c == 0 {
+                    // It drains both chunks' reads: they share the prefetch's transaction ID.
+                    gather.push([
+                        tensix_isa::dm::op::WAIT,
+                        tensix_isa::dm::WAIT_PREFETCH,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ]);
+                    steps.push(Step::List {
+                        what: tensor::BUSY_PREFETCH,
+                        entries: early,
+                    });
+                } else if let Some(Step::List { entries, .. }) = steps.first_mut() {
+                    entries.extend(early);
+                }
+            }
             steps.extend([
                 Step::List {
                     what: gather_what,
                     entries: gather,
                 },
                 Step::Kernel {
-                    roles: code.roles,
+                    programs: code.programs,
                     init: code.init,
                     mop: Box::new(code.mop),
-                    loops: code.loops,
                     half,
                 },
                 Step::List {

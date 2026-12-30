@@ -48,7 +48,7 @@ fn conditions(card: usize) {
 }
 
 /// The device a model benchmark attaches: every tile of the card, as burn-tt opens one by default
-/// (`docs/plans/tt-metal-parity.md` W6), unless `TT_TILES` says otherwise. The gate tile alone
+/// (`TtConfig`'s default), unless `TT_TILES` says otherwise. The gate tile alone
 /// cannot hold a 1.7B step's programs: a capture overflows its program cache.
 fn bench_config() -> Config {
     Config {
@@ -56,6 +56,17 @@ fn bench_config() -> Config {
             .is_err()
             .then_some(burn_tt::TileChoice::All),
         ..Config::default()
+    }
+}
+
+/// [`bench_config`], attached under the contract the bench's traces are captured under
+/// ([`bench_contract`]). A bench that compares a trace with the eager schedule needs it: the
+/// model's own contract is a scope around the capture (`burn_tt::with_numerics`), and the eager
+/// steps outside it would run under the reference contract.
+fn contract_config() -> Config {
+    Config {
+        numerics: weight_storage_probe().is_none().then(|| bench_contract().0),
+        ..bench_config()
     }
 }
 
@@ -136,7 +147,7 @@ fn measure(key: &str, mut forward: impl FnMut() -> Vec<f32>) -> Vec<f32> {
     last
 }
 
-/// What a captured trace is made of (`docs/completed-plans/replay-fixed-cost.md`, P0): its ops, the
+/// What a captured trace is made of (`docs/guide/traced-execution.md`): its ops, the
 /// barriers among them, how many units each op ran on (a unit whose share of the op is only the
 /// barrier entry sat it out), and by the Burn op that queued each (`OpRecord::label`). Reported as
 /// `BENCH` counts under `key`; the table goes to stderr, and the whole list, one op a line, to the
@@ -687,6 +698,32 @@ fn smollm2_decode_traced() {
     });
 }
 
+/// Decode steps reported by the length each attends to (`steps`, sorted: a step at `position`
+/// attends to the smallest length above it): `times` is `runs` runs' steps end to end, each run's
+/// first step at position `start`.
+fn report_by_bucket(name: &str, steps: &[usize], start: usize, runs: usize, times: &[f64]) {
+    let mut steps = steps.to_vec();
+    steps.sort_unstable();
+    let per = times.len() / runs.max(1);
+    let mut by: std::collections::BTreeMap<usize, Vec<f64>> = Default::default();
+    for (i, &t) in times.iter().enumerate() {
+        let pos = start + i % per.max(1);
+        let len = *steps
+            .iter()
+            .find(|&&l| l > pos)
+            .unwrap_or(steps.last().unwrap());
+        by.entry(len).or_default().push(t);
+    }
+    for (len, v) in by {
+        report(
+            &format!("{name}, decode step attending {len}, traced"),
+            "ms",
+            "host",
+            Stats::of(v),
+        );
+    }
+}
+
 /// The chunk size of a traced prefill (`Llama::step_chunk`: `c` prompt tokens from a start position,
 /// both tensors): for each `c` of `PREFILL_CHUNKS`, one chunk captured on a fresh 512-position cache
 /// with the cache as state, then replays timed. A prompt of `len` tokens costs `ceil(len / c)`
@@ -924,7 +961,7 @@ fn smollm2_decode_with_the_embedding_lookup() {
 ///
 /// The model runs on `burn_tt::Tt` (burn-fusion over `TtBackend`, with its fusers) for the
 /// warm-up, the captures and the validation; `TT_GEN_FUSION=0` runs it on `TtBackend` itself,
-/// its rows named "on TtBackend" (`docs/completed-plans/decode-small-ops.md` F0; gates
+/// its rows named "on TtBackend" (`docs/guide/kernel-fusion.md`; gates
 /// `step193_fusion_decode_trace`, `step194_fused_sigmoid_silu`).
 #[test]
 #[ignore = "a benchmark: cargo xtask bench --filter silicon_bench_models"]
@@ -934,7 +971,8 @@ fn traced_generation() {
         .unwrap_or(512);
     // The model (`TT_GEN_MODEL`): its preset and the weights `cargo xtask fetch-weights` puts in
     // place. burn-flex's baseline takes `TT_GEN_FLEX_SAMPLES` samples (SmolLM2-1.7B on the host
-    // takes about a minute a sample), and each generation `TT_GEN_NEW` tokens.
+    // takes about a minute a sample; 0 leaves the baseline out), and each generation `TT_GEN_NEW`
+    // tokens. `TT_GEN_CHECKPOINT` times a quantized checkpoint of the model ([`quantized`]).
     let name = std::env::var("TT_GEN_MODEL").unwrap_or_else(|_| "smollm2-135m".into());
     let config = match name.as_str() {
         "smollm2-135m" => SMOLLM2_135M,
@@ -950,7 +988,7 @@ fn traced_generation() {
     let flex_samples = env("TT_GEN_FLEX_SAMPLES", SAMPLES);
     let new = env("TT_GEN_NEW", 64);
     // burn-flex, eager, growing cache.
-    {
+    if flex_samples > 0 {
         let (m, _) =
             Llama::<Flex>::pretrained(&config, &name, Precision::F32, &FlexDevice).unwrap();
         for len in GEN_PROMPTS {
@@ -1011,7 +1049,7 @@ fn traced_generation() {
         buckets,
         new,
     };
-    with_device(bench_config(), |d| {
+    with_device(contract_config(), |d| {
         conditions(card());
         if std::env::var("TT_GEN_FUSION").is_ok_and(|v| v == "0") {
             traced_generation_on::<TtBackend>(&d, &run, " on TtBackend");
@@ -1021,7 +1059,7 @@ fn traced_generation() {
     });
 }
 
-/// Batched decode (roadmap W3, `docs/plans/batched-decode.md` P1): `TT_GEN_MODEL` decoding a
+/// Batched decode (`crates/tt-models/README.md`): `TT_GEN_MODEL` decoding a
 /// batch of sequences together (`tt_models::batched::TracedBatch`), every one at one shared
 /// position, at each batch of `TT_GEN_BATCH` (`1,8,16,32`), after each of [`GEN_PROMPTS`].
 ///
@@ -1112,7 +1150,8 @@ fn traced_batched_generation() {
         tt_kernels::tensor::probe_skip_a_reads(skip_a);
         for &batch in &batches {
             let t0 = Instant::now();
-            let b = TracedBatch::<_, burn_tt::Tt>::new(&m, &shapes, batch, &d).unwrap();
+            let b = TracedBatch::<_, burn_tt::Tt>::new(&m, &shapes, batch, &d)
+                .unwrap_or_else(|e| panic!("{e}"));
             let key = format!("{name} batched generation, batch {batch}{probe}");
             report(
                 &format!("{key}, build ({max_len}-position cache)"),
@@ -1353,8 +1392,8 @@ fn weight_storage_probe() -> Option<Option<tt_models::quant::Format>> {
 /// `TT_PROBE_FREE_OPS` (comma-separated Burn op labels, the profile mode's: `float_add`,
 /// `tt_silu_mul`, `float_cast`, ...): every element-wise op charged to one of them is left out, its
 /// result one of its operands or a stand-in ([`burn_tt::probe_free`]): a fusion family's bound, the
-/// step as if those ops were fused away for nothing (review G2.0,
-/// `docs/plans/kernel-ceiling-and-l2-graph.md`). **Timing only.** Returns the tag to add to a run's
+/// step as if those ops were fused away for nothing (`burn_tt::probe_free`,
+/// `docs/guide/kernel-fusion.md`). **Timing only.** Returns the tag to add to a run's
 /// name ("" when unset).
 fn probe_free_ops() -> String {
     let labels: Vec<&'static str> = std::env::var("TT_PROBE_FREE_OPS").map_or(Vec::new(), |v| {
@@ -1427,15 +1466,42 @@ fn bench_contract() -> (burn_tt::Numerics, tt_models::quant::WeightOptions) {
             f32_activations,
             untied_head,
             f32_kv_cache,
-            host_embedding: false,
-            kv_block_float: None,
         },
     )
 }
 
-/// The plan a bench's model is stored by: [`weight_storage_probe`]'s, else [`bench_contract`]'s.
+/// The checkpoint `tt-quant export` wrote that [`traced_generation`] and
+/// [`traced_generation_stream_ceiling`] time in place of `TT_GEN_MODEL`'s own weights:
+/// `TT_GEN_CHECKPOINT`, its absolute directory.
+fn quantized() -> Option<(String, tt_models::quant::QuantManifest)> {
+    let dir = std::env::var("TT_GEN_CHECKPOINT").ok()?;
+    let manifest = tt_models::quant::QuantManifest::read(dir.as_ref());
+    Some((dir, manifest.unwrap_or_else(|e| panic!("{e}"))))
+}
+
+/// The plan a bench's model is stored by: [`weight_storage_probe`]'s, else a [`quantized`]
+/// checkpoint's, else [`bench_contract`]'s.
 fn bench_plan() -> tt_models::quant::Plan {
     use tt_models::quant::Plan;
+    if let (None, Some((_, manifest))) = (weight_storage_probe(), quantized()) {
+        // The manifest names the fused matrices, `weight_bytes` counts the unfused ones.
+        let parts = [
+            ("qkv", &["q_proj", "k_proj", "v_proj"][..]),
+            ("gate_up", &["gate_proj", "up_proj"]),
+            ("embed_tokens", &["embed_tokens", "lm_head"]),
+        ];
+        return manifest
+            .formats
+            .iter()
+            .fold(Plan::new(), |plan, (name, f)| {
+                match parts.iter().find(|(whole, _)| name.contains(whole)) {
+                    Some((whole, parts)) => parts
+                        .iter()
+                        .fold(plan, |plan, part| plan.rule(&name.replace(whole, part), *f)),
+                    None => plan.rule(name, *f),
+                }
+            });
+    }
     match weight_storage_probe() {
         Some(Some(format)) => Plan::stored_weights(format),
         Some(None) => Plan::new(),
@@ -1463,6 +1529,13 @@ fn bench_model<B: burn_tt::storage::StorageBackend>(m: Llama<B>, fused: bool) ->
         };
     }
     let (numerics, options) = bench_contract();
+    if let Some((dir, manifest)) = quantized() {
+        println!(
+            "BENCH {{\"kind\":\"conditions\",\"numerics\":\"{}\",\"checkpoint\":\"{dir}\"}}",
+            numerics.name()
+        );
+        return m.for_inference_as(numerics, options, &manifest.plan());
+    }
     println!(
         "BENCH {{\"kind\":\"conditions\",\"numerics\":\"{}\",\"mlp_bfp4\":{},\"untied_head\":{},\"f32_kv_cache\":{}}}",
         numerics.name(),
@@ -1504,15 +1577,13 @@ fn weight_bytes<B: burn::tensor::backend::Backend>(m: &Llama<B>) -> f64 {
                 path
             };
             let format = match self.1.format(&path) {
-                Format::Bf16Stored => TileFormat::BF16,
+                Format::Bf16Stored | Format::Bf16 => TileFormat::BF16,
                 Format::Bfp8 => TileFormat::BFP8,
                 Format::Bfp4 => TileFormat::BFP4,
                 Format::Bfp2 => TileFormat::BFP2,
                 _ => TileFormat::FP32,
             };
-            let image = format.image();
-            let datum = (image.total_bytes() - image.header_bytes()) as f64
-                / TileFormat::TILE_DATUMS as f64;
+            let datum = format.data_bytes() as f64 / TileFormat::TILE_DATUMS as f64;
             self.2 += p.val().shape().num_elements() as f64 * datum;
         }
     }
@@ -1546,9 +1617,7 @@ fn qwen_step_bytes<B: burn::tensor::backend::Backend>(
                 (2, Format::Bfp2) => TileFormat::BFP2,
                 _ => TileFormat::FP32,
             };
-            let image = format.image();
-            let datum = (image.total_bytes() - image.header_bytes()) as f64
-                / TileFormat::TILE_DATUMS as f64;
+            let datum = format.data_bytes() as f64 / TileFormat::TILE_DATUMS as f64;
             self.2 += p.val().shape().num_elements() as f64 * datum;
         }
     }
@@ -1580,7 +1649,8 @@ fn traced_generation_on<B: tt_models::generate::TracedBackend>(
     let prompt = |len: usize| gen_prompt(len, config.vocab);
     {
         let d = *d;
-        let (m, _) = Llama::<B>::pretrained(config, name, Precision::F32, &d).unwrap();
+        let weights = quantized().map_or(name.to_string(), |(dir, _)| dir);
+        let (m, _) = Llama::<B>::pretrained(config, &weights, Precision::F32, &d).unwrap();
         // What a decode step reads at least: every parameter once, in its stored format (counted
         // before fusing).
         let weight_bytes = weight_bytes(&m);
@@ -1831,7 +1901,7 @@ fn traced_generation_on<B: tt_models::generate::TracedBackend>(
     }
 }
 
-/// The Phase 8 feasibility probe (`docs/completed-plans/decode-to-bandwidth.md`): what a decode step costs
+/// The weight stream's feasibility probe (`docs/guide/matmul.md`): what a decode step costs
 /// with its weight stream made free, and what its ops cost under a stream. **Timing only**: under
 /// the probe the products read no weights, so the tokens are not checked.
 ///
@@ -1847,7 +1917,7 @@ fn traced_generation_on<B: tt_models::generate::TracedBackend>(
 ///
 /// With `TT_PROBE_FREE_OPS` (comma-separated Burn op labels, e.g. `float_add,tt_silu_mul`), those
 /// element-wise ops are left out, for any model ([`probe_free_ops`]): the step with them made free,
-/// a fusion family's bound (H10, `docs/completed-plans/dataflow-compiler.md` F6.0; review G2.0).
+/// a fusion family's bound (H10, `docs/learnings/dataflow-compiler.md`).
 /// Timing only.
 ///
 /// With `TT_PROBE_UNORDER` (comma-separated op labels, e.g. `tt_silu_mul`), captures drop the
@@ -1855,7 +1925,7 @@ fn traced_generation_on<B: tt_models::generate::TracedBackend>(
 /// on into them as soon as its own work before is done, the overlap H5's pipeline could take with
 /// today's placement (F6.4). Timing only.
 ///
-/// **Over two cards** (`TT_TOPOLOGY=tp:0,1`, `docs/plans/tensor-parallelism.md` T4 item 12), the
+/// **Over two cards** (`TT_TOPOLOGY=tp:0,1`, `docs/guide/multi-card.md`), the
 /// step is decomposed: after each prompt's timed generations, one more (untimed) runs with the
 /// exchange meter armed ([`report_tp_meter`]: each exchange of one replay of the decode step, by
 /// what made the gathered result, its bytes and its stages on the E1 counters); with
@@ -1868,7 +1938,7 @@ fn traced_generation_on<B: tt_models::generate::TracedBackend>(
 /// Every capture also prints its space report (`SPACE` lines, [`tt_kernels::session::probe_space_report`]):
 /// what its ops take of a unit's `DATA`, the program cache and the stream. With `TT_PROBE_RESIDENCY=1`,
 /// its residency plan too (`RESIDENCY` lines, [`tt_kernels::residency::probe_residency_plan`]: what
-/// could stay in L1 between ops; `docs/completed-plans/planned-l1-residency.md` Phase 1).
+/// could stay in L1 between ops; `docs/guide/l1-residency.md`).
 ///
 /// The model is `TT_GEN_MODEL` (default SmolLM2-1.7B-Instruct), over a `TT_GEN_MAX_LEN`-position
 /// cache with the cache's default chunks (`Shapes::for_cache`, or the comma-separated
@@ -2134,7 +2204,7 @@ fn traced_generation_stream_ceiling() {
     probe_background_stream(background);
     // `TT_PROBE_CONTIGUOUS_B=<entry bytes>`: each one-row product's weight stream read from a
     // contiguous scratch in entries of that size, under B's own cap (`TT_IN_FLIGHT_CAP`), its
-    // products wrong (`tt_kernels::tensor::probe_contiguous_b`, `docs/plans/decode-bytes-in-flight.md`).
+    // products wrong (`tt_kernels::tensor::probe_contiguous_b`, `docs/guide/matmul.md`).
     let contiguous: Option<u32> = std::env::var("TT_PROBE_CONTIGUOUS_B")
         .ok()
         .filter(|v| v != "off")
@@ -2146,7 +2216,7 @@ fn traced_generation_stream_ceiling() {
     // `TT_PROBE_DEAL=even|<file>`: X10's probe, each one-row product's in-span columns dealt over
     // its prefetching units too, evenly or by the file's per-unit weights (whitespace-separated,
     // by unit index), over the session's own choice (`TT_EVEN_DEAL`, even by default); bit for bit
-    // (`tt_kernels::tensor::probe_deal`, `docs/plans/decode-bytes-in-flight.md`, "X10: evenness").
+    // (`tt_kernels::tensor::probe_deal`, `docs/guide/matmul.md`).
     let deal: Option<Vec<u32>> = std::env::var("TT_PROBE_DEAL")
         .ok()
         .filter(|v| v != "off")
@@ -2210,7 +2280,7 @@ fn traced_generation_stream_ceiling() {
         true => format!("{tag}, no exchanges (timing only)"),
         false => tag,
     };
-    // The Megatron layout's one-card oracle (T4 item 14), named in the keys.
+    // The Megatron layout's one-card oracle, named in the keys.
     let tag = match std::env::var("TT_ROW_PARALLEL").as_deref() {
         Ok("halves") => format!("{tag}, row-parallel halves"),
         _ => tag,
@@ -2224,7 +2294,9 @@ fn traced_generation_stream_ceiling() {
             std::env::var("TT_IN_FLIGHT_CAP").unwrap_or_default(),
             std::env::var("TT_STREAM_CAP_BF16").unwrap_or_default(),
         );
-        let (m, _) = Llama::<burn_tt::Tt>::pretrained(&config, &name, Precision::F32, &d).unwrap();
+        let weights = quantized().map_or(name.clone(), |(dir, _)| dir);
+        let (m, _) =
+            Llama::<burn_tt::Tt>::pretrained(&config, &weights, Precision::F32, &d).unwrap();
         let m = bench_model(m, true);
         // `TT_GEN_PROGRAM_LOG=<file>`: every unit's program cache calls through the builds and the
         // generations, one `unit<TAB>event` a line (`tt_kernels::program_cache::Event`): what
@@ -2259,7 +2331,7 @@ fn traced_generation_stream_ceiling() {
             |v| v.split(',').map(|n| n.trim().parse().unwrap()).collect(),
         );
         // The lengths a chunk attends to (`TT_GEN_PREFIXES`, comma-separated; `none` for the
-        // whole cache, as before `docs/plans/long-context.md` D2; default the step lengths).
+        // whole cache; `docs/guide/attention.md`; default the step lengths).
         let shapes = match std::env::var("TT_GEN_PREFIXES").as_deref() {
             Ok("none") => Shapes::new(max_len, &chunks).with_prefixes(&[]),
             Ok(v) => Shapes::new(max_len, &chunks).with_prefixes(
@@ -2270,11 +2342,12 @@ fn traced_generation_stream_ceiling() {
             Err(_) => Shapes::new(max_len, &chunks),
         };
         // The build, and a second one (with residency on, its plans cached: one capture a trace;
-        // `docs/completed-plans/planned-l1-residency.md` 2h).
+        // `docs/guide/l1-residency.md`).
         let build = |what: &str| {
             let t = std::time::Instant::now();
             let g = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                TracedGenerator::<_, burn_tt::Tt>::new(&m, &shapes, &d).unwrap()
+                TracedGenerator::<_, burn_tt::Tt>::new(&m, &shapes, &d)
+                    .unwrap_or_else(|e| panic!("{e}"))
             }))
             .unwrap_or_else(|p| {
                 write_log();
@@ -2286,7 +2359,7 @@ fn traced_generation_stream_ceiling() {
                 "host",
                 Stats::of(vec![t.elapsed().as_secs_f64() * 1e3]),
             );
-            // What the weights, the cache and the traces leave of GDDR (`long-context.md` 1.G).
+            // What the weights, the cache and the traces leave of GDDR (`docs/guide/l1-residency.md`).
             let (fullest, all) = burn_tt::gddr_free_bytes(d).unwrap();
             report(
                 &format!("{name} stream ceiling ({tag}), {what} build, GDDR free"),
@@ -2484,7 +2557,7 @@ fn qwen35_traced_generation_in<B: tt_models::generate::TracedBackend>(suffix: &s
         tiles: std::env::var_os("TT_TILES")
             .is_none()
             .then_some(burn_tt::TileChoice::All),
-        ..Config::default()
+        ..contract_config()
     };
     with_device(config, |d| {
         conditions(card());
@@ -2509,7 +2582,7 @@ fn qwen35_traced_generation_in<B: tt_models::generate::TracedBackend>(suffix: &s
             shapes.steps
         );
         let t0 = Instant::now();
-        let g = TracedGenerator::<_, B>::new(&m, &shapes, &d).unwrap();
+        let g = TracedGenerator::<_, B>::new(&m, &shapes, &d).unwrap_or_else(|e| panic!("{e}"));
         report(
             &format!("{name} traced generation, build ({traces})"),
             "ms",
@@ -2608,6 +2681,14 @@ fn qwen35_traced_generation_in<B: tt_models::generate::TracedBackend>(suffix: &s
 /// [`probe_free_ops`] (`TT_PROBE_FREE_OPS`) can leave ops out (review G2.0). Traces built as the
 /// gate builds them (`Shapes::new(64, &[8])`, capture reuse on); then `TT_GEN_SAMPLES` greedy
 /// runs (default 3) of 32 tokens from its first prompt, every step past each run's first timed.
+/// `TT_PROBE_STREAM=skip` makes the weight stream free (timing only, as
+/// [`traced_generation_stream_ceiling`]); over two cards one more, untimed run meters each
+/// exchange ([`report_tp_meter`]). The startup report (with `TT_PROBE_TRACE_DIGEST=1`, each
+/// trace's digest, and each mesh trace's exchange list against what it fits) goes to stderr.
+/// `TT_SPACE_REPORT=1` prints each capture's space report too (`SPACE` lines,
+/// [`tt_kernels::session::probe_space_report`]), as `step224` does: the stall dossier's L1 and
+/// program-cache audit. `TT_GEN_LAYERS=n` screens the first n layers (1 to 6) by kind
+/// ([`tt_tests::layer_screen`]).
 #[test]
 #[ignore = "a benchmark: cargo xtask bench --filter silicon_bench_models"]
 fn inkling_traced_generation() {
@@ -2619,7 +2700,7 @@ fn inkling_traced_generation() {
     let free = probe_free_ops();
     // `TT_INKLING_EXPERTS=bfp8`: BFP8 experts (default BFP4). On a tensor-parallel device
     // (`TT_TOPOLOGY=tp:0,1`) the experts are dealt by expert in two halves
-    // (`docs/plans/tensor-parallelism.md` T5); BFP8 fits only so.
+    // (`docs/guide/multi-card.md`); BFP8 fits only so.
     let experts = match std::env::var("TT_INKLING_EXPERTS").as_deref() {
         Ok("bfp8") => Format::Bfp8,
         _ => Format::Bfp4,
@@ -2627,57 +2708,851 @@ fn inkling_traced_generation() {
     with_device(bench_config(), |d| {
         conditions(card());
         let tp = burn_tt::tp::cards_of(&burn_tensor::Tensor::<burn_tt::Tt, 1>::zeros([1], &d)) > 1;
-        let config = tt_models::inkling::InklingConfig {
-            expert_halves: tp,
-            ..INKLING_2_MINI
+        // `TT_GEN_LAYERS=n`: the first n layers (at most the six before the loop, the sixth a full
+        // one), at prefixes that give ms a layer by kind (`tt_tests::layer_screen`).
+        let kind = |layer: usize| match INKLING_2_MINI.is_full(layer) {
+            true => "full-attention",
+            false => "sliding",
         };
-        let (model, _) = Inkling::<burn_tt::Tt>::pretrained_for_inference(
-            &config,
-            burn_tt::Numerics::Performance,
-            experts,
-            &d,
-        )
-        .unwrap();
-        let model = model.place_experts_if_halves().unwrap();
-        burn_tt::set_capture_reuse(d, true).unwrap();
-        // `TT_CHAIN_FUSION=0`: element-wise graphs not fused (G2.1's A/B in one build).
-        let chains = match std::env::var("TT_CHAIN_FUSION").as_deref() {
-            Ok("0") => ", chain fusion off",
-            _ => "",
-        };
-        let cards = if tp { ", two cards" } else { "" };
-        let name = format!("inkling-2-mini, {experts:?} experts{cards}{free}{chains}");
-        burn_tt::reset_fusion_counters();
-        let t0 = Instant::now();
-        let g =
-            TracedGenerator::new(&model, &Shapes::new(64, &[8]).with_prefixes(&[]), &d).unwrap();
-        report(
-            &format!("{name}, build"),
-            "ms",
-            "host",
-            Stats::of(vec![t0.elapsed().as_secs_f64() * 1e3]),
+        let full = INKLING_2_MINI
+            .visits()
+            .iter()
+            .filter(|v| INKLING_2_MINI.is_full(v.layer))
+            .count();
+        let mut screen = tt_tests::layer_screen::LayerScreen::from_env(
+            (0..INKLING_2_MINI.loop_start).map(kind).collect(),
+            vec![
+                ("full-attention", full),
+                ("sliding", INKLING_2_MINI.visits().len() - full),
+            ],
+            INKLING_2_MINI.layers,
         );
-        // What fused while the traces were built, and the tokens, which an A/B of bit-for-bit
-        // fusions must leave the same.
-        eprintln!("fused at build: {:?}", burn_tt::fused_counts());
+        let mut screened = String::new();
+        for layers in screen.prefixes() {
+            let config = tt_models::inkling::InklingConfig {
+                expert_halves: tp,
+                layers,
+                ..INKLING_2_MINI
+            };
+            let (model, _) = Inkling::<burn_tt::Tt>::pretrained_for_inference(
+                &config,
+                burn_tt::Numerics::Performance,
+                experts,
+                &d,
+            )
+            .unwrap();
+            let model = model.place_experts_if_halves().unwrap();
+            burn_tt::set_capture_reuse(d, true).unwrap();
+            if std::env::var("TT_SPACE_REPORT").as_deref() == Ok("1") {
+                tt_kernels::session::probe_space_report(true);
+            }
+            // `TT_CHAIN_FUSION=0`: element-wise graphs not fused (G2.1's A/B in one build).
+            let chains = match std::env::var("TT_CHAIN_FUSION").as_deref() {
+                Ok("0") => ", chain fusion off",
+                _ => "",
+            };
+            let cards = if tp { ", two cards" } else { "" };
+            // `TT_PROBE_STREAM=skip`: products with a packed `A` read no `B` (the routed experts'
+            // indexed gathers included: their `GATHER`s are dropped before they are routed) and
+            // nothing prefetches, the step with its weight stream made free. Timing only.
+            let skip = match std::env::var("TT_PROBE_STREAM").as_deref() {
+                Err(_) | Ok("off") => false,
+                Ok("skip") => true,
+                Ok(m) => panic!("TT_PROBE_STREAM={m}: off or skip"),
+            };
+            tt_kernels::tensor::probe_skip_weight_reads(skip);
+            let skipped = if skip {
+                ", weights skipped (timing only)"
+            } else {
+                ""
+            };
+            screened = format!("inkling-2-mini, {experts:?} experts{cards}{free}{chains}{skipped}");
+            let name = format!("{screened}{}", screen.suffix(layers));
+            burn_tt::reset_fusion_counters();
+            let t0 = Instant::now();
+            // The shapes (defaults: a 64-position cache, chunks of 8 attending to all of it, steps
+            // the cache's): `TT_GEN_MAX_LEN`, `TT_GEN_CHUNKS`, `TT_GEN_STEPS` and `TT_GEN_PREFIXES`
+            // (comma lists; the cache's length is added to the last two), for long prompts.
+            let list = |k: &str, default: &[usize]| -> Vec<usize> {
+                std::env::var(k).map_or(default.to_vec(), |v| {
+                    v.split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.parse().unwrap())
+                        .collect()
+                })
+            };
+            let max_len: usize = std::env::var("TT_GEN_MAX_LEN").map_or(64, |v| v.parse().unwrap());
+            let mut shapes = Shapes::new(max_len, &list("TT_GEN_CHUNKS", &[8]))
+                .with_prefixes(&list("TT_GEN_PREFIXES", &[]));
+            if std::env::var("TT_GEN_STEPS").is_ok() {
+                shapes = shapes.with_steps(&list("TT_GEN_STEPS", &[]));
+            }
+            eprintln!("shapes: {shapes:?}");
+            let g = TracedGenerator::new(&model, &shapes, &d).unwrap_or_else(|e| panic!("{e}"));
+            report(
+                &format!("{name}, build"),
+                "ms",
+                "host",
+                Stats::of(vec![t0.elapsed().as_secs_f64() * 1e3]),
+            );
+            // The build's stages and, with `TT_PROBE_TRACE_DIGEST=1`, each trace's digest: an A/B
+            // that should leave the traces alone compares these.
+            eprintln!("{}", burn_tt::startup::report());
+            // What fused while the traces were built, and the tokens, which an A/B of bit-for-bit
+            // fusions must leave the same.
+            eprintln!("fused at build: {:?}", burn_tt::fused_counts());
+            let mut steps = Vec::new();
+            for i in 0..samples {
+                let run = g.generate_tokens(CASES[0].prompt, 32).unwrap();
+                if i == 0 {
+                    eprintln!("tokens: {:?}", run.tokens);
+                }
+                steps.extend(run.times[1..].iter().map(|t| t.as_secs_f64() * 1e3));
+            }
+            let steps = Stats::of(steps);
+            screen.took("decode step", layers, steps.median);
+            report(&format!("{name}, decode step, traced"), "ms", "host", steps);
+            // `TT_GEN_PREFILLS=n`: n prefills of a `TT_GEN_PREFILL_LEN`-token prompt (default 56: the
+            // prompt set's tokens, end to end, repeated; seven chunks of 8 in the 64-position cache),
+            // each timed to its first token: the first and the steady median are reported apart
+            // (`report_prefills`; 3 or more for a steady median of two), and under `--profile`
+            // enough chunk replays for its windows to stamp a whole chunk (~13 entries a replay).
+            // `TT_GEN_DEEP=k`: each prefill then decodes k more tokens, timed as decode steps after
+            // the prompt.
+            let prefills: usize =
+                std::env::var("TT_GEN_PREFILLS").map_or(0, |v| v.parse().unwrap());
+            // `TT_GEN_PREFILL_LEN` may list several lengths ("56,120,248"): each its own prefills,
+            // reported by its length (a sweep of the chunk's cost by the length it attends).
+            let prefill_lens = list("TT_GEN_PREFILL_LEN", &[56]);
+            let deep: usize = std::env::var("TT_GEN_DEEP").map_or(0, |v| v.parse().unwrap());
+            for &prefill_len in prefill_lens.iter().filter(|_| prefills > 0) {
+                let prompt: Vec<i32> = CASES
+                    .iter()
+                    .flat_map(|c| c.prompt.iter().chain(c.continuation))
+                    .copied()
+                    .cycle()
+                    .take(prefill_len)
+                    .collect();
+                let (mut first, mut after, mut readback) = (Vec::new(), Vec::new(), Vec::new());
+                for i in 0..prefills {
+                    let run = g.generate_tokens(&prompt, 1 + deep).unwrap();
+                    if i == 0 {
+                        // An A/B that changes the prefill's arithmetic compares these.
+                        eprintln!("tokens after {prefill_len}: {:?}", run.tokens);
+                    }
+                    first.push(run.times[0].as_secs_f64() * 1e3);
+                    readback.push(run.readback[0].as_secs_f64() * 1e3);
+                    after.extend(run.times[1..].iter().map(|t| t.as_secs_f64() * 1e3));
+                }
+                let steady = report_prefills(&name, prefill_len, &first, &readback);
+                screen.took(&format!("prefill of {prefill_len} tokens"), layers, steady);
+                if deep > 0 {
+                    report(
+                        &format!("{name}, decode step after {prefill_len} tokens, traced"),
+                        "ms",
+                        "host",
+                        Stats::of(after.clone()),
+                    );
+                    report_by_bucket(&name, &shapes.steps, prefill_len, prefills, &after);
+                }
+            }
+            // `TT_GEN_LONG_DECODE=n`: the prompt set's first prompt, then n tokens, every decode step
+            // reported by the length it attends to (crossing every step bucket and the sliding
+            // layers' window); its first 32 tokens must be the 32-token runs'.
+            let long: usize = std::env::var("TT_GEN_LONG_DECODE").map_or(0, |v| v.parse().unwrap());
+            if long > 0 {
+                let run = g.generate_tokens(CASES[0].prompt, long).unwrap();
+                let times: Vec<f64> = run.times[1..]
+                    .iter()
+                    .map(|t| t.as_secs_f64() * 1e3)
+                    .collect();
+                report_by_bucket(&name, &shapes.steps, CASES[0].prompt.len(), 1, &times);
+                let n = run.tokens.len();
+                let tail = &run.tokens[n.saturating_sub(512)..];
+                let distinct = tail.iter().collect::<std::collections::BTreeSet<_>>().len();
+                eprintln!(
+                "long decode: {n} tokens; first 32 {:?}; the last {}: {distinct} distinct, {:?}",
+                &run.tokens[..n.min(32)],
+                tail.len(),
+                &tail[tail.len().saturating_sub(64)..]
+            );
+            }
+            // Over two cards, one more generation, untimed, with the exchange meter armed: one
+            // replay of the decode step decomposed exchange by exchange.
+            if tp {
+                burn_tt::tp::probe_exchange_meter(d, true).unwrap();
+                let out = g.generate_tokens(CASES[0].prompt, 32);
+                let meters = burn_tt::tp::probe_exchange_meter(d, false).unwrap();
+                out.unwrap();
+                report_tp_meter(&name, &meters);
+            }
+            if std::env::var_os("TT_PROFILE").is_some() {
+                report_tp_profile(&name, &burn_tt::profile::profile_reports(d).unwrap());
+            }
+        }
+        screen.report(&screened);
+        probe_free_ops_report(&free);
+    });
+    tt_kernels::tensor::probe_skip_weight_reads(false);
+    probe_free_ops_done();
+}
+
+/// Qwen4-35B-A3B as a layer pipeline over cards 0 and 1 (`tt_models::pipeline::TracedPipeline`), the
+/// first half of `TT_QWEN4_LAYERS` layers (default all forty) on card 0: what
+/// [`qwen4_traced_generation`] times with `TT_TOPOLOGY=tp:0,1`, by the same variables
+/// (`TT_GEN_MAX_LEN`, `TT_GEN_CHUNKS`, `TT_GEN_PREFIXES`, `TT_GEN_STEPS`, `TT_GEN_SAMPLES`,
+/// `TT_GEN_PREFILLS`, `TT_GEN_PREFILL_LEN`), so that the two are arms of one comparison.
+/// `TT_GEN_GUESS=1` loads the multi-token-prediction layer too. With it or with `TT_GEN_GUESS=0`,
+/// greedy and sampled tokens over every prompt of the set are timed after the steps (`TT_GEN_NEW`
+/// tokens each, default 64), by rounds of guesses or by steps. Every slot
+/// of each prefill length's last run is printed first: each card's replay, how much the two
+/// overlapped, how long one waited for the other, and the hop.
+#[test]
+#[ignore = "a benchmark: cargo xtask bench --filter silicon_bench_models::qwen4_pipeline_generation_on_cards"]
+fn qwen4_pipeline_generation_on_cards() {
+    if std::env::var("TT_GEN_FUSION").is_ok_and(|v| v == "0") {
+        qwen4_pipeline_generation_on_cards_on::<TtBackend>(", on TtBackend");
+    } else {
+        qwen4_pipeline_generation_on_cards_on::<burn_tt::Tt>("");
+    }
+}
+
+fn qwen4_pipeline_generation_on_cards_on<B: tt_models::generate::TracedBackend>(backend: &str) {
+    use tt_models::generate::Shapes;
+    use tt_models::pipeline::TracedPipeline;
+    use tt_models::prompt_sets::qwen4_35b_a3b::CASES;
+    use tt_models::qwen4::model::Qwen4;
+    use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
+    let number = |key: &str, default: usize| {
+        std::env::var(key).map_or(default, |v| {
+            v.parse().unwrap_or_else(|_| panic!("{key}={v}"))
+        })
+    };
+    let list = |key: &str| -> Option<Vec<usize>> {
+        let v = std::env::var(key).ok()?;
+        let items = v.split(',').map(str::trim).filter(|s| !s.is_empty());
+        Some(items.map(|s| s.parse().unwrap()).collect())
+    };
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+    tt_tests::burn_device::with_mesh_pair(bench_config(), |d| {
+        conditions(card());
+        let layers = number("TT_QWEN4_LAYERS", QWEN4_35B_A3B.mixer.layers);
+        let config = QWEN4_35B_A3B.with_layers(layers);
+        let name = format!("qwen4-35b-a3b, {layers} layers, pipeline{backend}");
+        let one = |what: &str, took: std::time::Duration| {
+            let stats = Stats::of(vec![ms(took)]);
+            report(&format!("{name}, {what}"), "ms", "host", stats);
+        };
+        let t0 = Instant::now();
+        let mut stages = [(0..layers / 2, d[0]), (layers / 2..layers, d[1])].map(|(span, d)| {
+            burn_tt::set_capture_reuse(d, true).unwrap();
+            let stage = Qwen4::<B>::stage_for_inference(
+                &config,
+                span,
+                QWEN4_35B_A3B_MODEL,
+                &QWEN4_35B_A3B_FILES,
+                burn_tt::Numerics::Performance,
+                burn_tt::Zeros::Last,
+                &d,
+            );
+            stage.unwrap().0
+        });
+        if number("TT_GEN_GUESS", 0) > 0 {
+            let (weights, files) = (QWEN4_35B_A3B_MODEL, &QWEN4_35B_A3B_FILES);
+            tt_models::qwen4::mtp::Mtp::guess_for(&mut stages, &config, weights, files, &d[1])
+                .unwrap();
+        }
+        one("load", t0.elapsed());
+        let max_len = number("TT_GEN_MAX_LEN", 64);
+        let chunks = list("TT_GEN_CHUNKS").unwrap_or(vec![8, 16]);
+        let mut shapes = Shapes::new(max_len, &chunks);
+        if let Some(v) = list("TT_GEN_PREFIXES").or((max_len == 64).then(Vec::new)) {
+            shapes = shapes.with_prefixes(&v);
+        }
+        if let Some(v) = list("TT_GEN_STEPS") {
+            shapes = shapes.with_steps(&v);
+        }
+        let t0 = Instant::now();
+        let g = TracedPipeline::<_, B>::new([&stages[0], &stages[1]], &shapes, d).unwrap();
+        one("build", t0.elapsed());
+        eprintln!("{}", burn_tt::startup::report());
+        eprint!("{}", g.fit_report().unwrap());
+        for d in d {
+            let (channel, all) = burn_tt::gddr_free_bytes(d).unwrap();
+            eprintln!(
+                "FIT traces, {d}: {:.2} GB free on the fullest channel, {:.2} on all eight",
+                channel as f64 / 1e9,
+                all as f64 / 1e9
+            );
+        }
+        for n in list("TT_GEN_PREFILL_LEN").unwrap_or(vec![56]) {
+            let prefills = number("TT_GEN_PREFILLS", 0);
+            if prefills == 0 {
+                break;
+            }
+            assert!(n < max_len, "a {n}-token prompt in {max_len} positions");
+            let tokens = CASES
+                .iter()
+                .flat_map(|c| c.prompt.iter().chain(c.continuation));
+            let prompt: Vec<i32> = tokens.copied().cycle().take(n).collect();
+            let runs = (0..prefills).map(|_| {
+                let run = g.generate_tokens(&prompt, 1).unwrap();
+                ms(run.times[0])
+            });
+            let runs = Stats::of(runs.collect::<Vec<f64>>());
+            let slots = g.slot_times();
+            for (i, s) in slots.iter().enumerate() {
+                let [a, b] = [0, 1].map(|c| s.replay[c].map_or(0.0, ms));
+                eprintln!(
+                    "{n} tokens, slot {i}: card 0 {a:.2} ms, card 1 {b:.2} ms, slot {:.2} ms, \
+                     overlap at least {:.2} ms, difference {:.2} ms, hop {:.2} ms, host before it \
+                     {:.2} ms, state kept {:.2} + {:.2} ms",
+                    ms(s.wall),
+                    ms(s.overlap()),
+                    ms(s.difference()),
+                    ms(s.hop),
+                    ms(s.host),
+                    ms(s.kept[0]),
+                    ms(s.kept[1])
+                );
+            }
+            // The slots in which both cards work: the others' difference is the pipeline's ends.
+            let both = || {
+                slots
+                    .iter()
+                    .filter(|s| s.replay.iter().all(Option::is_some))
+            };
+            for (what, of) in [
+                (
+                    "overlap at least",
+                    both().map(|s| ms(s.overlap())).sum::<f64>(),
+                ),
+                (
+                    "stages' difference",
+                    both().map(|s| ms(s.difference())).sum(),
+                ),
+                ("hops", slots.iter().map(|s| ms(s.hop)).sum()),
+                ("host between slots", slots.iter().map(|s| ms(s.host)).sum()),
+                (
+                    "state kept",
+                    slots.iter().flat_map(|s| &s.kept).map(|d| ms(*d)).sum(),
+                ),
+            ] {
+                let key = format!("{name}, prefill of {n} tokens: {what}, its slots' sum");
+                report(&key, "ms", "host", Stats::of(vec![of]));
+            }
+            let key = format!("{name}, prefill of {n} tokens, traced");
+            report(&key, "ms", "host", runs);
+        }
         let mut steps = Vec::new();
-        for i in 0..samples {
+        let mut phases: [Vec<tt_models::pipeline::SlotTime>; 2] = Default::default();
+        for i in 0..number("TT_GEN_SAMPLES", 3) {
             let run = g.generate_tokens(CASES[0].prompt, 32).unwrap();
+            let slots = g.slot_times();
+            for two in slots[slots.len() - 2 * 31..].chunks(2) {
+                (0..2).for_each(|c| phases[c].push(two[c].clone()));
+            }
             if i == 0 {
                 eprintln!("tokens: {:?}", run.tokens);
             }
-            steps.extend(run.times[1..].iter().map(|t| t.as_secs_f64() * 1e3));
+            steps.extend(run.times[1..].iter().copied().map(ms));
+        }
+        type Phase = fn(&tt_models::pipeline::SlotTime, usize) -> std::time::Duration;
+        let of: [(&str, Phase); 6] = [
+            ("host before it", |s, _| s.host),
+            ("input write", |s, c| s.write[c]),
+            ("replay", |s, c| s.replay[c].unwrap_or_default()),
+            ("output read", |s, c| s.read[c]),
+            ("slot", |s, _| s.wall),
+            ("hop", |s, _| s.hop),
+        ];
+        for (c, slots) in phases.iter().enumerate() {
+            for (what, phase) in of {
+                let key = format!("{name}, decode step, stage {c}: {what}");
+                let stats = Stats::of(slots.iter().map(|s| ms(phase(s, c))).collect::<Vec<_>>());
+                report(&key, "ms", "host", stats);
+            }
+        }
+        let key = format!("{name}, decode step, traced");
+        report(&key, "ms", "host", Stats::of(steps));
+        if std::env::var_os("TT_GEN_GUESS").is_some() {
+            guessed_generation(&g, &name, number("TT_GEN_NEW", 64));
+        }
+    });
+}
+
+/// Rounds of guesses over the prompt set, greedy and sampled: the time a round and a token, and the
+/// tokens a round.
+fn guessed_generation<B: tt_models::generate::TracedBackend>(
+    g: &tt_models::pipeline::TracedPipeline<'_, tt_models::qwen4::model::Qwen4<B>, B>,
+    name: &str,
+    new: usize,
+) {
+    use tt_models::generate::{Draws, Sampler};
+    use tt_models::prompt_sets::qwen4_35b_a3b::CASES;
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+    let drawn = Sampler::Sample {
+        temperature: 0.6,
+        top_k: Some(20),
+        top_p: Some(0.95),
+        seed: 7,
+    };
+    for (how, sampler) in [("greedy", Sampler::Greedy), ("sampled", drawn)] {
+        let (mut rounds, mut a_token) = (Vec::new(), Vec::new());
+        let mut slots: [Vec<f64>; 3] = Default::default();
+        let before = g.rounds();
+        for (i, case) in CASES.iter().enumerate() {
+            let mut draws = Draws::new(7);
+            let new = new.min(g.max_len() - case.prompt.len());
+            let mut next = (g.prefill_token_with(case.prompt, &sampler, &mut draws)).unwrap();
+            // The first case warms up: not timed.
+            let mut timed = Vec::new();
+            for step in 0..new - 1 {
+                let (t0, r0) = (Instant::now(), g.rounds().rounds);
+                let at = case.prompt.len() + step;
+                next = (g.decode_token_with(next, at, &sampler, &mut draws)).unwrap();
+                timed.push((ms(t0.elapsed()), g.rounds().rounds > r0));
+            }
+            let all = g.slot_times();
+            let of_rounds = all.len() - all.len() % 3;
+            if i == 0 {
+                continue;
+            }
+            rounds.extend(timed.iter().filter(|t| t.1).map(|t| t.0));
+            a_token.push(timed.iter().map(|t| t.0).sum::<f64>() / timed.len() as f64);
+            let mine = timed.iter().filter(|t| t.1).count() * 3;
+            for three in all[all.len() - mine.min(of_rounds)..].chunks(3) {
+                (0..3)
+                    .for_each(|s| slots[s].push(ms(three[s].host + three[s].wall + three[s].hop)));
+            }
         }
         report(
-            &format!("{name}, decode step, traced"),
+            &format!("{name}, {how}, a token"),
             "ms",
             "host",
-            Stats::of(steps),
+            Stats::of(a_token),
         );
-        if std::env::var_os("TT_PROFILE").is_some() {
-            report_tp_profile(&name, &burn_tt::profile::profile_reports(d).unwrap());
+        let all = g.rounds();
+        let (n, chosen) = (all.rounds - before.rounds, all.tokens - before.tokens);
+        if n == 0 {
+            continue;
         }
+        println!(
+            "MEASURE {name}, {how}: {chosen} tokens in {n} rounds, {:.3} a round",
+            chosen as f64 / n as f64
+        );
+        for (what, slot) in ["the guesses", "stage 0", "stage 1"].iter().zip(slots) {
+            report(
+                &format!("{name}, {how} round: {what}"),
+                "ms",
+                "host",
+                Stats::of(slot),
+            );
+        }
+        report(
+            &format!("{name}, {how} round"),
+            "ms",
+            "host",
+            Stats::of(rounds),
+        );
+    }
+}
+
+/// Qwen4-35B-A3B's decode step (performance contract, BFP8 experts and matrices), as
+/// `silicon_tp_qwen4`'s whole-model gate times it but with no agreement asserted, so that
+/// probes can leave work out: `TT_QWEN4_LAYERS` layers (default all forty, which need two cards:
+/// `TT_TOPOLOGY=tp:0,1`, the experts then dealt by id; four fit card 0), on `burn_tt::Tt`
+/// (burn-fusion over `TtBackend`, with its fusers) as the gate runs it, or on `TtBackend` itself
+/// (`TT_GEN_FUSION=0`, its rows named "on TtBackend"). Traces built as the gate builds them
+/// (`Shapes::new(64, &[8, 16])`, capture reuse on); then `TT_GEN_SAMPLES` greedy runs (default 3)
+/// of 32 tokens from the prompt set's first prompt, every step past each run's first timed;
+/// `TT_GEN_PREFILLS` prefills of `TT_GEN_PREFILL_LEN` tokens (default 56; a comma list for
+/// several lengths).
+///
+/// **Long contexts:** `TT_GEN_MAX_LEN` positions (default 64) in chunks of `TT_GEN_CHUNKS`
+/// (default `8,16`), chunks attending to 64, 128, ... positions as decode steps do (none past 64
+/// at the default; `TT_GEN_PREFIXES` and `TT_GEN_STEPS` list the lengths below the cache's that
+/// chunks and decode steps attend to, each length a trace); then for each length in `TT_GEN_CONTEXTS` (none by default) one greedy run of
+/// `TT_GEN_NEW` tokens (default 128) from a prompt of that many tokens (the prompt set's tokens end
+/// to end, repeated): its prefill, its decode steps, and the steps of its last 16 tokens (the
+/// deepest). Past 2,051 positions every attention layer's QSA selection runs.
+///
+/// `TT_PROBE_STREAM=skip` makes the weight stream free
+/// and `TT_PROBE_FREE_OPS` leaves ops out (timing only); over two cards one more, untimed run
+/// meters each exchange. The startup report (with `TT_PROBE_TRACE_DIGEST=1`, each trace's
+/// digest) goes to stderr.
+#[test]
+#[ignore = "a benchmark: cargo xtask bench --filter silicon_bench_models::qwen4_traced_generation"]
+fn qwen4_traced_generation() {
+    if std::env::var("TT_GEN_FUSION").is_ok_and(|v| v == "0") {
+        qwen4_traced_generation_on::<TtBackend>(", on TtBackend");
+    } else {
+        qwen4_traced_generation_on::<burn_tt::Tt>("");
+    }
+}
+
+fn qwen4_traced_generation_on<B: tt_models::generate::TracedBackend>(backend: &str) {
+    use tt_models::generate::{Shapes, TracedGenerator};
+    use tt_models::prompt_sets::qwen4_35b_a3b::CASES;
+    use tt_models::qwen4::model::Qwen4;
+    use tt_models::qwen4::QWEN4_35B_A3B;
+    let samples: usize = std::env::var("TT_GEN_SAMPLES").map_or(3, |v| v.parse().unwrap());
+    let layers: usize =
+        std::env::var("TT_QWEN4_LAYERS").map_or(QWEN4_35B_A3B.mixer.layers, |v| v.parse().unwrap());
+    let free = probe_free_ops();
+    with_device(bench_config(), |d| {
+        conditions(card());
+        let tp = burn_tt::tp::cards_of(&burn_tensor::Tensor::<B, 1>::zeros([1], &d)) > 1;
+        // `TT_GEN_LAYERS=n`: the first n layers, at prefixes that give ms a layer by kind
+        // (`tt_tests::layer_screen`); `TT_QWEN4_LAYERS=n` is one run of n.
+        let kind = |layer: usize| match layer {
+            l if QWEN4_35B_A3B.mixer.is_full(l) => "full-attention",
+            l if l == QWEN4_35B_A3B.ple_layer => "DeltaNet with n-gram rows",
+            _ => "DeltaNet",
+        };
+        let kinds: Vec<&'static str> = (0..QWEN4_35B_A3B.mixer.layers).map(kind).collect();
+        let whole = ["DeltaNet", "DeltaNet with n-gram rows", "full-attention"]
+            .map(|k| (k, kinds.iter().filter(|l| **l == k).count()))
+            .to_vec();
+        let mut screen = tt_tests::layer_screen::LayerScreen::from_env(kinds, whole, layers);
+        let mut screened = String::new();
+        for layers in screen.prefixes() {
+            let t0 = Instant::now();
+            let (mut model, _) = Qwen4::<B>::qwen4_35b_a3b_for_inference(
+                layers,
+                burn_tt::Numerics::Performance,
+                tp,
+                &d,
+            )
+            .unwrap();
+            // `TT_GEN_ROUNDS=n`: `n` rounds of three tokens after a short prompt, two of them kept
+            // (`TracedGenerator::round`: what speculative decoding of two guesses runs).
+            let rounds: usize = std::env::var("TT_GEN_ROUNDS").map_or(0, |v| v.parse().unwrap());
+            if rounds > 0 {
+                model.set_held_rows(3);
+            }
+            report(
+                &format!("qwen4-35b-a3b, {layers} layers, load"),
+                "ms",
+                "host",
+                Stats::of(vec![t0.elapsed().as_secs_f64() * 1e3]),
+            );
+            burn_tt::set_capture_reuse(d, true).unwrap();
+            let skip = match std::env::var("TT_PROBE_STREAM").as_deref() {
+                Err(_) | Ok("off") => false,
+                Ok("skip") => true,
+                Ok(m) => panic!("TT_PROBE_STREAM={m}: off or skip"),
+            };
+            tt_kernels::tensor::probe_skip_weight_reads(skip);
+            let skipped = if skip {
+                ", weights skipped (timing only)"
+            } else {
+                ""
+            };
+            let cards = if tp { ", two cards" } else { "" };
+            // `TT_PROBE_NGRAM_COLD=1`: the n-gram rows dropped from the page cache before every
+            // generation, so each step's lookups read the SSD as a served sequence's new n-grams do.
+            let cold = std::env::var("TT_PROBE_NGRAM_COLD").is_ok_and(|v| v == "1");
+            let evict = || {
+                if cold {
+                    let pages = model.probe_evict_ngram_rows().unwrap();
+                    eprintln!("n-gram rows evicted: [resident before, after, all] pages {pages:?}");
+                }
+            };
+            let cold_name = if cold { ", n-gram rows cold" } else { "" };
+            screened = format!("qwen4-35b-a3b{cards}{backend}{free}{skipped}{cold_name}");
+            let name =
+                format!("qwen4-35b-a3b, {layers} layers{cards}{backend}{free}{skipped}{cold_name}");
+            let env =
+                |key: &str, default: &str| std::env::var(key).unwrap_or_else(|_| default.into());
+            let list = |v: String| -> Vec<usize> {
+                v.split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().parse().unwrap())
+                    .collect()
+            };
+            let max_len: usize = env("TT_GEN_MAX_LEN", "64").parse().unwrap();
+            let chunks = list(env("TT_GEN_CHUNKS", "8,16"));
+            let contexts = list(env("TT_GEN_CONTEXTS", ""));
+            let new: usize = env("TT_GEN_NEW", "128").parse().unwrap();
+            let mut shapes = match max_len {
+                64 => Shapes::new(64, &chunks).with_prefixes(&[]),
+                _ => Shapes::new(max_len, &chunks),
+            };
+            // Fewer traces for a long cache: the lengths chunks and decode steps attend to below it.
+            if let Ok(v) = std::env::var("TT_GEN_PREFIXES") {
+                shapes = shapes.with_prefixes(&list(v));
+            }
+            if let Ok(v) = std::env::var("TT_GEN_STEPS") {
+                shapes = shapes.with_steps(&list(v));
+            }
+            burn_tt::reset_fusion_counters();
+            // `TT_SPACE_REPORT=1`: each capture's program bytes a unit, by op (`SPACE` lines).
+            let space = std::env::var("TT_SPACE_REPORT").is_ok_and(|v| v == "1");
+            tt_kernels::session::probe_space_report(space);
+            let t0 = Instant::now();
+            let g =
+                TracedGenerator::<_, B>::new(&model, &shapes, &d).unwrap_or_else(|e| panic!("{e}"));
+            report(
+                &format!("{name}, build"),
+                "ms",
+                "host",
+                Stats::of(vec![t0.elapsed().as_secs_f64() * 1e3]),
+            );
+            tt_kernels::session::probe_space_report(false);
+            match burn_tt::gddr_free_bytes(d) {
+                Ok((fullest, all)) => eprintln!(
+                    "{name}, built: GDDR free {:.4} GB, {:.4} GB on the fullest channel",
+                    all as f64 / 1e9,
+                    fullest as f64 / 1e9
+                ),
+                Err(e) => eprintln!("{name}, built: GDDR free unknown ({e})"),
+            }
+            // Program bytes written back since `before`, by the host and by the B movers.
+            let restored = |before: (u64, u64), what: &str| {
+                let now = burn_tt::probe_restored_bytes(d).unwrap();
+                let (host, movers) = (now.0 - before.0, now.1 - before.1);
+                eprintln!("{name}, {what}: restored program bytes {host} host, {movers} movers");
+                now
+            };
+            eprintln!("{}", burn_tt::startup::report());
+            eprintln!("fused at build: {:?}", burn_tt::fused_counts());
+            let mut steps = Vec::new();
+            let mut put_back = burn_tt::probe_restored_bytes(d).unwrap();
+            for i in 0..samples {
+                evict();
+                let run = g.generate_tokens(CASES[0].prompt, 32).unwrap();
+                if i == 0 {
+                    eprintln!("tokens: {:?}", run.tokens);
+                }
+                steps.extend(run.times[1..].iter().map(|t| t.as_secs_f64() * 1e3));
+            }
+            put_back = restored(put_back, &format!("{samples} generations of 32 tokens"));
+            if rounds > 0 {
+                let prompt = CASES[0].prompt;
+                g.prefill(prompt).unwrap();
+                let mut took = Vec::new();
+                for i in 0..rounds {
+                    let tokens = [prompt[i % prompt.len()]; 3];
+                    let t0 = Instant::now();
+                    g.round(&tokens, prompt.len() + 2 * i).unwrap();
+                    took.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                report(
+                    &format!("{name}, a round of 3"),
+                    "ms",
+                    "host",
+                    Stats::of(took),
+                );
+            }
+            let steps = Stats::of(steps);
+            screen.took("decode step", layers, steps.median);
+            report(&format!("{name}, decode step, traced"), "ms", "host", steps);
+            // `TT_GEN_PREFILLS=n`: n prefills of a `TT_GEN_PREFILL_LEN`-token prompt (default 56: the
+            // prompt set's tokens end to end, repeated; chunks of 16 and 8 in the 64-position cache),
+            // each timed to its first token, the first and the steady median reported apart
+            // (`report_prefills`). Several lengths ("56,1016") are each their own prefills.
+            let prefills: usize =
+                std::env::var("TT_GEN_PREFILLS").map_or(0, |v| v.parse().unwrap());
+            for &prefill_len in list(env("TT_GEN_PREFILL_LEN", "56"))
+                .iter()
+                .filter(|_| prefills > 0)
+            {
+                assert!(
+                prefill_len < max_len,
+                "a {prefill_len}-token prompt and its token in {max_len} positions (TT_GEN_MAX_LEN)"
+            );
+                let prompt: Vec<i32> = CASES
+                    .iter()
+                    .flat_map(|c| c.prompt.iter().chain(c.continuation))
+                    .copied()
+                    .cycle()
+                    .take(prefill_len)
+                    .collect();
+                // `TT_GEN_PREFILL_PROMPT=fresh`: each prefill its own prompt whose n-grams repeat
+                // neither within it nor across prefills (token `i` of prefill `k` is `1000 + m_k i`
+                // modulo 150,000, `m_k` the `k`th prime from 7,919), as a server's new prompts are.
+                // The prompt set's repeats keep its rows in the page cache; with
+                // `TT_PROBE_NGRAM_COLD=1` these are read from the SSD. Timing only: the tokens mean
+                // nothing.
+                let fresh = match env("TT_GEN_PREFILL_PROMPT", "set").as_str() {
+                    "set" => false,
+                    "fresh" => true,
+                    m => panic!("TT_GEN_PREFILL_PROMPT={m}: set or fresh"),
+                };
+                let primes =
+                    (7919u64..).filter(|&p| (2..p).take_while(|d| d * d <= p).all(|d| p % d != 0));
+                let fresh_prompt = |k: usize| -> Vec<i32> {
+                    let m = primes.clone().nth(k).unwrap();
+                    (0..prefill_len as u64)
+                        .map(|i| ((1000 + m * i) % 150_000) as i32)
+                        .collect()
+                };
+                let pname = if fresh {
+                    format!("{name}, fresh prompts")
+                } else {
+                    name.clone()
+                };
+                // `TT_GEN_DEEP=k`: each prefill then decodes k more tokens, so that prefills and
+                // decode steps alternate as a server's requests do (a prefill after decode steps
+                // finds the program caches as they left them).
+                let deep: usize = env("TT_GEN_DEEP", "0").parse().unwrap();
+                let (mut after, mut readback) = (Vec::new(), Vec::new());
+                let (mut waited_first, mut waited_all) = (Vec::new(), Vec::new());
+                let first: Vec<f64> = (0..prefills)
+                    .map(|k| {
+                        evict();
+                        let prompt = if fresh {
+                            fresh_prompt(k)
+                        } else {
+                            prompt.clone()
+                        };
+                        let run = g.generate_tokens(&prompt, 1 + deep).unwrap();
+                        after.extend(run.times[1..].iter().map(|t| t.as_secs_f64() * 1e3));
+                        readback.push(run.readback[0].as_secs_f64() * 1e3);
+                        let (w1, wall) = tt_models::generate::rows_waited();
+                        waited_first.push(w1.as_secs_f64() * 1e3);
+                        waited_all.push(wall.as_secs_f64() * 1e3);
+                        run.times[0].as_secs_f64() * 1e3
+                    })
+                    .collect();
+                let what = format!("{prefills} prefills of {prefill_len} tokens");
+                put_back = restored(put_back, &what);
+                let steady = report_prefills(&pname, prefill_len, &first, &readback);
+                // What the prefill waited on the host for its n-gram rows: the first chunk's wait
+                // (nothing hides it) and every chunk's (a chunk's rows are made while the chunk
+                // before runs). Each prefill, the first then the steady ones.
+                if waited_all.iter().any(|&w| w > 0.0) {
+                    let ms = |v: &[f64]| {
+                        v.iter()
+                            .map(|w| format!("{w:.1}"))
+                            .collect::<Vec<_>>()
+                            .join(" / ")
+                    };
+                    eprintln!(
+                        "{pname}, prefill of {prefill_len} tokens: waited for host rows, first \
+                         chunk {} ms; all chunks {} ms",
+                        ms(&waited_first),
+                        ms(&waited_all)
+                    );
+                    report(
+                        &format!("{pname}, prefill of {prefill_len} tokens: first chunk's host rows wait"),
+                        "ms",
+                        "host",
+                        Stats::of(waited_first),
+                    );
+                }
+                screen.took(&format!("prefill of {prefill_len} tokens"), layers, steady);
+                if deep > 0 {
+                    report(
+                        &format!("{name}, decode step after {prefill_len} tokens, traced"),
+                        "ms",
+                        "host",
+                        Stats::of(after),
+                    );
+                }
+            }
+            // Long contexts: a prompt of each length, then `new` tokens; the prefill, every decode
+            // step, and the last 16 (the deepest positions).
+            for &n in &contexts {
+                assert!(
+                    n + new <= max_len,
+                    "a {n}-token prompt and {new} tokens in {max_len} positions (TT_GEN_MAX_LEN)"
+                );
+                let prompt: Vec<i32> = CASES
+                    .iter()
+                    .flat_map(|c| c.prompt.iter().chain(c.continuation))
+                    .copied()
+                    .cycle()
+                    .take(n)
+                    .collect();
+                evict();
+                let run = g.generate_tokens(&prompt, new).unwrap();
+                let ms = |t: &std::time::Duration| t.as_secs_f64() * 1e3;
+                report(
+                    &format!("{name}, {n}-token prompt in {max_len} positions: prefill"),
+                    "ms",
+                    "host",
+                    Stats::of(vec![ms(&run.times[0])]),
+                );
+                report(
+                    &format!(
+                    "{name}, {n}-token prompt in {max_len} positions: decode step, {new} tokens"
+                ),
+                    "ms",
+                    "host",
+                    Stats::of(run.times[1..].iter().map(ms).collect::<Vec<f64>>()),
+                );
+                let deep = run.times.len().saturating_sub(16).max(1);
+                report(
+                    &format!(
+                        "{name}, {n}-token prompt in {max_len} positions: decode step, last 16"
+                    ),
+                    "ms",
+                    "host",
+                    Stats::of(run.times[deep..].iter().map(ms).collect::<Vec<f64>>()),
+                );
+                eprintln!(
+                    "{n}-token prompt: the first tokens {:?}",
+                    &run.tokens[..run.tokens.len().min(16)]
+                );
+            }
+            if tp {
+                burn_tt::tp::probe_exchange_meter(d, true).unwrap();
+                let out = g.generate_tokens(CASES[0].prompt, 32);
+                let meters = burn_tt::tp::probe_exchange_meter(d, false).unwrap();
+                out.unwrap();
+                report_tp_meter(&name, &meters);
+            }
+            if std::env::var_os("TT_PROFILE").is_some() {
+                report_tp_profile(&name, &burn_tt::profile::profile_reports(d).unwrap());
+            }
+        }
+        screen.report(&screened);
         probe_free_ops_report(&free);
     });
+    tt_kernels::tensor::probe_skip_weight_reads(false);
     probe_free_ops_done();
+}
+
+/// Reports `times`, a run's prefills of `len` tokens in order, ms: the first apart, and the steady
+/// prefill, the median of the others (of the one there is, with a single prefill). A trace's first
+/// replays settle its program restores on the host (`Session::restore_programs`: 0.3 s of a
+/// 1,024-row chunked 8k prefill), which a median of two would report as the prefill. Three or more
+/// prefills give a steady median of two. Returns the steady median. `readback`: of each of
+/// `times`, the profile mode's reading its stamps back (`Tokens::readback`), said beside each line
+/// of a profiled run: its walls are not timings.
+fn report_prefills(name: &str, len: usize, times: &[f64], readback: &[f64]) -> f64 {
+    let steady = Stats::of(times.iter().skip(usize::from(times.len() > 1)).copied());
+    let median = steady.median;
+    let profiled = readback.iter().any(|&r| r > 0.0);
+    let said = |which: &[f64]| {
+        let ms: Vec<String> = which.iter().map(|r| format!("{r:.0}")).collect();
+        println!(
+            "  (profiled: includes {} ms of read-back, which varies with each replay's stamp \
+             window; not a timing)",
+            ms.join(" / ")
+        );
+    };
+    if times.len() > 1 {
+        report(
+            &format!("{name}, first prefill of {len} tokens, traced"),
+            "ms",
+            "host",
+            Stats::of([times[0]]),
+        );
+        if profiled {
+            said(&readback[..1]);
+        }
+    }
+    report(
+        &format!("{name}, prefill of {len} tokens, traced"),
+        "ms",
+        "host",
+        steady,
+    );
+    if profiled {
+        said(&readback[usize::from(times.len() > 1)..]);
+    }
+    median
 }

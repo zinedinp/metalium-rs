@@ -1,4 +1,4 @@
-//! B1 of `docs/completed-plans/decode-step-bandwidth.md`: a GDDR matmul's later blocks on a unit do not
+//! `docs/guide/matmul.md`: a GDDR matmul's later blocks on a unit do not
 //! read `A` again (`tensix_isa::dm::record::GATHER_A_RESIDENT`). With `K` whole under one staging,
 //! `A` sits at the same slots for every block, so a unit whose previous block of the op read the
 //! same `A` rows reads only `B`. A decode step's `gate|up` (272 blocks on 120 units) and its head
@@ -19,6 +19,7 @@
 use tensix_isa::dm::TILE_SLOT;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Pad};
 use tt_tests::backend::GATE_TILE;
 use tt_tests::harness::BUDGET;
@@ -55,7 +56,7 @@ fn with_tiles(tiles: TileChoice, f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<
         s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/plans/prefill-operand-reuse.md`; `step229` gates those).
+        // (`docs/guide/matmul.md`; `step229` gates those).
         s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         f(&mut s);
     }) {
@@ -75,7 +76,7 @@ fn with_tiles(tiles: TileChoice, f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
         s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/plans/prefill-operand-reuse.md`; `step229` gates those).
+        // (`docs/guide/matmul.md`; `step229` gates those).
         s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         f(&mut s);
     }) {
@@ -134,11 +135,12 @@ fn resident_a_equals_reading_a_every_block() {
                     // The `A` slots primed with another matrix, read as whole tiles.
                     s.set_resident_matmul_a(false);
                     s.set_thin_matmul_reads(false);
-                    let primed = s.matmul_dram(&other, false, &b, b_t, ROUTE, FIDELITY, BUDGET);
+                    let primed =
+                        s.matmul_dram(&other, Operand::new(&b, b_t), (ROUTE, FIDELITY), BUDGET);
                     s.free(primed.unwrap()).unwrap();
                     s.set_thin_matmul_reads(true);
                     s.set_resident_matmul_a(resident);
-                    let c = s.matmul_dram(&a, false, &b, b_t, ROUTE, FIDELITY, BUDGET);
+                    let c = s.matmul_dram(&a, Operand::new(&b, b_t), (ROUTE, FIDELITY), BUDGET);
                     s.set_resident_matmul_a(true);
                     let c = c.unwrap_or_else(|e| panic!("{label}: {e}"));
                     let v = s.download(&c).unwrap();
@@ -170,7 +172,7 @@ fn a_is_read_once_a_unit() {
         for resident in [false, true] {
             s.set_resident_matmul_a(resident);
             s.begin_trace().unwrap();
-            let c = s.matmul_dram(&a, false, &b, false, ROUTE, FIDELITY, BUDGET);
+            let c = s.matmul_dram(&a, &b, (ROUTE, FIDELITY), BUDGET);
             let id = s.end_trace().unwrap();
             s.free(c.unwrap()).unwrap();
             let ops = s.trace_ops(id).unwrap();

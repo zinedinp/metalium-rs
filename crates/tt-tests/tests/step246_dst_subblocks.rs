@@ -1,4 +1,4 @@
-//! `Dst` subblocks and half-sync (`docs/completed-plans/dataflow-compiler.md` F5, H2;
+//! `Dst` subblocks and half-sync (`docs/learnings/dataflow-compiler.md`, H2;
 //! `tt_kernels::tile_op::dst`): a blocked product whose outputs are accumulated `w` <= 4 tiles at a
 //! time in one half of `Dst` while the packer drains the other, `A`'s tile held across the
 //! subblock's tiles of `B` (`matmul::block_stream_kernel_subblocked`), is the one-tile kernel
@@ -16,6 +16,7 @@
 //! both negative controls are caught there as on silicon.
 use tt_kernels::matmul::{self, DstMutation, Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{self, BlockStream, DramTensor};
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
@@ -115,7 +116,12 @@ fn product<T: tt_device::Transport>(
     fidelity: Fidelity,
 ) -> Vec<f32> {
     let out = s
-        .matmul_dram(a, at, b, bt, SrcRoute::Tf32FromFp32, fidelity, BUDGET * 40)
+        .matmul_dram(
+            Operand::new(a, at),
+            Operand::new(b, bt),
+            (SrcRoute::Tf32FromFp32, fidelity),
+            BUDGET * 40,
+        )
         .unwrap();
     let v = s.download(&out).unwrap();
     s.free(out).unwrap();

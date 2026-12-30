@@ -12,4 +12,9 @@
 /// B's mailbox, list ring and scratch.
 const M: tensix_isa::dm::Mover = tensix_isa::dm::Mover::B;
 
-include!("../mover.rs");
+/// No gather probe here: a `profile` build carries it in `dm_b_probe` alone, so the movers' room
+/// goes to what every profile reads.
+const GATHER_PROBE: bool = false;
+
+#[path = "../mover.rs"]
+mod mover;

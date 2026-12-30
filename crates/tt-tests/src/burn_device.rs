@@ -64,6 +64,10 @@ pub struct Config {
     /// (`burn_tt::MatmulMode::Accurate`). The default follows `TT_ACCURATE_MATMUL=1`
     /// (`cargo xtask conformance --accurate`). Setting both this and `exact_matmul` is refused.
     pub accurate_matmul: bool,
+    /// The numeric contract the device is attached under; `None` is `burn_tt::TtConfig`'s default,
+    /// which `TT_NUMERICS` sets. Silicon only: a simulator's attachment is under the reference
+    /// contract, and one that asks for another is refused.
+    pub numerics: Option<burn_tt::Numerics>,
 }
 
 impl Default for Config {
@@ -77,12 +81,13 @@ impl Default for Config {
             tiles: None,
             exact_matmul: std::env::var("TT_EXACT_MATMUL").as_deref() == Ok("1"),
             accurate_matmul: std::env::var("TT_ACCURATE_MATMUL").as_deref() == Ok("1"),
+            numerics: None,
         }
     }
 }
 
 impl Config {
-    fn matmul_mode(&self) -> burn_tt::MatmulMode {
+    pub(crate) fn matmul_mode(&self) -> burn_tt::MatmulMode {
         assert!(
             !(self.exact_matmul && self.accurate_matmul),
             "exact_matmul and accurate_matmul are both set: choose one matmul mode"
@@ -97,12 +102,89 @@ impl Config {
     }
 }
 
+/// Refuse, before any card opens, a test of `cards` cards under a single-card lock
+/// (`tt-lock.sh 0|1` exports `TT_LOCK_CARD`): on a shared host the other card may be running
+/// another job. `cargo xtask silicon` refuses such a test by name first; this catches one its names
+/// miss as a refusal, not a failure part way (tt-kmd's own check, `dev-lock`, refuses the open).
+/// Nothing on the simulator.
+#[track_caller]
+pub fn need_cards(cards: usize) {
+    let lock = std::env::var("TT_LOCK_CARD").ok();
+    if let Some(refusal) = cards_refusal(cfg!(feature = "silicon"), cards, lock.as_deref()) {
+        panic!("{refusal}");
+    }
+}
+
+/// [`need_cards`]' decision: on silicon, more than one card under a lock of `0` or `1`.
+fn cards_refusal(silicon: bool, cards: usize, lock: Option<&str>) -> Option<String> {
+    match lock {
+        Some(lock @ ("0" | "1")) if silicon && cards > 1 => Some(format!(
+            "this test opens {cards} cards, but TT_LOCK_CARD={lock} holds card {lock} only: run it \
+             under `tt-lock.sh all` (and name it in xtask's TWO_CARD_WORDS or TWO_CARD_BINARIES)"
+        )),
+        _ => None,
+    }
+}
+
+/// The cards a silicon test of several opens, by number, comma-separated (`2,3`); the first of them
+/// where it takes fewer. Unset: the cards from 0 on.
+pub const CARDS_ENV: &str = "TT_SILICON_CARDS";
+
+/// The cards a test of `count` opens: on the simulator its first chips; on silicon the one card
+/// `cargo xtask silicon --device` names, or [`CARDS_ENV`]'s for a test of several.
+#[track_caller]
+fn test_cards(count: usize) -> Vec<u16> {
+    #[cfg(feature = "silicon")]
+    if count == 1 {
+        return vec![crate::backend::device_index()];
+    }
+    let named = std::env::var(CARDS_ENV).ok();
+    let named = named.as_deref().filter(|_| cfg!(feature = "silicon"));
+    cards_of(count, named).unwrap_or_else(|why| panic!("{why}"))
+}
+
+/// [`test_cards`]' decision for several cards.
+fn cards_of(count: usize, named: Option<&str>) -> Result<Vec<u16>, String> {
+    let Some(named) = named else {
+        return Ok((0..count as u16).collect());
+    };
+    let refuse = |why: &str| format!("{CARDS_ENV}={named}: {why}");
+    let cards = named.split(',').map(|c| c.trim().parse::<u16>());
+    let mut cards = cards
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| refuse("not card numbers with commas between"))?;
+    if (1..cards.len()).any(|i| cards[..i].contains(&cards[i])) {
+        return Err(refuse("a card named twice"));
+    }
+    if cards.len() < count {
+        return Err(refuse(&format!("this test opens {count} cards")));
+    }
+    cards.truncate(count);
+    Ok(cards)
+}
+
 /// Run `f` in a fork with a device attached, as `f`'s argument.
 ///
 /// Panics in `f` fail the calling test, with the child's message above.
 #[track_caller]
 pub fn with_device(config: Config, f: impl FnOnce(TtDevice)) {
+    with_device_after(|| (), config, f);
+}
+
+/// [`with_device`] with the on-disk caches off (`TT_CACHE=0`): for a gate that counts captures or
+/// reads the plans they make. Under a plan kept by an earlier process on the card a trace is
+/// captured once, with no plan pass.
+#[track_caller]
+pub fn with_device_uncached(config: Config, f: impl FnOnce(TtDevice)) {
+    // In the forked child, before its session reads the caches: the test's process keeps its own.
+    with_device_after(|| std::env::set_var("TT_CACHE", "0"), config, f);
+}
+
+/// [`with_device`], `before` run in the fork before the device is attached.
+#[track_caller]
+fn with_device_after(before: impl FnOnce(), config: Config, f: impl FnOnce(TtDevice)) {
     if let Err(e) = tt_ttsim::fork_scope(|| {
+        before();
         let device = device();
         let _guard = attach_engine(device, config)
             .unwrap_or_else(|e| panic!("could not attach {device}: {e}"));
@@ -114,7 +196,7 @@ pub fn with_device(config: Config, f: impl FnOnce(TtDevice)) {
 
 /// [`with_device`], but the device computes across `chips` chips joined by
 /// Ethernet (`burn_tt::MeshEngine`): on the simulator the `bh_x2` or `bh_x4`
-/// build, on silicon cards `0..chips`.
+/// build, on silicon the cards [`CARDS_ENV`] names.
 #[track_caller]
 pub fn with_mesh_device(config: Config, chips: usize, f: impl FnOnce(TtDevice)) {
     assert_eq!(
@@ -126,6 +208,7 @@ pub fn with_mesh_device(config: Config, chips: usize, f: impl FnOnce(TtDevice)) 
         !config.exact_matmul && !config.accurate_matmul,
         "exact and accurate matmul modes are unsupported on mesh engines"
     );
+    need_cards(chips);
     if let Err(e) = tt_ttsim::fork_scope(|| {
         let device = TtDevice::new(0);
         let _guard = attach_mesh(device, config, chips)
@@ -136,14 +219,15 @@ pub fn with_mesh_device(config: Config, chips: usize, f: impl FnOnce(TtDevice)) 
     }
 }
 
-/// [`with_device`] for `chips` Burn devices at once, `TtDevice`s `0..chips`, one a chip, as
+/// [`with_device`] for `chips` Burn devices at once, one a chip, as
 /// data-parallel training holds them: on the simulator the `bh_x2` or `bh_x4` build, every chip
-/// served by the simulator's one thread (`burn_tt::attach_together`); on silicon cards
-/// `0..chips`, each attached as [`with_device`] attaches one.
+/// served by the simulator's one thread (`burn_tt::attach_together`); on silicon the cards
+/// [`CARDS_ENV`] names (the runner's one for one), each attached as [`with_device`] attaches one.
 #[track_caller]
 pub fn with_devices(config: Config, chips: usize, f: impl FnOnce(&[TtDevice])) {
+    need_cards(chips);
     if let Err(e) = tt_ttsim::fork_scope(|| {
-        let devices: Vec<TtDevice> = (0..chips as u16).map(TtDevice::new).collect();
+        let devices: Vec<TtDevice> = test_cards(chips).into_iter().map(TtDevice::new).collect();
         let _guards = attach_devices(&devices, config)
             .unwrap_or_else(|e| panic!("could not attach {chips} devices: {e}"));
         f(&devices);
@@ -152,24 +236,32 @@ pub fn with_devices(config: Config, chips: usize, f: impl FnOnce(&[TtDevice])) {
     }
 }
 
-/// Two Burn devices, `TtDevice`s 0 and 1, as the two cards of a mesh pair
-/// (`burn_tt::mesh_pair`): joined by their Ethernet, so `burn_tt::mesh_pair::Ethernet` and
-/// `PairTrace` work between them. On the simulator the `bh_x2` build (its two links), each chip
-/// on the gate tile (or `config.tiles`); on silicon cards 0 and 1, their links discovered.
+/// Two Burn devices as the two cards of a mesh pair ([`with_mesh_group`]).
 #[track_caller]
 pub fn with_mesh_pair(config: Config, f: impl FnOnce([TtDevice; 2])) {
+    with_mesh_group(config, 2, |d| f([d[0], d[1]]));
+}
+
+/// `cards` Burn devices, two or four, as the cards of one mesh (`burn_tt::mesh_group`): joined by
+/// their Ethernet, so `burn_tt::mesh_group::Ethernet` and `GroupTrace` work between them. On the
+/// simulator the `bh_x2` or `bh_x4` build (its links two a pair), each chip on the gate tile, of
+/// four on two tiles (or `config.tiles`); on silicon the cards [`CARDS_ENV`] names,
+/// their links discovered.
+#[track_caller]
+pub fn with_mesh_group(config: Config, cards: usize, f: impl FnOnce(&[TtDevice])) {
+    need_cards(cards);
     if let Err(e) = tt_ttsim::fork_scope(|| {
-        let devices = [TtDevice::new(0), TtDevice::new(1)];
-        let _guards = attach_mesh_pair(devices, config)
-            .unwrap_or_else(|e| panic!("could not attach a mesh pair: {e}"));
-        f(devices);
+        let devices: Vec<TtDevice> = test_cards(cards).into_iter().map(TtDevice::new).collect();
+        let _guards = attach_mesh_group(&devices, config)
+            .unwrap_or_else(|e| panic!("could not attach a mesh of {cards}: {e}"));
+        f(&devices);
     }) {
         panic!("{e}");
     }
 }
 
-fn pair_config(config: Config) -> burn_tt::mesh_pair::PairConfig {
-    burn_tt::mesh_pair::PairConfig {
+fn group_config(config: Config) -> burn_tt::mesh_group::GroupConfig {
+    burn_tt::mesh_group::GroupConfig {
         route: config.route,
         fidelity: config.fidelity,
         budget: config.budget,
@@ -179,22 +271,30 @@ fn pair_config(config: Config) -> burn_tt::mesh_pair::PairConfig {
 }
 
 #[cfg(not(feature = "silicon"))]
-fn attach_mesh_pair(
-    devices: [TtDevice; 2],
+fn attach_mesh_group(
+    devices: &[TtDevice],
     config: Config,
 ) -> Result<Vec<burn_tt::AttachGuard>, burn_tt::TtError> {
     use burn_tt::TtError;
     use tt_device::Device;
-    burn_tt::attach_together(&devices, move |serves| {
+    use tt_kernels::mesh::{Mesh, RingTopology};
+    let (lib, table): (_, &[_]) = match devices.len() {
+        2 => (tt_ttsim::x2_lib_path(), &crate::topology::BH_X2_CABLES),
+        4 => (tt_ttsim::x4_lib_path(), &crate::topology::BH_X4_CABLES),
+        n => return Err(TtError::Device(format!("no {n}-chip simulator build"))),
+    };
+    let numbers: Vec<u16> = devices.iter().map(|d| d.chip).collect();
+    burn_tt::attach_together(devices, move |serves| {
         let err = |e: &dyn std::fmt::Display| TtError::Device(e.to_string());
-        let mut sim =
-            tt_ttsim::Simulator::open_path(tt_ttsim::x2_lib_path()).map_err(|e| err(&e))?;
+        let mut sim = tt_ttsim::Simulator::open_path(lib).map_err(|e| err(&e))?;
         let t = crate::harness::tensix_tile();
-        let tiles = config
-            .tiles
-            .unwrap_or(tt_kernels::session::TileChoice::Exactly(t.x(), t.y()));
-        let mut sessions = Vec::with_capacity(2);
-        for transport in sim.transports().into_iter().take(2) {
+        let tiles = config.tiles.unwrap_or(match numbers.len() {
+            2 => tt_kernels::session::TileChoice::Exactly(t.x(), t.y()),
+            // A card between two others needs a tile a neighbour.
+            _ => tt_kernels::session::TileChoice::Count(2),
+        });
+        let mut sessions = Vec::with_capacity(numbers.len());
+        for transport in sim.transports() {
             let dev = Device::open(transport).map_err(|e| err(&e))?;
             let mut s = tt_kernels::session::Session::open(
                 dev,
@@ -207,39 +307,24 @@ fn attach_mesh_pair(
                 .map_err(|e| err(&e))?;
             sessions.push(s);
         }
-        let sessions: [_; 2] = sessions
-            .try_into()
-            .map_err(|_| TtError::Device("the bh_x2 build has two chips".into()))?;
-        let tile = |x| {
-            tensix_isa::eth::Ethernet::FULL
-                .tile(x)
-                .expect("an Ethernet tile")
-        };
-        // The `bh_x2` build's two links, card 0 at each one's `a` end (`step291_mesh_gather`).
-        let links = [(2u8, 12u8), (15, 5)].map(|(a, b)| tt_kernels::link::Link {
-            a: tile(a),
-            b: tile(b),
-        });
-        burn_tt::mesh_pair::serve_pair(
-            serves,
-            sessions,
-            links,
-            tt_firmware_images::ETH_E1,
-            pair_config(config),
-        )
+        let topology = RingTopology::new(&numbers, &crate::topology::links(table));
+        let topology = topology.map_err(|e| err(&e))?;
+        let mesh = Mesh::new_ring(sessions, &topology, tt_firmware_images::ETH_E1);
+        let mesh = mesh.map_err(|e| err(&e))?;
+        burn_tt::mesh_group::serve(serves, mesh, group_config(config))
     })
 }
 
 #[cfg(feature = "silicon")]
-fn attach_mesh_pair(
-    devices: [TtDevice; 2],
+fn attach_mesh_group(
+    devices: &[TtDevice],
     config: Config,
 ) -> Result<Vec<burn_tt::AttachGuard>, burn_tt::TtError> {
     let (x, y) = crate::backend::GATE_TILE;
     let tiles = config
         .tiles
         .unwrap_or(tt_kernels::session::TileChoice::Exactly(x, y));
-    burn_tt::mesh_pair::attach_kmd(devices, tiles, pair_config(config))
+    burn_tt::mesh_group::attach_kmd(devices, tiles, group_config(config))
 }
 
 #[cfg(not(feature = "silicon"))]
@@ -315,7 +400,7 @@ fn attach_mesh(
         device,
         burn_tt::TtConfig::default()
             .topology(burn_tt::Topology::Cards {
-                cards: (0..chips as u16).collect(),
+                cards: test_cards(chips),
                 compute: crate::backend::GATE_TILE,
                 relay: crate::backend::RELAY_TILE,
             })
@@ -339,6 +424,10 @@ fn attach_engine(
     device: TtDevice,
     config: Config,
 ) -> Result<burn_tt::AttachGuard, burn_tt::TtError> {
+    assert!(
+        config.numerics.unwrap_or_default() == burn_tt::Numerics::Reference,
+        "a simulator is attached under the reference contract: use burn_tt::with_numerics"
+    );
     attach(device, sim_factory(config))
 }
 
@@ -352,8 +441,8 @@ pub fn register_simulator(config: Config) {
     burn_tt::set_default_engine(move |_device, _burn_config| Ok(Box::new(sim_factory(config))));
 }
 
-/// The simulator engine: the same `Session` the silicon engine uses, served
-/// by [`burn_tt::attach`] or the registry.
+/// The simulator engine: the [`burn_tt::CardEngine`] silicon has, over the simulator's
+/// transport, served by [`burn_tt::attach`] or the registry.
 #[cfg(not(feature = "silicon"))]
 fn sim_factory(
     config: Config,
@@ -372,634 +461,6 @@ fn sim_chips_factory(
 ) -> impl FnOnce(Vec<burn_tt::Serve>) -> Result<(), burn_tt::TtError> + Send + 'static {
     use burn_tt::{Engine, TtError};
     use tt_device::Device;
-
-    // The same `Session` the silicon engine uses (`burn_tt::attach_with`), so
-    // the reduced run's golden exercises the resident path on both targets.
-    struct Sim<'a> {
-        session: tt_kernels::session::Session<tt_ttsim::LibTtsim<'a>>,
-        config: Config,
-        buffers: burn_tt::DramBuffers,
-    }
-    impl Engine for Sim<'_> {
-        fn elementwise_mode(&self) -> burn_tt::ElementwiseMode {
-            self.config.elementwise
-        }
-        fn matmul_mode(&self) -> burn_tt::MatmulMode {
-            self.config.matmul_mode()
-        }
-        fn math_mode(&self) -> burn_tt::MathMode {
-            self.session.math_mode()
-        }
-        fn set_math_mode(&mut self, mode: burn_tt::MathMode) -> Result<(), TtError> {
-            self.session.set_math_mode(mode);
-            Ok(())
-        }
-        fn pool_bf16(
-            &mut self,
-            a: burn_tt::BufferId,
-            windows: &[Vec<[usize; 2]>],
-            divisors: &[usize],
-            dims: [usize; 2],
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers
-                .pool_bf16(&mut self.session, a, windows, divisors, dims)
-        }
-        fn upload_bf16(
-            &mut self,
-            bits: &[u16],
-            rows: usize,
-            cols: usize,
-        ) -> Result<burn_tt::BufferId, TtError> {
-            self.buffers
-                .upload_bf16(&mut self.session, bits, rows, cols)
-        }
-        fn download_bf16(&mut self, id: burn_tt::BufferId) -> Result<Vec<u16>, TtError> {
-            self.buffers.download_bf16(&mut self.session, id)
-        }
-        fn cast_float(
-            &mut self,
-            id: burn_tt::BufferId,
-            bf16: bool,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.cast_float(&mut self.session, id, bf16)
-        }
-        fn cast_block(
-            &mut self,
-            a: burn_tt::BlockArg,
-            bf16: bool,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.cast_block(&mut self.session, a, bf16)
-        }
-        fn cast_f16(
-            &mut self,
-            id: burn_tt::BufferId,
-            to_f16: bool,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.cast_f16(&mut self.session, id, to_f16)
-        }
-        fn cast_bfp(
-            &mut self,
-            id: burn_tt::BufferId,
-            format: Option<tt_kernels::bfp::BfpFormat>,
-            rows: bool,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.cast_bfp(&mut self.session, id, format, rows)
-        }
-        fn supports_dram(&self) -> bool {
-            true
-        }
-        fn upload(&mut self, v: &[f32], r: usize, c: usize) -> Result<burn_tt::BufferId, TtError> {
-            self.buffers.upload(&mut self.session, v, r, c)
-        }
-        fn metadata(
-            &mut self,
-            bits: &[u32],
-            dims: [usize; 2],
-            elem: burn_tt::Elem,
-        ) -> Result<burn_tt::BufferId, TtError> {
-            self.buffers.metadata(&mut self.session, bits, dims, elem)
-        }
-        fn download(&mut self, id: burn_tt::BufferId) -> Result<Vec<f32>, TtError> {
-            self.buffers.download(&mut self.session, id)
-        }
-        fn upload_bits(
-            &mut self,
-            v: &[u32],
-            r: usize,
-            c: usize,
-            elem: burn_tt::Elem,
-        ) -> Result<burn_tt::BufferId, TtError> {
-            self.buffers.upload_bits(&mut self.session, v, r, c, elem)
-        }
-        fn download_bits(&mut self, id: burn_tt::BufferId) -> Result<Vec<u32>, TtError> {
-            self.buffers.download_bits(&mut self.session, id)
-        }
-        fn free(&mut self, id: burn_tt::BufferId) {
-            self.buffers.free(&mut self.session, id)
-        }
-        fn place_split(
-            &mut self,
-            id: burn_tt::BufferId,
-            dim: usize,
-            segments: &[(usize, usize)],
-        ) -> Result<(), TtError> {
-            self.buffers
-                .place_split(&mut self.session, id, dim, segments)
-        }
-        fn matmul_dram(
-            &mut self,
-            a: burn_tt::BufferId,
-            ta: bool,
-            b: burn_tt::BufferId,
-            tb: bool,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            let c = &self.config;
-            self.buffers.matmul(
-                &mut self.session,
-                a,
-                ta,
-                b,
-                tb,
-                c.route,
-                c.fidelity,
-                c.budget,
-            )
-        }
-        fn matmul_dram_bf16(
-            &mut self,
-            a: burn_tt::BufferId,
-            ta: bool,
-            b: burn_tt::BufferId,
-            tb: bool,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            let c = &self.config;
-            self.buffers.matmul_as(
-                &mut self.session,
-                a,
-                ta,
-                b,
-                tb,
-                c.route,
-                c.fidelity,
-                c.budget,
-                tt_kernels::tensor::Elem::BF16,
-            )
-        }
-        fn matmul_dram_at(
-            &mut self,
-            a: burn_tt::BufferId,
-            ta: bool,
-            b: burn_tt::BufferId,
-            tb: bool,
-            fidelity: burn_tt::Fidelity,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            let c = &self.config;
-            self.buffers
-                .matmul(&mut self.session, a, ta, b, tb, c.route, fidelity, c.budget)
-        }
-        fn matmul_dram_batched_at(
-            &mut self,
-            a: burn_tt::BufferId,
-            b: burn_tt::BufferId,
-            items: &[(burn_tt::Block, burn_tt::Block)],
-            mkn: [usize; 3],
-            fidelity: burn_tt::Fidelity,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            let c = &self.config;
-            self.buffers.matmul_batched(
-                &mut self.session,
-                a,
-                b,
-                items,
-                mkn,
-                c.route,
-                fidelity,
-                c.budget,
-                tt_kernels::session::BatchedLayout::STACKED,
-            )
-        }
-        fn eltwise(
-            &mut self,
-            kind: u32,
-            scalar: f32,
-            a: burn_tt::BufferId,
-            b: Option<burn_tt::BufferId>,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.eltwise(&mut self.session, kind, scalar, a, b)
-        }
-        fn eltwise_op(
-            &mut self,
-            op: tt_kernels::tensor::Eltwise,
-            a: burn_tt::BufferId,
-            b: Option<burn_tt::BufferId>,
-            c: Option<burn_tt::BufferId>,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.eltwise_op(&mut self.session, op, a, b, c)
-        }
-        fn eltwise_blocks(
-            &mut self,
-            op: tt_kernels::tensor::Eltwise,
-            a: burn_tt::BlockArg,
-            b: Option<burn_tt::BlockArg>,
-            c: Option<burn_tt::BlockArg>,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.eltwise_blocks(&mut self.session, op, a, b, c)
-        }
-        fn rope_blocks(
-            &mut self,
-            x: burn_tt::BlockArg,
-            cos: burn_tt::BlockArg,
-            sin: burn_tt::BlockArg,
-            head: usize,
-            bf16: bool,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers
-                .rope_blocks(&mut self.session, x, cos, sin, head, bf16)
-        }
-        fn pow(
-            &mut self,
-            x: burn_tt::BufferId,
-            y: burn_tt::PowArg,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.pow(&mut self.session, x, y)
-        }
-        fn sum_rows(
-            &mut self,
-            a: burn_tt::BufferId,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.sum_rows(&mut self.session, a)
-        }
-        fn reduce(
-            &mut self,
-            a: burn_tt::BufferId,
-            op: tt_kernels::sfpu::reduce::ReduceOp,
-            axis: tt_kernels::sfpu::reduce::Axis,
-            then: tt_kernels::tensor::ReduceThen,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.reduce(&mut self.session, a, op, axis, then)
-        }
-        fn rms(
-            &mut self,
-            a: burn_tt::BufferId,
-            eps: f32,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.rms(&mut self.session, a, eps)
-        }
-        fn l2_clip_factor(
-            &mut self,
-            a: burn_tt::BufferId,
-            eps: f32,
-            scale: f32,
-            cap: f32,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers
-                .l2_clip_factor(&mut self.session, a, eps, scale, cap)
-        }
-        fn softmax_rows(
-            &mut self,
-            x: burn_tt::BufferId,
-            mask: burn_tt::BufferId,
-            scale: f32,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.softmax_rows(&mut self.session, x, mask, scale)
-        }
-        fn rms_norm(
-            &mut self,
-            a: burn_tt::BufferId,
-            gamma: Option<burn_tt::BufferId>,
-            eps: f32,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.rms_norm(&mut self.session, a, gamma, eps)
-        }
-        fn argmax_row(
-            &mut self,
-            a: burn_tt::BufferId,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.argmax_row(&mut self.session, a)
-        }
-        fn top_k_ids(
-            &mut self,
-            a: burn_tt::BufferId,
-            k: usize,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.top_k_ids(&mut self.session, a, k)
-        }
-        fn matmul_routed(
-            &mut self,
-            a: burn_tt::BufferId,
-            b: burn_tt::BufferId,
-            ids: burn_tt::BufferId,
-            row_k: [usize; 2],
-            block: usize,
-            mode: tt_kernels::tensor::Routed,
-            fidelity: Option<tt_kernels::matmul::Fidelity>,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            let f = fidelity.unwrap_or(self.config.fidelity);
-            self.buffers
-                .matmul_routed(&mut self.session, a, b, ids, row_k, block, mode, f)
-        }
-        fn scan(
-            &mut self,
-            a: burn_tt::BufferId,
-            op: tt_kernels::sfpu::scan::ScanOp,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.scan(&mut self.session, a, op)
-        }
-        fn sort_planes(
-            &mut self,
-            a: burn_tt::BufferId,
-            spec: tt_kernels::sfpu::sort::Spec,
-        ) -> Result<burn_tt::SortedBuffers, TtError> {
-            self.buffers.sort_planes(&mut self.session, a, spec)
-        }
-        fn slice_rows(
-            &mut self,
-            a: burn_tt::BufferId,
-            first: usize,
-            rows: usize,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.slice_rows(a, first, rows)
-        }
-        fn matmul_dram_batched(
-            &mut self,
-            a: burn_tt::BufferId,
-            b: burn_tt::BufferId,
-            items: &[(burn_tt::Block, burn_tt::Block)],
-            mkn: [usize; 3],
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            let c = &self.config;
-            self.buffers.matmul_batched(
-                &mut self.session,
-                a,
-                b,
-                items,
-                mkn,
-                c.route,
-                c.fidelity,
-                c.budget,
-                tt_kernels::session::BatchedLayout::STACKED,
-            )
-        }
-        fn supports_batched_layout(&self) -> bool {
-            true
-        }
-        fn matmul_dram_batched_layout(
-            &mut self,
-            a: burn_tt::BufferId,
-            b: burn_tt::BufferId,
-            items: &[(burn_tt::Block, burn_tt::Block)],
-            mkn: [usize; 3],
-            layout: tt_kernels::session::BatchedLayout,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            let c = &self.config;
-            self.buffers.matmul_batched(
-                &mut self.session,
-                a,
-                b,
-                items,
-                mkn,
-                c.route,
-                c.fidelity,
-                c.budget,
-                layout,
-            )
-        }
-        fn attention_rows(
-            &mut self,
-            buffers: [burn_tt::BufferId; 4],
-            items: &[tt_kernels::attention::Item],
-            place: tt_kernels::attention::Placement,
-            dims: [usize; 4],
-            scale: f32,
-            sinks: Option<[burn_tt::BufferId; 2]>,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            let c = &self.config;
-            self.buffers.attention_rows(
-                &mut self.session,
-                buffers,
-                items,
-                place,
-                dims,
-                scale,
-                c.route,
-                c.fidelity,
-                c.budget,
-                sinks,
-            )
-        }
-        fn repack(
-            &mut self,
-            a: burn_tt::BufferId,
-            sources: &[[usize; 2]],
-            dims: [usize; 2],
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.repack(&mut self.session, a, sources, dims)
-        }
-        fn copy_blocks(
-            &mut self,
-            a: burn_tt::BufferId,
-            moves: &[burn_tt::BlockMove],
-            dims: [usize; 2],
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.copy_blocks(&mut self.session, a, moves, dims)
-        }
-        fn zeros_dram(
-            &mut self,
-            dims: [usize; 2],
-            elem: tt_kernels::tensor::Elem,
-            bf16: bool,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.zeros(&mut self.session, dims, elem, bf16)
-        }
-        fn random_dram(
-            &mut self,
-            dims: [usize; 2],
-            draw: burn_tt::Draw,
-            base: u64,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.random(&mut self.session, dims, draw, base)
-        }
-        fn gather_indexed(
-            &mut self,
-            input: burn_tt::BufferId,
-            indices: burn_tt::BufferId,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers
-                .gather_indexed(&mut self.session, input, indices)
-        }
-        fn select_rows(
-            &mut self,
-            table: burn_tt::BufferId,
-            indices: burn_tt::BufferId,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.select_rows(&mut self.session, table, indices)
-        }
-        fn select_taps(
-            &mut self,
-            table: burn_tt::BufferId,
-            indices: burn_tt::BufferId,
-            zero_row: bool,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers
-                .select_taps(&mut self.session, table, indices, zero_row)
-        }
-        fn repack_many(
-            &mut self,
-            inputs: &[burn_tt::BufferId],
-            sources: &[(usize, [usize; 2])],
-            dims: [usize; 2],
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers
-                .repack_many(&mut self.session, inputs, sources, dims)
-        }
-        fn fold_row(
-            &mut self,
-            a: burn_tt::BufferId,
-            dims: [usize; 2],
-            fill: u32,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.fold_row(&mut self.session, a, dims, fill)
-        }
-        fn gather_rows(
-            &mut self,
-            sources: &[burn_tt::BufferId],
-            rows: &[(usize, usize)],
-            cols: usize,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers
-                .gather_rows(&mut self.session, sources, rows, cols)
-        }
-        fn pick_columns(
-            &mut self,
-            input: burn_tt::BufferId,
-            indices: burn_tt::BufferId,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.pick_columns(&mut self.session, input, indices)
-        }
-        fn select_add_rows(
-            &mut self,
-            t: burn_tt::BufferId,
-            indices: burn_tt::BufferId,
-            value: burn_tt::BufferId,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers
-                .select_add_rows(&mut self.session, t, indices, value)
-        }
-        fn rows_add(
-            &mut self,
-            t: burn_tt::BufferId,
-            indices: &[usize],
-            value: burn_tt::BufferId,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.rows_add(&mut self.session, t, indices, value)
-        }
-        fn assign_rows(
-            &mut self,
-            t: burn_tt::BufferId,
-            value: burn_tt::BufferId,
-            rows: &[(usize, usize)],
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers.assign_rows(&mut self.session, t, value, rows)
-        }
-        fn scatter_rows(
-            &mut self,
-            table: burn_tt::BufferId,
-            indices: burn_tt::BufferId,
-            values: burn_tt::BufferId,
-            column: bool,
-        ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-            self.buffers
-                .scatter_rows(&mut self.session, table, indices, values, column)
-        }
-        fn scatter_rows_into(
-            &mut self,
-            table: burn_tt::BufferId,
-            indices: burn_tt::BufferId,
-            values: burn_tt::BlockArg,
-            column: bool,
-        ) -> Result<(), TtError> {
-            self.buffers
-                .scatter_rows_into(&mut self.session, table, indices, values, column)
-        }
-        fn device_traffic(&mut self) -> Option<tt_device::Traffic> {
-            Some(self.session.device().traffic())
-        }
-        fn begin_trace(&mut self) -> Result<(), TtError> {
-            self.buffers.begin_trace(&mut self.session)
-        }
-        fn end_trace(&mut self) -> Result<u64, TtError> {
-            self.buffers.end_trace(&mut self.session)
-        }
-        fn begin_trace_planned(&mut self, key: u64) -> Result<bool, TtError> {
-            self.buffers.begin_trace_planned(&mut self.session, key)
-        }
-        fn begin_trace_cached(&mut self, key: u64) -> Result<bool, TtError> {
-            self.buffers.begin_trace_cached(&mut self.session, key)
-        }
-        fn begin_trace_plan_pass(&mut self) -> Result<(), TtError> {
-            self.buffers.begin_trace_plan_pass(&mut self.session)
-        }
-        fn set_residency(&mut self, bytes: u64) -> Result<(), TtError> {
-            self.session.set_residency(bytes);
-            Ok(())
-        }
-        fn probe_captures(&mut self) -> Result<u64, TtError> {
-            Ok(self.session.probe_captures())
-        }
-        fn probe_nc_waits(&mut self) -> Result<Vec<[u32; 8]>, TtError> {
-            Ok(self.session.probe_nc_waits()?)
-        }
-        fn has_pending_plan(&mut self) -> Result<bool, TtError> {
-            Ok(self.session.has_pending_plan())
-        }
-        fn clear_unprotected_programs(&mut self) -> Result<(), TtError> {
-            Ok(self.session.clear_unprotected_programs()?)
-        }
-        fn run_trace(
-            &mut self,
-            trace: u64,
-            input: burn_tt::BufferId,
-            values: &[f32],
-            output: burn_tt::BufferId,
-        ) -> Result<burn_tt::TraceRun, TtError> {
-            self.buffers
-                .run_trace(&mut self.session, trace, input, values, output)
-        }
-        fn release_trace(&mut self, trace: u64) {
-            self.buffers.release_trace(&mut self.session, trace)
-        }
-        fn set_op_label(&mut self, label: &'static str) {
-            self.session.set_op_label(label);
-        }
-        fn trace_ops(&mut self, trace: u64) -> Result<Vec<tt_kernels::trace::OpRecord>, TtError> {
-            self.buffers.trace_ops(&self.session, trace)
-        }
-        fn set_count_trace_bytes(&mut self, on: bool) -> Result<(), TtError> {
-            self.session.set_count_trace_bytes(on);
-            Ok(())
-        }
-        fn set_capture_reuse(&mut self, on: bool) -> Result<bool, TtError> {
-            let was = self.session.capture_reuse();
-            self.session.set_capture_reuse(on);
-            Ok(was)
-        }
-        fn set_l1_region(&mut self, bytes: u64) -> Result<(), TtError> {
-            self.session.set_l1_region(bytes);
-            Ok(())
-        }
-        fn trace_footprint(
-            &mut self,
-            trace: u64,
-        ) -> Result<Vec<Option<tt_kernels::trace::UnitFootprint>>, TtError> {
-            self.buffers.trace_footprint(&self.session, trace)
-        }
-        fn copy_into(
-            &mut self,
-            src: burn_tt::BufferId,
-            dst: burn_tt::BufferId,
-        ) -> Result<(), TtError> {
-            self.buffers.copy_into(&mut self.session, src, dst)
-        }
-        fn run_generic_trace(
-            &mut self,
-            trace: u64,
-            inputs: &[(burn_tt::BufferId, burn_tt::InputPayload)],
-            outputs: &[(burn_tt::BufferId, burn_tt::OutputKind)],
-        ) -> Result<burn_tt::GenericTraceRun, TtError> {
-            self.buffers
-                .run_generic_trace(&mut self.session, trace, inputs, outputs)
-        }
-        fn matmul(&mut self, a: &[f32], b: &[f32], mkn: [usize; 3]) -> Result<Vec<f32>, TtError> {
-            Ok(self.session.matmul(
-                a,
-                b,
-                mkn,
-                self.config.route,
-                self.config.fidelity,
-                self.config.budget,
-            )?)
-        }
-    }
 
     move |mut serves| {
         let mut sim = match &lib {
@@ -1032,11 +493,15 @@ fn sim_chips_factory(
             session
                 .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
                 .map_err(|e| TtError::Device(e.to_string()))?;
-            engines.push(Sim {
-                session,
-                config,
-                buffers: burn_tt::DramBuffers::default().with_elementwise_mode(config.elementwise),
-            });
+            // The engine the silicon run has, over the simulator's transport.
+            let engine = burn_tt::CardEngine::new(
+                burn_tt::SessionBox(session),
+                config.route,
+                config.fidelity,
+                config.budget,
+                config.matmul_mode(),
+            );
+            engines.push(engine.with_elementwise_mode(config.elementwise));
         }
         if serves.len() == 1 {
             let serve = serves.pop().expect("one");
@@ -1078,13 +543,50 @@ fn attach_engine(
         None => topology,
     };
     eprintln!("topology: {topology:?}");
-    burn_tt::attach_with(
-        device,
-        burn_tt::TtConfig::default()
-            .topology(topology)
-            .route(config.route)
-            .fidelity(config.fidelity)
-            .elementwise(config.elementwise)
-            .matmul(config.matmul_mode()),
-    )
+    let tt = burn_tt::TtConfig::default()
+        .topology(topology)
+        .route(config.route)
+        .fidelity(config.fidelity)
+        .elementwise(config.elementwise)
+        .matmul(config.matmul_mode());
+    let tt = match config.numerics {
+        Some(numerics) => tt.numerics(numerics),
+        None => tt,
+    };
+    burn_tt::attach_with(device, tt)
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::{cards_of, cards_refusal};
+
+    #[test]
+    fn a_test_of_several_cards_opens_those_named_or_the_first() {
+        assert_eq!(cards_of(2, None), Ok(vec![0, 1]));
+        assert_eq!(cards_of(2, Some("2,3")), Ok(vec![2, 3]));
+        assert_eq!(cards_of(2, Some("1, 0,2")), Ok(vec![1, 0]));
+        for (named, why) in [
+            ("1", "opens 2 cards"),
+            ("1,1", "named twice"),
+            ("1,x", "not card numbers"),
+            ("", "not card numbers"),
+        ] {
+            assert!(
+                cards_of(2, Some(named)).is_err_and(|e| e.contains(why)),
+                "{named}"
+            );
+        }
+    }
+
+    /// Two cards under a single-card lock are refused on silicon; one card, `all`, no lock or the
+    /// simulator are not.
+    #[test]
+    fn a_two_card_test_is_refused_under_a_single_card_lock() {
+        assert!(cards_refusal(true, 2, Some("1")).is_some_and(|r| r.contains("tt-lock.sh all")));
+        assert!(cards_refusal(true, 4, Some("0")).is_some());
+        assert_eq!(cards_refusal(true, 1, Some("0")), None);
+        assert_eq!(cards_refusal(true, 2, Some("all")), None);
+        assert_eq!(cards_refusal(true, 2, None), None);
+        assert_eq!(cards_refusal(false, 2, Some("1")), None);
+    }
 }

@@ -1,4 +1,4 @@
-//! G0, the L2 graph from the capture (`docs/plans/kernel-ceiling-and-l2-graph.md` Phase G,
+//! The L2 graph from the capture (`docs/guide/traced-execution.md`,
 //! `tt_kernels::graph`): every captured op says what it is and which tensors it touches
 //! (`graph::OpDesc`, which no submission can leave out), and the graph built from those
 //! descriptions agrees, op by op, with the residency graph built from the lowered words
@@ -209,15 +209,7 @@ fn a_decoder_layer_s_ops_agree_with_the_oracle() {
         let g = captured(s, "decoder_layer", |s| {
             let h = s.rms_norm(&x, Some(&gamma), 1e-5).unwrap();
             let p = s
-                .matmul_dram(
-                    &h,
-                    false,
-                    &w,
-                    false,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
-                    BUDGET,
-                )
+                .matmul_dram(&h, &w, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
                 .unwrap();
             let block = |t| BlockOperand {
                 tensor: t,

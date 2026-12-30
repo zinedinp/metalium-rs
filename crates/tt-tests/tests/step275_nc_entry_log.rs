@@ -1,7 +1,7 @@
 //! RISCV NC's entry log (`tensix_isa::dm::nc_log`), the half of the profile mode's sender-side meter
 //! that runs on ttsim: the stamp stream does not (divergence row 54), but NC's log is plain stores
-//! to L1 and the clock it reads is modelled. Plan: `docs/plans/prefill-operand-reuse.md` (W2's
-//! sender-side meter).
+//! to L1 and the clock it reads is modelled. It is the
+//! sender-side meter of a multicast product (`docs/guide/matmul.md`).
 //!
 //! The claims, on a multicast product over a 2 x 3 grid (`tile_op::multicast`):
 //! - **Every strip is logged once, in the multicast's order.** Each sender's NC takes a transfer
@@ -78,11 +78,8 @@ fn product<T: tt_device::Transport>(s: &mut Session<T>, k: usize) -> u64 {
     let out = s
         .matmul_dram(
             &a,
-            false,
             &b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
+            (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
             BUDGET * 40,
         )
         .unwrap();
@@ -236,11 +233,8 @@ fn the_pipeline_detail_tells_the_senders() {
         let out = s
             .matmul_dram(
                 &a,
-                false,
                 &b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                 BUDGET * 40,
             )
             .unwrap();

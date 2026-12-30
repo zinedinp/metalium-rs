@@ -45,7 +45,7 @@ pub fn ttsim_single_chip_filename() -> &'static str {
 /// The simulator builds this repository fetches, all from [`TTSIM_TAG`].
 ///
 /// One tag covers every build, so the single-chip and dual-chip simulators
-/// cannot drift apart. `bh_x4` joined for Phase 8's sharding gate; `bh_x32`
+/// cannot drift apart. `bh_x4` is for the sharding gate; `bh_x32`
 /// exists in the same release and is deliberately not pinned until something
 /// needs it. Each entry pins one x86-64 and one aarch64 asset; the fetcher and
 /// `tt_ttsim`'s default paths select the same one.
@@ -71,11 +71,11 @@ pub const TTSIM_ASSETS: &[TtsimAsset] = &[
 ];
 
 /// The ISA specification commit. Fetched and verified by `cargo xtask fetch-spec`.
-pub const SPEC_REV: &str = "f848eb668c2aeae742a88a49a86157e24a0a20c6";
+pub const SPEC_REV: &str = "9471ccb11ff2f86965ea88cc9ea4aa0da29690bd";
 /// SHA-256 over the specification files the generator reads — not over the
 /// tarball, which GitHub does not promise is byte-stable. See `crate::spec`.
 pub const SPEC_CONTENT_SHA256: &str =
-    "218cc3281f0216070c2586db23cc747b3ba3ae0b23de81114cbd15820abbfc30";
+    "eb8ee1cb4dbdec770a17e94d81a8e2cbc12c5274a6ff84f5e7c8b8f0adbb02a2";
 
 /// The tt-kmd release whose `ioctl.h` defines the userspace ABI `tt-kmd` binds.
 ///
@@ -323,6 +323,17 @@ pub const WEIGHT_FILES: &[WeightFile] = &[
         sha256: "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1",
         on_request: true,
     },
+    // Its DSpark draft (`tt_models::inkling_dspark`): three dense layers reading the target's states,
+    // for speculative decoding. crates/tt-models/src/inkling/README.md.
+    WeightFile {
+        model: "inkling-2-mini",
+        repo: "thinkingmachines/Inkling-2-Mini",
+        revision: "c9d028302cd0f035fdf8e7e91f089a4ce94d2195",
+        file: "mtp.safetensors",
+        bytes: 635_801_416,
+        sha256: "7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2",
+        on_request: true,
+    },
     // inkling-2-mini's tokenizer, chat template and generation config, for serving (`crates/tt-serve`).
     WeightFile {
         model: "inkling-2-mini",
@@ -361,7 +372,7 @@ pub const WEIGHT_FILES: &[WeightFile] = &[
         on_request: true,
     },
     // Qwen4-35B-A3B, Qwen's FP8 release: E4M3 with [128,128] block scales where quantized, BF16
-    // elsewhere. The n-gram table stays on the host SSD (ADR 0007). docs/plans/qwen4-35b-a3b.md.
+    // elsewhere. The n-gram table stays on the host SSD (ADR 0007). crates/tt-models/src/qwen4/README.md.
     WeightFile {
         model: "qwen4-35b-a3b",
         repo: "Qwen/Qwen4-35B-A3B-FP8",
@@ -659,6 +670,194 @@ pub const WEIGHT_FILES: &[WeightFile] = &[
         sha256: "bce1b59b7063c104c42f02f646120f041233cf26f05ecaf59ad9e7207a96cc4c",
         on_request: true,
     },
+    // qwen4-35b-a3b's tokenizer and chat template as files (the checkpoint's own are Python code),
+    // for serving (`crates/tt-serve`).
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "tokenizer-compat/tokenizer.json",
+        bytes: 13_305_274,
+        sha256: "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "tokenizer-compat/tokenizer_config.json",
+        bytes: 8_645,
+        sha256: "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9",
+        on_request: true,
+    },
+    WeightFile {
+        model: "qwen4-35b-a3b",
+        repo: "Qwen/Qwen4-35B-A3B-FP8",
+        revision: "4d35041fcd017a5608bd83bb65388757919d029c",
+        file: "tokenizer-compat/chat_template.jinja",
+        bytes: 11_897,
+        sha256: "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0",
+        on_request: true,
+    },
+    // Muse Glimmer 1.5 (30B), Meta's BF16 release: a dense decoder of local and global attention with
+    // an output gate (`tt_models::glimmer`, crates/tt-models/src/glimmer/README.md). The vision tower shares the
+    // last shard and is not read.
+    WeightFile {
+        model: "muse-glimmer-1.5",
+        repo: "meta-models/Muse-Glimmer-1.5-30B",
+        revision: "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+        file: "model-00001-of-00012.safetensors",
+        bytes: 2_689_663_104,
+        sha256: "92cbecd24438599fc8600ded73eb185ed89abc1dc4fb92d8613cbc9ae98bdcb9",
+        on_request: true,
+    },
+    WeightFile {
+        model: "muse-glimmer-1.5",
+        repo: "meta-models/Muse-Glimmer-1.5-30B",
+        revision: "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+        file: "model-00002-of-00012.safetensors",
+        bytes: 5_157_085_800,
+        sha256: "ad167f48c44a5a82a9e4202f9ec31aa5f6f8a98c8a786f660bfc99e717a2b044",
+        on_request: true,
+    },
+    WeightFile {
+        model: "muse-glimmer-1.5",
+        repo: "meta-models/Muse-Glimmer-1.5-30B",
+        revision: "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+        file: "model-00003-of-00012.safetensors",
+        bytes: 5_275_714_584,
+        sha256: "5adc0fc5668e126c84e222d1b317d7a1a4000bc1c25a2b5d70a96d51574a5cdf",
+        on_request: true,
+    },
+    WeightFile {
+        model: "muse-glimmer-1.5",
+        repo: "meta-models/Muse-Glimmer-1.5-30B",
+        revision: "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+        file: "model-00004-of-00012.safetensors",
+        bytes: 5_105_266_576,
+        sha256: "eacf17a529b17c5ebfd9b5c7b9811970406bb9b7aace5cc0527de08dbca06223",
+        on_request: true,
+    },
+    WeightFile {
+        model: "muse-glimmer-1.5",
+        repo: "meta-models/Muse-Glimmer-1.5-30B",
+        revision: "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+        file: "model-00005-of-00012.safetensors",
+        bytes: 5_105_266_600,
+        sha256: "d8b455f4ab64a11e553226bdfd093a595c17c7c882a02e2de98601aa6d152e39",
+        on_request: true,
+    },
+    WeightFile {
+        model: "muse-glimmer-1.5",
+        repo: "meta-models/Muse-Glimmer-1.5-30B",
+        revision: "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+        file: "model-00006-of-00012.safetensors",
+        bytes: 5_275_714_656,
+        sha256: "c3e1a6c1c05831d0a19ecf19bac071d87937295b3c6cd0cdb46a283ca809d5e8",
+        on_request: true,
+    },
+    WeightFile {
+        model: "muse-glimmer-1.5",
+        repo: "meta-models/Muse-Glimmer-1.5-30B",
+        revision: "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+        file: "model-00007-of-00012.safetensors",
+        bytes: 5_105_266_600,
+        sha256: "cb1b66d828c1e299b1726532997c6b18efcb9aeeb449c58ad6e1560559a48ee8",
+        on_request: true,
+    },
+    WeightFile {
+        model: "muse-glimmer-1.5",
+        repo: "meta-models/Muse-Glimmer-1.5-30B",
+        revision: "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+        file: "model-00008-of-00012.safetensors",
+        bytes: 5_105_266_600,
+        sha256: "6439f7f1a08e990aeecea3b52ae5e90d6ee3e3d55a97d46f0a10272dfa904fdf",
+        on_request: true,
+    },
+    WeightFile {
+        model: "muse-glimmer-1.5",
+        repo: "meta-models/Muse-Glimmer-1.5-30B",
+        revision: "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+        file: "model-00009-of-00012.safetensors",
+        bytes: 5_275_714_656,
+        sha256: "33a78917ab1bc81f583bf663fb4f2c70f05b0159f75134b27c43bf3dd75bbdd7",
+        on_request: true,
+    },
+    WeightFile {
+        model: "muse-glimmer-1.5",
+        repo: "meta-models/Muse-Glimmer-1.5-30B",
+        revision: "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+        file: "model-00010-of-00012.safetensors",
+        bytes: 5_105_266_600,
+        sha256: "e894e20ca66d8c5af47f05e52884ce558fae2b165b73d3b7734a72794e78af34",
+        on_request: true,
+    },
+    WeightFile {
+        model: "muse-glimmer-1.5",
+        repo: "meta-models/Muse-Glimmer-1.5-30B",
+        revision: "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+        file: "model-00011-of-00012.safetensors",
+        bytes: 5_105_266_600,
+        sha256: "97d7399778057b6d313c45b1603c43e6ca27cdc3259c0496c136d56f56557105",
+        on_request: true,
+    },
+    WeightFile {
+        model: "muse-glimmer-1.5",
+        repo: "meta-models/Muse-Glimmer-1.5-30B",
+        revision: "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+        file: "model-00012-of-00012.safetensors",
+        bytes: 5_247_940_376,
+        sha256: "afabe749552c201b438c6a9a8d2fddfb5a7cddee03195f4907df1b6ed2eeb43a",
+        on_request: true,
+    },
+    // muse-glimmer-1.5's tokenizer, chat template and generation config, for serving (`crates/tt-serve`).
+    WeightFile {
+        model: "muse-glimmer-1.5",
+        repo: "meta-models/Muse-Glimmer-1.5-30B",
+        revision: "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+        file: "tokenizer.json",
+        bytes: 28_129_897,
+        sha256: "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+        on_request: true,
+    },
+    WeightFile {
+        model: "muse-glimmer-1.5",
+        repo: "meta-models/Muse-Glimmer-1.5-30B",
+        revision: "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+        file: "tokenizer_config.json",
+        bytes: 79_967,
+        sha256: "69a5398d64dd4b539c8dda2cd66a36397950241d6846acd3e24c75ef3586137f",
+        on_request: true,
+    },
+    WeightFile {
+        model: "muse-glimmer-1.5",
+        repo: "meta-models/Muse-Glimmer-1.5-30B",
+        revision: "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+        file: "chat_template.jinja",
+        bytes: 17_034,
+        sha256: "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3",
+        on_request: true,
+    },
+    WeightFile {
+        model: "muse-glimmer-1.5",
+        repo: "meta-models/Muse-Glimmer-1.5-30B",
+        revision: "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+        file: "generation_config.json",
+        bytes: 178,
+        sha256: "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9",
+        on_request: true,
+    },
+    // muse-glimmer-1.5's DFlash-2 drafter, BF16, without an embedding or a head of its own
+    // (`tt_models::glimmer::dflash`, crates/tt-models/src/glimmer/README.md).
+    WeightFile {
+        model: "muse-glimmer-1.5-assistant",
+        repo: "meta-models/Muse-Glimmer-1.5-30B-assistant",
+        revision: "f8417c127ef82fd30337acd210ea2a89c9f9f65c",
+        file: "model.safetensors",
+        bytes: 5_544_328_424,
+        sha256: "8efd4ed1bdafd9f0b606a58a5c6d7fe36ae56cc0b64989140a0c5f1a8cbeecfa",
+        on_request: true,
+    },
 ];
 
 /// One pinned test image of the model ladder (`PINS.toml`, `[[weights.images]]`), fetched by
@@ -703,7 +902,7 @@ pub const IMAGE_FILES: &[ImageFile] = &[
     },
 ];
 
-/// MNIST, for the Phase 7 training gate. Fetched by `cargo xtask fetch-mnist`
+/// MNIST, for the training gate. Fetched by `cargo xtask fetch-mnist`
 /// from the Google CVDF mirror (the original host is unreliable), verified
 /// against both the published `.gz` hash and the decompressed IDX file's.
 pub struct MnistFile {

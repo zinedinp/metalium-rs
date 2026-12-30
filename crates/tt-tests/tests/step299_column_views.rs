@@ -1,4 +1,4 @@
-//! T4 step 1 of `docs/plans/tensor-parallelism.md`: column views of one-tile-row tensors
+//! For tensor parallelism (`docs/guide/multi-card.md`): column views of one-tile-row tensors
 //! ([`DramTensor::cols_view`]) and a product written into one ([`Session::matmul_dram_into`]).
 //! A product split along `N` over two cards writes each card's columns into its view of one
 //! whole-width tensor, and an exchange fills the other card's view (`step291`'s
@@ -17,7 +17,7 @@
 //! * the padding claims: making a view drops its parent's claim to undefined (it may be written),
 //!   the view starts with the parent's, and nothing written through a view raises the parent's;
 //! * one product whose columns go to several runs of a wider tensor
-//!   ([`Session::matmul_dram_into_runs`], T4 item 13a) is the product bit for bit there, in any run
+//!   ([`Session::matmul_dram_into_runs`]) is the product bit for bit there, in any run
 //!   order, a ragged last run too, the other columns untouched; runs it cannot write are refused;
 //! * what a view cannot name is refused by name: more than one tile row, columns off a tile, past
 //!   the end, a tensor laid by column, a product into a view of another shape or element.
@@ -167,7 +167,7 @@ fn product(s: &mut S, a: &DramTensor, b: &DramTensor, out: Elem) -> DramTensor {
 }
 
 fn into(s: &mut S, a: &DramTensor, b: &DramTensor, view: &DramTensor) {
-    s.matmul_dram_into(a, false, b, false, ROUTE, Fidelity::HiFi4, BUDGET, view)
+    s.matmul_dram_into(a, b, (ROUTE, Fidelity::HiFi4), BUDGET, view)
         .unwrap()
 }
 
@@ -440,40 +440,22 @@ fn padding_claims_and_refusals() {
         let out = s.empty(32, 128, Elem::F32).unwrap();
         let narrow = out.cols_view(0, 32).unwrap();
         assert!(s
-            .matmul_dram_into(
-                &a,
-                false,
-                &b,
-                false,
-                ROUTE,
-                Fidelity::HiFi4,
-                BUDGET,
-                &narrow
-            )
+            .matmul_dram_into(&a, &b, (ROUTE, Fidelity::HiFi4), BUDGET, &narrow)
             .is_err());
         let ints = s.empty(32, 128, Elem::I32).unwrap();
         let wrong_elem = ints.cols_view(0, 64).unwrap();
         assert!(s
-            .matmul_dram_into(
-                &a,
-                false,
-                &b,
-                false,
-                ROUTE,
-                Fidelity::HiFi4,
-                BUDGET,
-                &wrong_elem
-            )
+            .matmul_dram_into(&a, &b, (ROUTE, Fidelity::HiFi4), BUDGET, &wrong_elem)
             .is_err());
         // The right shape and element is taken.
         let right = out.cols_view(64, 64).unwrap();
-        s.matmul_dram_into(&a, false, &b, false, ROUTE, Fidelity::HiFi4, BUDGET, &right)
+        s.matmul_dram_into(&a, &b, (ROUTE, Fidelity::HiFi4), BUDGET, &right)
             .unwrap();
         s.sync().unwrap();
     });
 }
 
-/// T4 item 13a: one product whose columns go to several runs of a wider tensor
+/// One product whose columns go to several runs of a wider tensor
 /// (`Session::matmul_dram_into_runs`), as a card of a split writes its `[q_c | k_c | v_c]` into the
 /// whole-width result: the product's columns `32..64` at 0, `0..32` at 64 and `64..n` at 128 to
 /// the end (ragged where `n` is), the rest a sentinel. Every case, fractions against the whole
@@ -533,18 +515,8 @@ fn a_product_into_runs_of_columns_is_the_product() {
                             DramTensor::from_bf16(b, Pad::Zero)
                         }
                     };
-                    s.matmul_dram_into_runs(
-                        &ta,
-                        false,
-                        &tb,
-                        false,
-                        ROUTE,
-                        Fidelity::HiFi4,
-                        BUDGET,
-                        &t,
-                        &runs,
-                    )
-                    .unwrap();
+                    s.matmul_dram_into_runs(&ta, &tb, (ROUTE, Fidelity::HiFi4), BUDGET, &t, &runs)
+                        .unwrap();
                     let got = read(s, &t);
                     let sentinel = (-7.0f32).to_bits();
                     for r in 0..m {
@@ -565,18 +537,8 @@ fn a_product_into_runs_of_columns_is_the_product() {
         let t = s.empty(32, 256, Elem::F32).unwrap();
         let tall = s.empty(64, 256, Elem::F32).unwrap();
         let mut runs_of = |runs: &[(usize, usize)], t: &DramTensor| {
-            s.matmul_dram_into_runs(
-                &a,
-                false,
-                &b,
-                false,
-                ROUTE,
-                Fidelity::HiFi4,
-                BUDGET,
-                t,
-                runs,
-            )
-            .map_err(|e| e.to_string())
+            s.matmul_dram_into_runs(&a, &b, (ROUTE, Fidelity::HiFi4), BUDGET, t, runs)
+                .map_err(|e| e.to_string())
         };
         for (runs, why) in [
             (vec![(0, 64), (64, 64)], "not the product's columns"),
@@ -597,7 +559,7 @@ fn a_product_into_runs_of_columns_is_the_product() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The Megatron layout's arithmetic on one card (`docs/plans/tensor-parallelism.md` T4 item 14):
+// The Megatron layout's arithmetic on one card (`docs/guide/multi-card.md`):
 // a row-parallel product as two `K` halves, each from zero in the product's own order, added in
 // F32 (the first half first) and rounded once at the pack (`Session::matmul_dram_halves_as`, the
 // `TT_ROW_PARALLEL=halves` oracle; two cards run its pieces, `matmul_dram_half_into` and
@@ -810,7 +772,7 @@ fn the_halves_order_is_the_host_model_and_within_the_chains_bound() {
             let [pa, tb] = half_operands(s, hv, &a, &b, c);
             s.free(pa).unwrap();
             let into = partials.run_view(c * np, hv.m, hv.n).unwrap();
-            s.matmul_dram_half_into(&ta, c * hv.h, &tb, ROUTE, Fidelity::HiFi4, BUDGET, &into)
+            s.matmul_dram_half_into(&ta, c * hv.h, &tb, (ROUTE, Fidelity::HiFi4), BUDGET, &into)
                 .unwrap();
             s.free(tb).unwrap();
         }
@@ -848,7 +810,7 @@ fn a_k_half_off_by_a_tile_is_caught_and_refusals_are_named() {
         let partials = s.empty(m, 2 * np, Elem::F32).unwrap();
         for (c, k0) in [(0, 0), (1, h - 32)] {
             let into = partials.run_view(c * np, m, n).unwrap();
-            s.matmul_dram_half_into(&ta, k0, &halves[c], ROUTE, Fidelity::HiFi4, BUDGET, &into)
+            s.matmul_dram_half_into(&ta, k0, &halves[c], (ROUTE, Fidelity::HiFi4), BUDGET, &into)
                 .unwrap();
         }
         let off = s.halves_sum_as(&partials, [0, np], n, Elem::F32).unwrap();
@@ -864,8 +826,7 @@ fn a_k_half_off_by_a_tile_is_caught_and_refusals_are_named() {
             &ta,
             h + 16,
             &halves[1],
-            ROUTE,
-            Fidelity::HiFi4,
+            (ROUTE, Fidelity::HiFi4),
             BUDGET,
             &into,
         ));
@@ -875,8 +836,7 @@ fn a_k_half_off_by_a_tile_is_caught_and_refusals_are_named() {
             &tall,
             h,
             &halves[1],
-            ROUTE,
-            Fidelity::HiFi4,
+            (ROUTE, Fidelity::HiFi4),
             BUDGET,
             &into,
         ));
@@ -912,8 +872,7 @@ fn a_k_half_off_by_a_tile_is_caught_and_refusals_are_named() {
             &ta,
             0,
             &halves[0],
-            ROUTE,
-            Fidelity::HiFi4,
+            (ROUTE, Fidelity::HiFi4),
             BUDGET,
             &bf.run_view(0, m, n).unwrap(),
         ));
@@ -933,8 +892,8 @@ fn a_k_half_off_by_a_tile_is_caught_and_refusals_are_named() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The dense form of a row-parallel product's partial (`docs/plans/tensor-parallelism.md` T4 item
-// 15, lever 3): each tile's rows `0..m'` of faces 0 and 1 end to end (`Session::rows_to_dense`),
+// The dense form of a row-parallel product's partial:
+// each tile's rows `0..m'` of faces 0 and 1 end to end (`Session::rows_to_dense`),
 // and back (`Session::rows_from_dense`).
 
 /// Where the host's model of the dense form puts `[m, n]`'s value `(i, j)` in a `[32, 32 t]` view
@@ -1048,7 +1007,7 @@ fn the_dense_forms_refusals_are_named() {
     });
 }
 
-/// Item 16 (a) (T4): a `K` half's product whose rows are packed dense by the jobs that wrote them
+/// A `K` half's product whose rows are packed dense by the jobs that wrote them
 /// (`Session::matmul_dram_half_dense`) is the product and the plain pack bit for bit (the row form,
 /// and every live value of the dense form at the place the host's layout model names: 1 and 7
 /// rows, `N` 2,048 and 72, integers, the host's product), eager and captured, and after each of
@@ -1090,8 +1049,15 @@ fn a_halfs_rows_packed_by_its_writers_share_its_op() {
             let into = rows.run_view(0, m, n).unwrap();
             let d = s.empty(32, 32 * t, Elem::F32).unwrap();
             let product = |s: &mut S| {
-                s.matmul_dram_half_dense(&ta, k0, &tb, ROUTE, Fidelity::HiFi4, BUDGET, &into, &d)
-                    .unwrap()
+                s.matmul_dram_half_dense(
+                    &ta,
+                    k0,
+                    &tb,
+                    (ROUTE, Fidelity::HiFi4),
+                    BUDGET,
+                    [&into, &d],
+                )
+                .unwrap()
             };
             // Eager.
             let a0 = integers(51, m * k);

@@ -1,7 +1,7 @@
 //! The tile-generic op (L1 of `docs/learnings/dataflow-compiler.md` §5): an op described by its
 //! iteration domain, its operands' tile maps and edges, a body of microkernel calls and its
 //! numeric contract, so that distribution, blocking, allocation, channels, the role split and
-//! lowering are written once for every op (Stage F3 of `docs/completed-plans/dataflow-compiler.md`, H6).
+//! lowering are written once for every op (its H6).
 //!
 //! - [`TileOp`] is the description. Its constructors ([`eltwise`], [`reduce`], [`matmul()`]) check what a client accepts
 //!   and build it; nothing past them names a client.
@@ -17,10 +17,10 @@
 
 use std::sync::Arc;
 
+use crate::code::Programs;
 use tensix_isa::dm::record::TensorRef;
 use tensix_isa::format::TileFormat;
 use tensix_isa::frontend::mop::MopConfig;
-use tensix_isa::isa::Instruction;
 
 use crate::runtime::SemaphoreInit;
 use crate::tensor::{DramAlloc, DramTensor, Elem, Overlap, Result, TensorError, Work};
@@ -39,7 +39,7 @@ mod sfpu;
 
 pub(crate) use matmul::matmul;
 pub use reduce::reduce;
-pub use sfpu::{cast, eltwise, eltwise_as};
+pub use sfpu::{cast, eltwise, eltwise_as, eltwise_spread};
 
 /// Apply a decision of the L2 graph's passes ([`crate::graph::Decision`]). G0 has none to apply.
 fn apply(d: crate::graph::Decision) {
@@ -50,11 +50,11 @@ fn apply(d: crate::graph::Decision) {
 }
 
 #[cfg(test)]
-mod golden;
+pub(crate) mod golden;
 
 /// A kernel's role programs and the half of its double-buffered pair ([`kernels_of`]).
 #[cfg(test)]
-pub(crate) type KernelOf = (std::sync::Arc<[Vec<Instruction>; 3]>, Option<u8>);
+pub(crate) type KernelOf = (Programs, Option<u8>);
 
 /// A product's kernels (each one's role programs and half) as a multiset, for tests comparing a
 /// product before and after an operand-reuse pass: ordered by a hash of each one's instruction
@@ -67,20 +67,22 @@ pub(crate) fn kernels_of(jobs: &[crate::tensor::Job]) -> Vec<KernelOf> {
         .iter()
         .flatten()
         .filter_map(|s| match s {
-            crate::tensor::Step::Kernel { roles, half, .. } => Some((roles.clone(), *half)),
+            crate::tensor::Step::Kernel { programs, half, .. } => Some((programs.clone(), *half)),
             _ => None,
         })
         .collect();
     let mut seen = std::collections::HashMap::new();
-    k.sort_by_cached_key(|(roles, half)| {
-        let at = std::sync::Arc::as_ptr(roles) as *const () as usize;
-        let h = *seen.entry(at).or_insert_with(|| {
+    k.sort_by_cached_key(|(programs, half)| {
+        let h = *seen.entry(programs.id()).or_insert_with(|| {
             let mix = |h: u64, w: u64| (h ^ w).wrapping_mul(0x0100_0000_01b3);
-            roles.iter().fold(0xcbf2_9ce4_8422_2325, |h, role| {
-                role.iter().fold(mix(h, role.len() as u64), |h, i| {
-                    mix(h, u64::from(i.word()))
+            programs
+                .roles()
+                .iter()
+                .fold(0xcbf2_9ce4_8422_2325, |h, role| {
+                    role.iter().fold(mix(h, role.len() as u64), |h, i| {
+                        mix(h, u64::from(i.word()))
+                    })
                 })
-            })
         });
         (h, *half)
     });
@@ -150,8 +152,21 @@ impl Iter {
 /// none, the operand's one tile along it read for every index (a broadcast).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Dim {
-    Iter { iter: usize, wrap: Option<usize> },
+    Iter {
+        iter: usize,
+        wrap: Option<usize>,
+    },
     Fixed,
+    /// Rows of a **column-block** operand (with `cols: Dim::Fixed`, its one tile column) over an
+    /// element-wise domain of two parallel iterators: the domain's item `(i, j)` reads the
+    /// operand's tile row `i (ct / by) + j / by` (`ct` the domain's tile columns, a multiple of
+    /// `by`): each of its tiles stands beside `by` consecutive tiles of one of the domain's tile
+    /// rows. A per-row value for each block of `by` tile columns (a mixture-of-experts layer's
+    /// weight for each expert's block, `tensor::spread_cols`'s layout), read as the mover's
+    /// column broadcast counts it over a grid `by` tiles wide (`record::READ_RUN_COL_AS_IT_LIES`).
+    Blocks {
+        by: usize,
+    },
 }
 
 impl Dim {
@@ -162,7 +177,7 @@ impl Dim {
     fn iter(self) -> Option<usize> {
         match self {
             Dim::Iter { iter, .. } => Some(iter),
-            Dim::Fixed => None,
+            Dim::Fixed | Dim::Blocks { .. } => None,
         }
     }
 }
@@ -190,10 +205,20 @@ pub enum Layout {
     /// A one-row result's data rows, written again packed `[K / 32, 32]` as a product's `A` reads
     /// them: no packing op (`tensor::packed_twin_writes`).
     PackedRow(DramTensor),
+    /// A few-row BF16 result's data rows, written again stacked, `rows` a tile
+    /// (`tensor::stack_writes`).
+    StackedRows { stack: DramTensor, rows: usize },
     /// A one-row operand's tiles (`tiles`, which a record names) also packed `[K / 32, 32]`
     /// (`row`, `tensor::pack_row`): read from the packed row into slots it is then held in, a
     /// tile holding 32 terms.
     Packed { tiles: TensorRef, row: TensorRef },
+    /// A BF16 operand of a few rows (`tiles`) read from `stack` instead, which holds its first
+    /// `rows` rows alone, `32 / rows` tiles' in one (`tensor::stack_rows`).
+    Stacked {
+        tiles: TensorRef,
+        stack: TensorRef,
+        rows: usize,
+    },
 }
 
 /// An operand or result: where it lies, which tile each domain index reads ([`TileMap`]), and
@@ -246,8 +271,7 @@ pub struct RunCode {
     pub resident: Option<(std::ops::Range<usize>, u64)>,
     pub mop: [Option<MopConfig>; 3],
     pub init: Vec<SemaphoreInit>,
-    pub roles: Arc<[Vec<Instruction>; 3]>,
-    pub loops: Arc<[Vec<crate::code::Loop>; 3]>,
+    pub programs: Programs,
 }
 
 /// What the passes ask a body for, one run at a time.
@@ -313,6 +337,16 @@ pub trait Microkernel {
     fn by_column(&self, o: usize) -> bool {
         let _ = o;
         false
+    }
+    /// Over how many channels operand `o`, transposed and one tile row of an interleaved tensor
+    /// whose `K` tiles start on a channel boundary, lies in the body's slots a channel's run after
+    /// another (`K` tile `kk` at slot `(kk % n) * (K / n) + kk / n`), so that its gathers read it a
+    /// run a request (`tensor::channel_runs`); `None`, in `K` order. The lowering reads it so
+    /// where this says so, and only there: the body's kernels and the mover must agree on the
+    /// order.
+    fn channel_runs(&self, o: usize) -> Option<usize> {
+        let _ = o;
+        None
     }
     /// Whether operand `o`'s slots keep its tiles from a unit's run to its next, so that a run
     /// needing the same tiles in the same slots reads none.
@@ -438,6 +472,9 @@ impl TileOp {
                         )));
                     }
                 }
+                if d == (Dim::Blocks { by: 0 }) {
+                    return Err(TensorError::Shape("column blocks of 0 tiles".into()));
+                }
             }
         }
         if let Some(i) = (0..n).find(|&i| !self.operands.iter().any(|a| a.map.uses(i))) {
@@ -492,12 +529,15 @@ impl TileOp {
                     writes,
                     tiles: Vec::new(),
                     agent: None,
+                    parts: Vec::new(),
+                    products: Vec::new(),
                 }
                 .with_tile(tile);
                 Ok(Work { out, jobs, desc })
             }
             Err(e) => {
-                alloc.free(&out.placement);
+                drop(out);
+                alloc.reclaim();
                 Err(e)
             }
         }
@@ -574,7 +614,7 @@ impl TileOp {
             }
         }
         // The streams are as deep as the session will make them: two where a job's kernels are
-        // staged in halves (`session::streaming_segments`).
+        // staged in halves (`session::segments::streaming_segments`).
         debug_assert!(
             jobs.iter().flatten().all(|step| match step {
                 crate::tensor::Step::Kernel { half, .. } => half.is_some() == (depth == 2),

@@ -1,4 +1,4 @@
-//! decode-to-bandwidth.md, compute under the reads (its first step): a product's last tile row
+//! `docs/guide/matmul.md`, compute under the reads: a product's last tile row
 //! computes only the rows it holds (`tt_kernels::matmul::LiveRows`). An `m = 1` decode product
 //! multiplied all four faces of every tile pair (64 `MVMUL`s at HiFi4) for one row: rows 0-7
 //! need `A`'s faces `(0, k)` and the first half of `SrcB`, 16; rows 0-15 need both halves.
@@ -19,6 +19,7 @@ use tt_device::tlb::WindowKind;
 use tt_device::Window;
 use tt_kernels::matmul::{set_trim_rows, Fidelity, LiveRows, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Pad};
 use tt_tests::backend::GATE_TILE;
 use tt_tests::harness::BUDGET;
@@ -60,7 +61,7 @@ fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
         s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/plans/prefill-operand-reuse.md`; `step229` gates those).
+        // (`docs/guide/matmul.md`; `step229` gates those).
         s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         f(&mut s);
     }) {
@@ -80,7 +81,7 @@ fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
         s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap();
         // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/plans/prefill-operand-reuse.md`; `step229` gates those).
+        // (`docs/guide/matmul.md`; `step229` gates those).
         s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         f(&mut s);
     }) {
@@ -215,7 +216,7 @@ fn a_last_tile_row_computes_only_its_rows() {
             s.set_matmul_k_block_limit(k_block.and_then(std::num::NonZeroUsize::new));
             let product = |s: &mut Session<_>, trim: bool| {
                 set_trim_rows(trim);
-                let out = s.matmul_dram(&a, false, &b, b_t, ROUTE, fidelity, BUDGET);
+                let out = s.matmul_dram(&a, Operand::new(&b, b_t), (ROUTE, fidelity), BUDGET);
                 set_trim_rows(true);
                 out.unwrap_or_else(|e| panic!("{label}: {e}"))
             };
@@ -274,14 +275,11 @@ fn a_bf16_product_computes_only_its_rows() {
                         a.clone(),
                         tt_kernels::tensor::Pad::Zero,
                     ),
-                    false,
                     &tt_kernels::tensor::DramTensor::from_bf16(
                         b.clone(),
                         tt_kernels::tensor::Pad::Zero,
                     ),
-                    false,
-                    tt_kernels::matmul::SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    (tt_kernels::matmul::SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                     BUDGET,
                 );
                 set_trim_rows(true);

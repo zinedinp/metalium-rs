@@ -1,5 +1,5 @@
 //! A weight stored in any packed format multiplies as its own values in FP32, bit for bit, on
-//! every path a product takes (F1c of `docs/completed-plans/dataflow-compiler.md`): the generic form of
+//! every path a product takes (`docs/guide/storage-formats.md`): the generic form of
 //! `step233`, whose BF16 weight is one case of [`Elem::Packed`]. A BFP8/4/2 weight
 //! ([`DramTensor::from_bfp`]) is read whole from its own slots (`record::gather_b_format`) and
 //! unpacked in its own format into `SrcA` (`SrcRoute::Tf32WithB`), where it converts to BF16
@@ -16,6 +16,7 @@ use tensix_isa::format::{SrcType, TileFormat};
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::{set_pair_order, Fidelity, PairOrder, SrcRoute};
 use tt_kernels::session::{Session, Spread, TileChoice};
+use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{BlockStream, DramTensor, Elem};
 use tt_ttsim::fork_scope;
 
@@ -93,16 +94,8 @@ fn mm<T: tt_device::Transport>(
     b: &DramTensor,
     fidelity: Fidelity,
 ) -> DramTensor {
-    s.matmul_dram(
-        a,
-        false,
-        b,
-        false,
-        SrcRoute::Tf32FromFp32,
-        fidelity,
-        1 << 40,
-    )
-    .unwrap_or_else(|e| panic!("{e}"))
+    s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, fidelity), 1 << 40)
+        .unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// One product: `(m, k, n)`, the K-block limit, the block-stream mode, and what it takes.
@@ -229,11 +222,8 @@ fn a_packed_weight_multiplies_as_its_decoded_values() {
                 assert!(
                     s.matmul_dram(
                         &a,
-                        false,
-                        &stored,
-                        transposed,
-                        route,
-                        Fidelity::HiFi4,
+                        Operand::new(&stored, transposed),
+                        (route, Fidelity::HiFi4),
                         1 << 40
                     )
                     .is_err(),

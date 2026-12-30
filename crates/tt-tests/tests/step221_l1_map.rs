@@ -1,5 +1,5 @@
 //! The L1 map after the mailboxes were packed above the program slots
-//! (`docs/completed-plans/decode-to-bandwidth.md` Phase 8, "Room for a second job's `B`", M2): `DATA`, then
+//! (`docs/guide/l1-residency.md`): `DATA`, then
 //! the capture-only arena where the mailboxes were, then `PROGRAMS`, then the 40 KiB of
 //! `MAILBOXES`, each block of which is in `tensix_isa::l1::FIXED`.
 //!
@@ -126,15 +126,7 @@ fn layer<T: tt_device::Transport>(
     let g = s.eltwise(op(kind::MUL), &n, Some(gamma)).unwrap();
     let r = s.eltwise(op(kind::ADD), &g, Some(&h)).unwrap();
     let out = s
-        .matmul_dram(
-            &r,
-            false,
-            w,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            BUDGET,
-        )
+        .matmul_dram(&r, w, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
         .unwrap();
     for t in [h, n, g, r] {
         s.free(t).unwrap();

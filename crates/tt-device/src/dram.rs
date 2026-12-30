@@ -13,10 +13,6 @@ use crate::device::Window;
 use crate::telemetry::TelemetryTable;
 use crate::{Device, Result, Transport, TransportError};
 
-fn io(msg: String) -> TransportError {
-    TransportError::Io(std::io::Error::other(msg))
-}
-
 impl<T: Transport> Device<T> {
     /// The chip's usable DRAM channels, from ARC telemetry tags 36 and 22.
     ///
@@ -29,22 +25,24 @@ impl<T: Transport> Device<T> {
         }
         let table = TelemetryTable::read(self, window)?;
         let tag = |dev: &mut Self, id: u16, name: &str| -> Result<u32> {
-            table
-                .read_tag(dev, window, id)?
-                .ok_or_else(|| io(format!("the chip does not publish {name} (tag {id})")))
+            table.read_tag(dev, window, id)?.ok_or_else(|| {
+                TransportError::Chip(format!("the chip does not publish {name} (tag {id})"))
+            })
         };
         if tag(self, arc::tag::NOC_TRANSLATION, "NOC_TRANSLATION")? == 0 {
-            return Err(io("NoC coordinate translation is off; the DRAM endpoints \
+            return Err(TransportError::Chip(
+                "NoC coordinate translation is off; the DRAM endpoints \
                            this workspace names are translated coordinates"
-                .into()));
+                    .into(),
+            ));
         }
         let enabled = tag(self, arc::tag::ENABLED_GDDR, "ENABLED_GDDR")?;
         let status = tag(self, arc::tag::GDDR_STATUS, "GDDR_STATUS")?;
         Dram::from_telemetry(enabled, status).map_err(|e| match e {
-            DramError::UnknownChannels { enabled } => io(format!(
+            DramError::UnknownChannels { enabled } => TransportError::Chip(format!(
                 "ENABLED_GDDR = {enabled:#x} names channels beyond 7"
             )),
-            DramError::Harvested { enabled } => io(format!(
+            DramError::Harvested { enabled } => TransportError::Chip(format!(
                 "ENABLED_GDDR = {enabled:#x}: a fused-off channel changes the translated \
                  DRAM numbering (NoC/Coordinates.md:60), which is not implemented"
             )),
@@ -57,8 +55,9 @@ impl<T: Transport> Device<T> {
     /// channel with one retarget.
     ///
     /// Returns once the bytes are visible through every endpoint a mover reads
-    /// through, not merely posted: the last word is read back through each
-    /// endpoint NoC #0 owns, as UMD's DRAM barrier touches every port. The
+    /// through, not merely posted: the dword holding the last byte is read back
+    /// through each endpoint NoC #0 owns, as UMD's DRAM barrier touches every
+    /// port, however few bytes were written. The
     /// movers read only through those (`tensix_isa::dram::DramChannel::port_for`,
     /// records rotate the port), and a read through one port is no fence for
     /// writes taken by another. The host is on NoC #0 and never touches NoC
@@ -75,8 +74,9 @@ impl<T: Transport> Device<T> {
             .expect("CMFW's endpoint is NoC #0's");
         // GDDR is memory by construction: the bulk path.
         self.write_memory(window, at, range.offset(), data)?;
-        if data.len() >= 4 {
-            let last = range.offset() + data.len() as u64 - 4;
+        if !data.is_empty() {
+            // Inside the channel, whose size is whole dwords.
+            let last = (range.offset() + range.len() - 1) & !3;
             let mut word = [0u8; 4];
             for port in 0..tensix_isa::dram::PORTS {
                 if let Some(via) = range.channel().endpoint(Niu::Noc0, port) {

@@ -1,11 +1,13 @@
 //! Explicit resident block-float storage. Conversion runs on Tensix; movers
 //! only transfer bytes. Logical values are decoded F32, not a Burn dtype.
 use crate::{
+    code::Programs,
     datapath,
-    sfpu::kernel,
+    matmul::{late_math, LateMath},
+    memo::KeptPrograms,
+    sfpu::kernel::{self, LayoutKey},
     tensor::{DramAlloc, DramTensor, Elem, Job, Pad, Placement, Result, Step, TensorError, Work},
 };
-use std::sync::Arc;
 use tensix_isa::{
     backend::{self, Before, ConfigWords},
     cfg::generated::{alu, thcon},
@@ -38,13 +40,20 @@ impl BfpFormat {
         TileImage::new(datapath::tile_descriptor(), self.l1_format())
             .expect("fixed BFP tile layout")
     }
-    /// Includes header, exponent section, packed datums and 64-byte alignment
-    /// ([`TileFormat::slot_bytes`]).
+    /// The exponent section and the packed datums, no header ([`TileFormat::slot_bytes`]).
     pub const fn slot_bytes(self) -> u64 {
         TileFormat::new(self.l1_format()).slot_bytes()
     }
     fn code(self) -> u32 {
         self.l1_format().code().expect("measured BFP format")
+    }
+    /// The same format as the host packer names it (`tensix_layout::bfp`).
+    pub const fn host(self) -> tensix_layout::bfp::BfpFormat {
+        match self {
+            Self::Bfp8 => tensix_layout::bfp::BfpFormat::Bfp8,
+            Self::Bfp4 => tensix_layout::bfp::BfpFormat::Bfp4,
+            Self::Bfp2 => tensix_layout::bfp::BfpFormat::Bfp2,
+        }
     }
     /// The BFP format a tile of `format` is stored in, or `None` for a format that is not BFP.
     pub const fn of(format: TileFormat) -> Option<BfpFormat> {
@@ -55,21 +64,6 @@ impl BfpFormat {
             _ => None,
         }
     }
-}
-
-/// One weight as it lies in GDDR after [`crate::session::Session::store_bfp`]: each channel's
-/// whole extent (`slots * slot_bytes`), in the allocator's channel order, including a by-column
-/// layout's empty columns and each slot's alignment tail. Uploading it
-/// ([`crate::session::Session::upload_bfp_image`]) allocates the same layout and writes these
-/// bytes back. The tails past a tile image are whatever the packer left; a product reads the
-/// image, and a round trip keeps both.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BfpImage {
-    pub rows: usize,
-    pub cols: usize,
-    pub format: BfpFormat,
-    pub layout: crate::tensor::Layout,
-    pub channels: Vec<Vec<u8>>,
 }
 
 /// A matrix of resident packed tiles, each four 16x16 faces. Every consecutive
@@ -154,7 +148,12 @@ fn transfer(range: DramRange, read: bool, offset: u64, l1: u64, bytes: u32) -> [
     ]
 }
 
-fn roles(layout: &kernel::Layout, format: BfpFormat, compress: bool) -> [Vec<Instruction>; 3] {
+fn roles(
+    layout: &kernel::Layout,
+    format: BfpFormat,
+    compress: bool,
+    late: LateMath,
+) -> [Vec<Instruction>; 3] {
     let s = layout.sems;
     let mut unpack = if compress {
         datapath::thread_config()
@@ -164,7 +163,7 @@ fn roles(layout: &kernel::Layout, format: BfpFormat, compress: bool) -> [Vec<Ins
     unpack.extend(datapath::clear_unpacker0_adcs());
     unpack.extend(sync::take(s.free, Before::UNPACKER));
     let mut words = ConfigWords::new();
-    let mut math = crate::matmul::math_prelude();
+    let mut math = crate::matmul::conversion_math(compress, late);
     math.extend(sync::take(s.unpacked, Before::MATRIX));
     if compress {
         datapath::tile_unpack_config(&mut words, layout.a_at);
@@ -200,7 +199,13 @@ fn roles(layout: &kernel::Layout, format: BfpFormat, compress: bool) -> [Vec<Ins
     pack.extend(sync::take(s.computed, Before::PACKER));
     pack.push(backend::wait_for_packer(Before::CONFIG).unwrap());
     let mut words = ConfigWords::new();
-    datapath::pack_config(&mut words, layout.out_at + TILE_DATA);
+    // Expanded, FP32; compressed, `format`'s.
+    let out = if compress {
+        TileFormat::new(format.l1_format())
+    } else {
+        TileFormat::FP32
+    };
+    datapath::pack_config(&mut words, layout.out_at + out.data_offset());
     words.set(alu::ALU_ROUNDING_MODE_Packer_srnd_en, 0).unwrap();
     if compress {
         words
@@ -221,14 +226,15 @@ fn roles(layout: &kernel::Layout, format: BfpFormat, compress: bool) -> [Vec<Ins
     [unpack, math, pack]
 }
 
-fn kernel_step(layout: &kernel::Layout, roles: &Arc<[Vec<Instruction>; 3]>) -> Step {
-    Step::Kernel {
-        roles: roles.clone(),
-        init: layout.init.clone(),
-        mop: Box::new([None; 3]),
-        loops: Default::default(),
-        half: None,
-    }
+/// [`roles`] as a kernel's programs.
+fn programs(layout: &kernel::Layout, format: BfpFormat, compress: bool) -> Programs {
+    static KEPT: KeptPrograms<(LayoutKey, BfpFormat, bool, LateMath), Programs> =
+        KeptPrograms::new("BFP conversion programs");
+    let key = (layout.key(), format, compress, late_math());
+    KEPT.get_or_build(key, layout, |keep, k, layout| {
+        let &(_, format, compress, late) = k;
+        keep.plain(roles(layout, format, compress, late))
+    })
 }
 
 pub(crate) fn compress(
@@ -245,7 +251,8 @@ pub(crate) fn compress(
     }
     let layout = kernel::plan_layout(1, kernel::Operands::Unary)
         .map_err(|e| TensorError::Shape(e.to_string()))?;
-    let roles = Arc::new(roles(&layout, format, true));
+    let programs = programs(&layout, format, true);
+    let stored = TileFormat::new(format.l1_format());
     let out = BfpTensor {
         rows: input.rows,
         cols: input.cols,
@@ -265,15 +272,15 @@ pub(crate) fn compress(
                         tensix_isa::dm::TILE_SLOT as u32,
                     )],
                 },
-                kernel_step(&layout, &roles),
+                Step::kernel(programs.clone(), layout.init.clone(), None),
                 Step::List {
                     what: "BFP pack scatter",
                     entries: vec![transfer(
                         out.slot(t),
                         false,
-                        TILE_DATA,
-                        layout.out_at + TILE_DATA,
-                        (format.tile_image().total_bytes() - TILE_DATA as usize) as u32,
+                        stored.data_offset(),
+                        layout.out_at + stored.data_offset(),
+                        stored.data_bytes() as u32,
                     )],
                 },
             ]
@@ -288,19 +295,21 @@ pub(crate) fn expand(alloc: &mut DramAlloc, input: &BfpTensor) -> Result<Work> {
     let layout = kernel::plan_layout(1, kernel::Operands::Binary)
         .map_err(|e| TensorError::Shape(e.to_string()))?;
     let scratch = layout.b_at.expect("declared exponent and datum scratch");
-    let exponents = scratch + 16;
-    let roles = Arc::new(roles(&layout, input.format, false));
+    let values = TileFormat::new(input.format.l1_format()).data_offset();
+    let exponents = scratch + values;
+    let programs = programs(&layout, input.format, false);
     let out = DramTensor::alloc(alloc, input.rows, input.cols)?;
     let chunk_bytes = 128 * input.format.l1_format().datum_bits() / 8;
     let mut jobs = Vec::new();
     for t in 0..input.tile_count() {
         let mut job = vec![Step::List {
             what: "BFP exponent gather",
-            entries: vec![transfer(input.slot(t), true, TILE_DATA, exponents, 64)],
+            entries: vec![transfer(input.slot(t), true, values, exponents, 64)],
         }];
         for chunk in 0..8u64 {
-            let offset =
-                input.format.tile_image().datums_offset() as u64 + chunk * chunk_bytes as u64;
+            let offset = values
+                + input.format.tile_image().exponent_section_bytes() as u64
+                + chunk * chunk_bytes as u64;
             // NoC reads require congruent GDDR/L1 low six address bits.
             // Read into declared scratch, then byte-preserving halfword copy
             // to the compact unpack image. Exponents remain live at +16..80.
@@ -331,7 +340,7 @@ pub(crate) fn expand(alloc: &mut DramAlloc, input: &BfpTensor) -> Result<Work> {
                     ],
                 ],
             });
-            job.push(kernel_step(&layout, &roles));
+            job.push(Step::kernel(programs.clone(), layout.init.clone(), None));
             job.push(Step::List {
                 what: "BFP unpack scatter",
                 entries: vec![transfer(
@@ -382,4 +391,20 @@ pub(crate) fn copy_into(src: &BfpTensor, dst: &BfpTensor) -> Result<Vec<Job>> {
             }]
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The unpacker writes `Dst` with nothing ordering it after the math role's start
+    /// (`step94_bfp_storage`'s late math thread): that role must not clear it.
+    #[test]
+    fn a_math_role_whose_tile_is_unpacked_to_dst_does_not_clear_it() {
+        let layout = crate::sfpu::kernel::plan_layout(1, crate::sfpu::kernel::Operands::Unary);
+        let layout = layout.unwrap();
+        let clear = tensix_isa::isa::generated::encode::zeroacc(3, 0, 0, 0).unwrap();
+        assert!(!roles(&layout, BfpFormat::Bfp8, true, Default::default())[1].contains(&clear));
+        assert!(roles(&layout, BfpFormat::Bfp8, false, Default::default())[1].contains(&clear));
+    }
 }

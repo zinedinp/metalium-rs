@@ -3,7 +3,7 @@
 //! The first op that needs a [`TtDevice`] attaches it: the registry's default
 //! engine opens `/dev/tenstorrent/{chip}` with the configuration the environment
 //! gives (`TT_TOPOLOGY`, `TT_TILES`, `TT_MATH`, ...). [`init`] does the same
-//! eagerly and fallibly, with a [`TtConfig`] the caller chose; [`attach`] and
+//! eagerly and fallibly, with a [`TtConfig`] the caller chose; [`attach`](crate::attach) and
 //! [`attach_with`] keep the scoped, explicit forms for tests and benchmarks.
 //! [`set_default_engine`] replaces what the registry opens -- how the
 //! simulator, which `burn-tt` never depends on, serves a device lazily.
@@ -26,7 +26,7 @@ use crate::{ElementwiseMode, Fidelity, MatmulMode, Numerics, SrcRoute, TileChoic
 /// `Tf32FromFp32` at `HiFi4`, with SFPU element-wise arithmetic and the fast (FPU) matmul
 /// ([`MatmulMode`]), under the reference contract ([`Numerics`]). Fewer tiles are the caller's choice ([`TtConfig::tiles`], `TT_TILES`):
 /// one tile cannot hold a model's traces and is never the fast choice for a model
-/// (`docs/plans/tt-metal-parity.md`, W6).
+/// (its programs do not fit one tile's program cache).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TtConfig {
     topology: Option<Topology>,
@@ -61,14 +61,14 @@ impl TtConfig {
             ("TT_EXACT_MATMUL", MatmulMode::Exact),
             ("TT_ACCURATE_MATMUL", MatmulMode::Accurate),
         ] {
-            match std::env::var(name).as_deref() {
-                Err(_) | Ok("0") => {}
-                Ok("1") if config.matmul != MatmulMode::Fast => return Err(TtError::Device(
+            match crate::config::env(name).as_deref() {
+                None | Some("0") => {}
+                Some("1") if config.matmul != MatmulMode::Fast => return Err(TtError::Device(
                     "TT_EXACT_MATMUL and TT_ACCURATE_MATMUL are both set: choose one matmul mode"
                         .into(),
                 )),
-                Ok("1") => config.matmul = mode,
-                Ok(v) => return Err(TtError::Device(format!("{name}={v}: expected 0 or 1"))),
+                Some("1") => config.matmul = mode,
+                Some(v) => return Err(TtError::Device(format!("{name}={v}: expected 0 or 1"))),
             }
         }
         if let Some(topology) = Topology::from_env() {
@@ -156,8 +156,18 @@ static DEFAULT: Mutex<Option<DefaultEngine>> = Mutex::new(None);
 /// The silicon engine for `device` as `config` asks: one card on a `Session`,
 /// or a `Fabric` of cards.
 pub(crate) fn kmd_factory(device: TtDevice, config: &TtConfig) -> Result<EngineFactory, TtError> {
+    factory_with(crate::opener::KmdOpener, device, config)
+}
+
+/// [`kmd_factory`] with its cards opened by `opener` ([`crate::opener::factory_with`]).
+pub(crate) fn factory_with<O: crate::opener::CardOpener>(
+    opener: O,
+    device: TtDevice,
+    config: &TtConfig,
+) -> Result<EngineFactory, TtError> {
     match config.resolve(device)? {
-        Topology::Single { card, tile } => Ok(Box::new(server::kmd_engine_with_elementwise(
+        Topology::Single { card, tile } => Ok(Box::new(server::card_engine_with_elementwise(
+            opener,
             TtDevice::new(card),
             tile,
             config.route,
@@ -171,7 +181,8 @@ pub(crate) fn kmd_factory(device: TtDevice, config: &TtConfig) -> Result<EngineF
                     "a tensor-parallel device runs the SFPU element-wise mode and fast products",
                 ));
             }
-            Ok(Box::new(crate::tp::kmd_tp_engine(
+            Ok(Box::new(crate::tp::card_tp_engine(
+                opener,
                 cards,
                 config.route,
                 config.fidelity,
@@ -193,13 +204,7 @@ pub(crate) fn kmd_factory(device: TtDevice, config: &TtConfig) -> Result<EngineF
                     _ => "exact matmul mode is unsupported on mesh engines",
                 }));
             }
-            Ok(Box::new(server::kmd_mesh_engine(
-                cards,
-                compute,
-                relay,
-                config.route,
-                config.fidelity,
-            )))
+            opener.mesh_factory(cards, compute, relay, config.route, config.fidelity)
         }
     }
 }
@@ -264,6 +269,20 @@ pub fn detach(device: TtDevice) -> Result<(), TtError> {
 /// does not use [`set_default_engine`].
 pub fn attach_with(device: TtDevice, config: TtConfig) -> Result<AttachGuard, TtError> {
     server::attach_under(device, kmd_factory(device, &config)?, config.numerics)
+}
+
+/// [`attach_with`], its cards opened by `opener` ([`crate::opener::CardOpener`]) rather than the
+/// kernel driver.
+pub fn attach_with_opener<O: crate::opener::CardOpener>(
+    opener: O,
+    device: TtDevice,
+    config: TtConfig,
+) -> Result<AttachGuard, TtError> {
+    server::attach_under(
+        device,
+        factory_with(opener, device, &config)?,
+        config.numerics,
+    )
 }
 
 impl TtDevice {

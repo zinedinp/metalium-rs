@@ -87,6 +87,54 @@ pub fn set_hook(f: Option<Hook>) {
     SET.store(on, std::sync::atomic::Ordering::Release);
 }
 
+/// A generator's build of `total` traces begins; `ready` of them are there already (put back from a
+/// snapshot).
+pub(crate) fn traces(total: usize, ready: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    TRACES.0.store(ready, Relaxed);
+    TRACES.1.store(total, Relaxed);
+    if ready > 0 {
+        report(Progress::Trace {
+            done: ready,
+            total,
+            key: "snapshot".into(),
+        });
+    }
+}
+
+/// The traces captured of the build under way, and its traces.
+static TRACES: (
+    std::sync::atomic::AtomicUsize,
+    std::sync::atomic::AtomicUsize,
+) = (
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+);
+
+/// A step of a generator's build, by its note (`warm-up <key>` or `capture <key>`): begun (`took`
+/// `None`) or done.
+pub(crate) fn build(note: &str, took: Option<std::time::Duration>) {
+    let (stage, key) = match note.split_once(' ') {
+        Some(("warm-up", key)) => (Stage::WarmUp, key),
+        Some(("capture", key)) => (Stage::Capture(1), key),
+        _ => return,
+    };
+    report(Progress::TraceStage {
+        key: key.into(),
+        stage,
+        secs: took.map(|t| t.as_secs_f64()),
+    });
+    if took.is_some() && stage != Stage::WarmUp {
+        use std::sync::atomic::Ordering::Relaxed;
+        let done = TRACES.0.fetch_add(1, Relaxed) + 1;
+        report(Progress::Trace {
+            done,
+            total: TRACES.1.load(Relaxed).max(done),
+            key: key.into(),
+        });
+    }
+}
+
 /// Report `p` to the hook, if one is set.
 pub(crate) fn report(p: Progress) {
     if !SET.load(std::sync::atomic::Ordering::Acquire) {

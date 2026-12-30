@@ -1,5 +1,5 @@
 //! The contiguous-weight probe (`tt_kernels::tensor::probe_contiguous_b`,
-//! `docs/plans/decode-bytes-in-flight.md`, roadmap Track 2 follow-ups item 2b) on ttsim, before
+//! `docs/guide/matmul.md`) on ttsim, before
 //! the card times it: a one-row product's weight stream, moved to plain reads of a scratch region
 //! in large entries, runs to its end with nothing refused, and its `B` comes from the scratch.
 //!
@@ -43,15 +43,7 @@ fn product<T: tt_device::Transport>(
     let b = s.upload(&floats(n as u64, k * n), k, n).unwrap();
     s.set_streamed_k(streamed);
     let out = s
-        .matmul_dram(
-            &a,
-            false,
-            &b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            BUDGET,
-        )
+        .matmul_dram(&a, &b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
         .unwrap();
     let got = s.download(&out).unwrap();
     s.set_streamed_k(true);

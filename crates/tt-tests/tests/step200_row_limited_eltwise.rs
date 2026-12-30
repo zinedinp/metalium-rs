@@ -1,10 +1,10 @@
-//! Element-wise ops over only the rows a tile row has (`docs/completed-plans/decode-to-bandwidth.md`
-//! Phase 3): a tensor of one tile row of fewer than 32 rows -- a decode step's `[1, W]` -- runs a
+//! Element-wise ops over only the rows a tile row has (`docs/guide/kernel-fusion.md`):
+//! a tensor of one tile row of fewer than 32 rows -- a decode step's `[1, W]` -- runs a
 //! lanewise kind's programs over only the row groups its rows occupy
 //! (`tt_kernels::sfpu::ops::code_for_rows`: one group of eight for one row), on the card.
 //!
 //! The claims:
-//! - **Same bits.** Each kind the limit applies to (`sfpu::ops::row_limited`: add, subtract,
+//! - **Same bits.** Each kind the limit applies to (`sfpu::ops::row_limited_at`: add, subtract,
 //!   multiply, divide, the scalar add and multiply, sigmoid, `silu` and `silu(gate) * up`; and the long
 //!   lanewise kinds up to `ops::LONG_ROWS` rows, `row_limited_at`: `tanh`, the scalar division,
 //!   `exp`, `sqrt`, the reciprocal, `log`, GELU) equals the specification model's run of its
@@ -215,15 +215,7 @@ fn a_row_limited_result_feeds_a_sum_and_a_product_exactly() {
         let w: Vec<f32> = (0..5 * rows).map(|i| (i % 3) as f32 - 1.0).collect();
         let wt = s.upload(&w, 5, rows).unwrap();
         let prod = s
-            .matmul_dram(
-                &wt,
-                false,
-                &sum,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
-                BUDGET,
-            )
+            .matmul_dram(&wt, &sum, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
             .unwrap();
         let want: Vec<f32> = (0..5 * cols)
             .map(|i| {

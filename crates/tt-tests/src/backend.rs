@@ -2,7 +2,7 @@
 //!
 //! The simulator and silicon differ in one way that matters more than the
 //! transport: the simulator hands out a *fresh chip* per call, and silicon does
-//! not. `Dst` has no power-on reset value and nothing scrubs it (`Dst.md:15`), L1
+//! not. `Dst` has no power-on reset value and nothing scrubs it (`Dst.md`), L1
 //! keeps whatever the last run left there, and every baby RISC-V keeps running
 //! whatever it was running. On the simulator that isolation is free; here it has
 //! to be performed, and the cost of forgetting is a gate that passes on the
@@ -213,7 +213,7 @@ mod silicon {
             let guard = Kmd::open(index)
                 .unwrap_or_else(|e| panic!("could not open /dev/tenstorrent/{index}: {e}"));
             guard
-                .set_cleanup_write(x, y, 0, tensix::SOFT_RESET_0, ALL_BABIES_HELD)
+                .set_cleanup_write(coord, tensix::SOFT_RESET_0, ALL_BABIES_HELD)
                 .unwrap_or_else(|e| {
                     panic!("could not register a cleanup write for ({x},{y}): {e}")
                 });
@@ -300,8 +300,9 @@ mod silicon {
         // purpose is to cover the cases where we never get to run cleanup code: a
         // panic that aborts, a segfault, the OOM killer. The driver performs this
         // write when the file descriptor closes, however it closes.
+        let tile = NocCoord::<Noc0>::new(x, y).expect("on the grid");
         dev.transport()
-            .set_cleanup_write(x, y, 0, tensix::SOFT_RESET_0, ALL_BABIES_HELD)
+            .set_cleanup_write(tile, tensix::SOFT_RESET_0, ALL_BABIES_HELD)
             .unwrap_or_else(|e| panic!("could not register the crash-cleanup write: {e}"));
 
         scrub(&mut dev);

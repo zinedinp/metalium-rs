@@ -1,4 +1,4 @@
-//! decode-to-bandwidth.md Phase 8, the feasibility probe's two switches, checked before they are
+//! `docs/guide/matmul.md`, the feasibility probe's two switches, checked before they are
 //! used on silicon (`silicon_bench_models::traced_generation_stream_ceiling`):
 //! - `tensor::probe_skip_weight_reads`: a product with a packed `A` gathers no `B` and nothing
 //!   prefetches, so a step's weight stream is free (its products are wrong; only time counts);
@@ -93,16 +93,8 @@ fn forward<T: tt_device::Transport>(
     x: &DramTensor,
 ) -> DramTensor {
     let mm = |s: &mut Session<T>, a: &DramTensor, b: &DramTensor| {
-        s.matmul_dram(
-            a,
-            false,
-            b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            1 << 40,
-        )
-        .unwrap()
+        s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
+            .unwrap()
     };
     let ew = |s: &mut Session<T>, kind, scalar, a: &DramTensor| {
         s.eltwise(

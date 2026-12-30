@@ -92,22 +92,26 @@ fn pair(f: impl FnOnce(&mut Pair<'_>)) {
 /// The sending E1's counter against the host, over two sends 50 ms apart.
 fn e1_mhz(p: &mut Pair<'_>) -> f64 {
     let l = p.links[0];
-    let mut m = Mover::start(p.a, &p.wa, p.b, &p.wb, l, tt_firmware_images::ETH_E1).unwrap();
+    let mut m = Mover::start((p.a, &p.wa), (p.b, &p.wb), l, tt_firmware_images::ETH_E1).unwrap();
     m.set_trace(p.a, &p.wa, l.a, true).unwrap();
     m.stage(p.a, &p.wa, Dir::AToB, &[0u8; 16]).unwrap();
     let h0 = Instant::now();
-    m.send(p.a, &p.wa, Dir::AToB, Source::Staged, Dest::Landed, 16)
+    let first = m
+        .post(p.a, &p.wa, Dir::AToB, Source::Staged, Dest::Landed, 16)
         .unwrap();
+    m.wait(p.a, &p.wa, Dir::AToB, first).unwrap();
     std::thread::sleep(Duration::from_millis(50));
     let h1 = Instant::now();
-    m.send(p.a, &p.wa, Dir::AToB, Source::Staged, Dest::Landed, 16)
+    let second = m
+        .post(p.a, &p.wa, Dir::AToB, Source::Staged, Dest::Landed, 16)
         .unwrap();
+    m.wait(p.a, &p.wa, Dir::AToB, second).unwrap();
     let t = m.take_trace(p.a, &p.wa, l.a).unwrap();
     m.set_trace(p.a, &p.wa, l.a, false).unwrap();
     park(p, l);
-    let c = at(&t, ev::SEND_PICKUP, 2)
+    let c = at(&t, ev::SEND_PICKUP, second)
         .unwrap()
-        .wrapping_sub(at(&t, ev::SEND_PICKUP, 1).unwrap());
+        .wrapping_sub(at(&t, ev::SEND_PICKUP, first).unwrap());
     c as f64 / ((h1 - h0).as_secs_f64() * 1e6)
 }
 
@@ -183,7 +187,8 @@ fn steps(sent: &[EthEvent], got: &[EthEvent], seq: u32, tensix: bool) -> Vec<(&'
 fn mover_breakdown() {
     pair(|p| {
         let l = p.links[0];
-        let mut m = Mover::start(p.a, &p.wa, p.b, &p.wb, l, tt_firmware_images::ETH_E1).unwrap();
+        let mut m =
+            Mover::start((p.a, &p.wa), (p.b, &p.wb), l, tt_firmware_images::ETH_E1).unwrap();
         m.set_trace(p.a, &p.wa, l.a, true).unwrap();
         m.set_trace(p.b, &p.wb, l.b, true).unwrap();
         let (ta, tb) = (tile(p.a, 3, 4), tile(p.b, 4, 4));
@@ -293,7 +298,7 @@ fn streams(p: &mut Pair<'_>, plan: &[(usize, Dir)], label: &str) {
     used.dedup();
     for &li in &used {
         let l = p.links[li];
-        let m = Mover::start(p.a, &p.wa, p.b, &p.wb, l, tt_firmware_images::ETH_E1).unwrap();
+        let m = Mover::start((p.a, &p.wa), (p.b, &p.wb), l, tt_firmware_images::ETH_E1).unwrap();
         m.set_trace(p.a, &p.wa, l.a, true).unwrap();
         m.set_trace(p.b, &p.wb, l.b, true).unwrap();
         m.stage(p.a, &p.wa, Dir::AToB, &data).unwrap();
@@ -306,7 +311,8 @@ fn streams(p: &mut Pair<'_>, plan: &[(usize, Dir)], label: &str) {
     for rep in 0..=REPS {
         let h0 = Instant::now();
         let mut seqs = vec![0u32; plan.len()];
-        for _ in 0..STREAM {
+        let mut firsts = vec![0u32; plan.len()];
+        for i in 0..STREAM {
             for (k, &(li, dir)) in plan.iter().enumerate() {
                 let m = &mut movers[mi(li)];
                 let (d, w) = match dir {
@@ -316,6 +322,9 @@ fn streams(p: &mut Pair<'_>, plan: &[(usize, Dir)], label: &str) {
                 seqs[k] = m
                     .post(d, w, dir, Source::Staged, Dest::Landed, len)
                     .unwrap();
+                if i == 0 {
+                    firsts[k] = seqs[k];
+                }
             }
             for (k, &(li, dir)) in plan.iter().enumerate() {
                 let m = &movers[mi(li)];
@@ -336,8 +345,7 @@ fn streams(p: &mut Pair<'_>, plan: &[(usize, Dir)], label: &str) {
                 Dir::BToA => (&mut *p.b, &p.wb, l.b),
             };
             let t = m.take_trace(d, w, end).unwrap();
-            let last = seqs[k];
-            let first = last + 1 - STREAM as u32;
+            let (first, last) = (firsts[k], seqs[k]);
             let c = at(&t, ev::ACK_SEEN, last)
                 .unwrap()
                 .wrapping_sub(at(&t, ev::SEND_PICKUP, first).unwrap());

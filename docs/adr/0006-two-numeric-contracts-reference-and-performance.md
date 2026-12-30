@@ -5,12 +5,15 @@ status: "accepted"
 amends: 5
 affected_paths:
   - "docs/learnings/dataflow-compiler.md"
-  - "docs/plans/tt-metal-parity.md"
+  - "docs/learnings/tt-metal-comparison.md"
   - "crates/burn-tt/src/registry.rs"
   - "crates/burn-tt/src/matmul_mode.rs"
-  - "crates/burn-tt/src/ops.rs"
+  - "crates/burn-tt/src/ops/storage_cast.rs"
+  - "crates/burn-tt/src/ops/matmul.rs"
+  - "crates/burn-tt/src/ops/float/matmul.rs"
   - "crates/tt-kernels/src/matmul.rs"
-  - "crates/tt-models/src/generate.rs"
+  - "crates/tt-models/src/generate/decoder.rs"
+  - "crates/tt-models/src/generate/traced/build.rs"
 ---
 
 # 6. Two numeric contracts: reference for conformance and training, performance as the inference default
@@ -24,8 +27,8 @@ ADR 0005 gave every op a numeric contract. Its default fixes:
 
 Every other choice is a separately named opt-in contract.
 
-**What the review found (2026-11-09, [tt-metal-parity.md](../plans/tt-metal-parity.md)).** This default binds performance more than any schedule left to tune:
-- **BF16 is storage only.** BF16 and F16 arithmetic widens to F32 through separate cast ops (`burn-tt/src/ops.rs`, `cast_native`). So activations move as 4 KiB F32 tiles, and every matmul output packs to an FP32 slot.
+**What the review found (2026-11-09, [tt-metal comparison](../learnings/tt-metal-comparison.md)).** This default binds performance more than any schedule left to tune:
+- **BF16 is storage only.** BF16 and F16 arithmetic widens to F32 through separate cast ops (`burn-tt/src/ops/storage_cast.rs`, `cast_native`). So activations move as 4 KiB F32 tiles, and every matmul output packs to an FP32 slot.
 - **Prefill sits far below the card.** Its products reach at best ~30 TFLOPS. On p150, tt-metal reaches:
   - 168 TFLOPS at HiFi4;
   - 240 at BF16-HiFi2;
@@ -80,6 +83,11 @@ The inference default. Its per-op rule:
   - flash-style rescaling allowed, its block size fixed per op;
   - statistics in FP32.
 
+**What of this is in the code (2026-12-25).** BFP8 weights, a BF16 KV cache, BF16 activations into products, and
+attention ops that add in another order. Products still run at HiFi4 (Muse Glimmer asks for HiFi2 itself; derived
+fidelity is `TT_DERIVED_FIDELITY=1`), and packer L1 accumulation is not built: it measured below its line. The rule
+allows both. What runs today is in [storage-formats.md](../guide/storage-formats.md).
+
 ### Validation of the performance contract
 1. **Each op has its own specification model:**
    - the step158 group-adder rule, applied at the stated fidelity;
@@ -133,3 +141,19 @@ The inference default. Its per-op rule:
 **Training keeps the reference contract** until a fine-tuning gate (W8) states a BF16 training contract (FP32 master weights and optimizer state) and its loss-curve bound.
 
 **ADR 0005 stays in force for its rule** (schedules choose only among options bit-equivalent under the contract). Its default is now the reference contract, which is the default only outside inference.
+
+## Amendment: changing the performance contract's arithmetic for a large gain (owner, 2026-12-15)
+ADR 0005's rule binds a *schedule*: inside a contract, a schedule chooses only among bit-equivalent options. A change
+to the **arithmetic itself** under the performance contract (a different summation order, flash-style rescaling, a
+split-K with its combine order) is not a schedule and was treated as outside the optimization loops. It may now be
+made **for a large improvement, with the owner's approval**, when the case is researched and written down first:
+- the measurement that shows the gain and what it is (run IDs, the contract, the shapes; not a 64-position toy);
+- what changes in the arithmetic, stated as the op's new specification model, and why it is still within this
+  contract's rules (Decision, Performance: K chunking fixed by shape, attention's block size fixed per op,
+  statistics in FP32);
+- the validation: the op bit for bit against its new specification model with a negative control, and the model's
+  teacher-forced top-1/top-5 and logit PCC against HuggingFace at its recorded thresholds;
+- the new token digests, recorded beside the old ones in the plan that made the change.
+
+Inside the new arithmetic ADR 0005 holds again: every later schedule is bit-equivalent to it. The first use: Inkling
+2 Mini's attention with sinks as flash-style blocks ([Inkling's README](../../crates/tt-models/src/inkling/README.md)).

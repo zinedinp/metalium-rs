@@ -24,19 +24,49 @@
 //!   program goes first, but a held one goes too when nothing else makes room. A
 //!   trace keeps its programs' words and puts back what is missing before it
 //!   replays ([`ProgramCache::restore`]), so the traces of a generator need not
-//!   fit the cache together, only each alone (`docs/plans/long-context.md`).
+//!   fit the cache together, only each alone (`docs/guide/traced-execution.md`).
 //! * **Protected** while the capture in progress holds it
 //!   ([`ProgramCache::protect`]): a trace's own programs must all be resident at
-//!   once, so a capture never evicts one it took.
+//!   once, so a capture never evicts one it took -- within a program segment: where
+//!   they fill the region, the capture unprotects them and begins another, and its
+//!   stream copies back what the later segments need (`Session::set_program_segments`).
 //! * **Admission**: a program larger than half the region is not cached
 //!   ([`Placed::Bypass`]); it runs from the fixed slot, as before, so one huge
 //!   kernel cannot flush everything else.
+//! * **Reserved** while an op whose units wait on each other's credits is queued
+//!   ([`ProgramCache::set_reserving`]): every program its lists name is placed before any unit's
+//!   list is queued (`Session::place_linked`), and kept through the drains its queueing makes,
+//!   which unpin everything ([`ProgramCache::unreserve_all`] once the op is queued). Unreserved,
+//!   a later list's placement could evict an earlier list's programs of the same op, and its
+//!   own placement be refused after partners' lists were queued, which then wait forever.
 //! * **Invalidated** whenever the tile is reset ([`ProgramCache::clear`]).
+//! * **Settled** by a segmented trace replayed again and again ([`ProgramCache::settle`]): its replay
+//!   leaves the programs it found, so what its walk records (pins, use order, fences, counters) is
+//!   the same each time, kept once and put back whole.
+//! * **Fenced** where a copy queued behind what is in flight took a program's place
+//!   ([`ProgramCache::restore_queued`]: a segmented trace's B-mover copies): the bytes of what it
+//!   evicted that it does not cover are given to nothing until [`ProgramCache::unpin_all`], since a
+//!   list queued before the copy may still run from them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use tensix_isa::l1::Region;
+
+use crate::codec::{Reader, Writer};
+use crate::free_list::IntervalFreeList;
+
+mod allocator;
+mod log;
+mod restore;
+#[cfg(test)]
+mod restore_cost;
+#[cfg(test)]
+mod tests;
+mod transitions;
+
+pub use log::{Event, Outcome};
+pub use transitions::{Before, Settled, Start, Transition};
 
 /// What a cache has done, for a gate or a profile.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -53,178 +83,25 @@ pub struct CacheStats {
     pub bypassed: u64,
 }
 
-/// What a placement or a restore did, as an [`Event`] records it.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum Outcome {
-    Hit(u64),
-    Upload(u64),
-    Bypass,
-    Full,
-}
-
-impl Outcome {
-    fn of(r: &Result<Placed, CacheError>) -> Self {
-        match r {
-            Ok(Placed::Hit(at)) => Outcome::Hit(*at),
-            Ok(Placed::Upload(at)) => Outcome::Upload(*at),
-            Ok(Placed::Bypass) => Outcome::Bypass,
-            Err(CacheError::Full { .. }) => Outcome::Full,
-        }
-    }
-}
-
-/// One call a cache took, recorded while [`ProgramCache::set_log`] is on (what a failed build of
-/// `silicon_bench_models` writes, `TT_GEN_PROGRAM_LOG`). Programs are named by their [`hash`] and
-/// word count.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum Event {
-    Place {
-        hash: u64,
-        words: u32,
-        held_too: bool,
-        result: Outcome,
-    },
-    Restore {
-        hash: u64,
-        words: u32,
-        at: u64,
-        evict: bool,
-        result: Outcome,
-    },
-    Hold {
-        hash: u64,
-        at: u64,
-    },
-    Release {
-        hash: u64,
-        at: u64,
-    },
-    Protect {
-        hash: u64,
-        at: u64,
-    },
-    UnprotectAll,
-    UnpinAll,
-    ClearUnheld,
-    ClearUnprotected,
-    Clear,
-    /// A program resident when logging began, as it was: the state the log starts from, least
-    /// recently used first (the order eviction takes them in).
-    Resident {
-        hash: u64,
-        words: u32,
-        at: u64,
-        held: u32,
-        protected: bool,
-        pinned: bool,
-    },
-}
-
-impl Event {
-    /// One line of tab-separated fields: the kind, then its fields in order ([`Event::parse`]).
-    pub fn line(&self) -> String {
-        let o = |r: &Outcome| match r {
-            Outcome::Hit(at) => format!("hit\t{at}"),
-            Outcome::Upload(at) => format!("upload\t{at}"),
-            Outcome::Bypass => "bypass\t0".into(),
-            Outcome::Full => "full\t0".into(),
-        };
-        match self {
-            Event::Place {
-                hash,
-                words,
-                held_too,
-                result,
-            } => format!("place\t{hash}\t{words}\t{}\t{}", *held_too as u8, o(result)),
-            Event::Restore {
-                hash,
-                words,
-                at,
-                evict,
-                result,
-            } => format!(
-                "restore\t{hash}\t{words}\t{at}\t{}\t{}",
-                *evict as u8,
-                o(result)
-            ),
-            Event::Hold { hash, at } => format!("hold\t{hash}\t{at}"),
-            Event::Release { hash, at } => format!("release\t{hash}\t{at}"),
-            Event::Protect { hash, at } => format!("protect\t{hash}\t{at}"),
-            Event::UnprotectAll => "unprotect_all".into(),
-            Event::UnpinAll => "unpin_all".into(),
-            Event::ClearUnheld => "clear_unheld".into(),
-            Event::ClearUnprotected => "clear_unprotected".into(),
-            Event::Clear => "clear".into(),
-            Event::Resident {
-                hash,
-                words,
-                at,
-                held,
-                protected,
-                pinned,
-            } => format!(
-                "resident\t{hash}\t{words}\t{at}\t{held}\t{}\t{}",
-                *protected as u8, *pinned as u8
-            ),
+impl CacheStats {
+    fn each(self, o: Self, f: impl Fn(u64, u64) -> u64) -> Self {
+        CacheStats {
+            hits: f(self.hits, o.hits),
+            misses: f(self.misses, o.misses),
+            bytes_uploaded: f(self.bytes_uploaded, o.bytes_uploaded),
+            evictions: f(self.evictions, o.evictions),
+            held_evictions: f(self.held_evictions, o.held_evictions),
+            held_evicted_bytes: f(self.held_evicted_bytes, o.held_evicted_bytes),
+            bypassed: f(self.bypassed, o.bypassed),
         }
     }
 
-    /// The event [`Event::line`] wrote, if `line` is one.
-    pub fn parse(line: &str) -> Option<Event> {
-        let f: Vec<&str> = line.split('\t').collect();
-        let n = |i: usize| f.get(i)?.parse::<u64>().ok();
-        let b = |i: usize| Some(n(i)? != 0);
-        let o = |i: usize| {
-            let at = n(i + 1)?;
-            Some(match *f.get(i)? {
-                "hit" => Outcome::Hit(at),
-                "upload" => Outcome::Upload(at),
-                "bypass" => Outcome::Bypass,
-                "full" => Outcome::Full,
-                _ => return None,
-            })
-        };
-        Some(match *f.first()? {
-            "place" => Event::Place {
-                hash: n(1)?,
-                words: n(2)? as u32,
-                held_too: b(3)?,
-                result: o(4)?,
-            },
-            "restore" => Event::Restore {
-                hash: n(1)?,
-                words: n(2)? as u32,
-                at: n(3)?,
-                evict: b(4)?,
-                result: o(5)?,
-            },
-            "hold" => Event::Hold {
-                hash: n(1)?,
-                at: n(2)?,
-            },
-            "release" => Event::Release {
-                hash: n(1)?,
-                at: n(2)?,
-            },
-            "protect" => Event::Protect {
-                hash: n(1)?,
-                at: n(2)?,
-            },
-            "unprotect_all" => Event::UnprotectAll,
-            "unpin_all" => Event::UnpinAll,
-            "clear_unheld" => Event::ClearUnheld,
-            "clear_unprotected" => Event::ClearUnprotected,
-            "clear" => Event::Clear,
-            "resident" => Event::Resident {
-                hash: n(1)?,
-                words: n(2)? as u32,
-                at: n(3)?,
-                held: n(4)? as u32,
-                protected: b(5)?,
-                pinned: b(6)?,
-            },
-            _ => return None,
-        })
+    fn since(self, before: Self) -> Self {
+        self.each(before, |a, b| a - b)
+    }
+
+    fn add(&mut self, more: Self) {
+        *self = self.each(more, |a, b| a + b);
     }
 }
 
@@ -247,6 +124,7 @@ pub enum CacheError {
     Full { bytes: u64 },
 }
 
+#[derive(Clone)]
 struct Resident {
     words: Arc<[u32]>,
     hash: u64,
@@ -257,13 +135,26 @@ struct Resident {
     held: u32,
     /// Held by the capture in progress: never evicted until it ends.
     protected: bool,
+    /// Named by a list of the op being queued ([`ProgramCache::set_reserving`]): never evicted,
+    /// whatever unpins it, until [`ProgramCache::unreserve_all`].
+    reserved: bool,
+}
+
+/// A resident program as [`ProgramCache::programs`] lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kept {
+    pub at: u64,
+    pub words: Arc<[u32]>,
+    pub hash: u64,
+    pub held: u32,
+    pub protected: bool,
 }
 
 /// One tile's program cache: see the module documentation.
+#[derive(Clone)]
 pub struct ProgramCache {
     region: Region,
-    /// Free byte ranges, `offset -> bytes`, coalesced.
-    free: BTreeMap<u64, u64>,
+    free: IntervalFreeList,
     resident: Vec<Resident>,
     by_hash: HashMap<u64, Vec<usize>>,
     clock: u64,
@@ -274,8 +165,26 @@ pub struct ProgramCache {
     /// Moved on whenever a program may have left or lost its holds (an eviction, a
     /// release, a clear): a trace restored at the same count needs no restoring.
     changes: u64,
+    /// Moved on by every call that may change what is resident, held, protected, reserved or last
+    /// used: at the same count the cache is as it was, but for what [`ProgramCache::unpin_all`]
+    /// and [`ProgramCache::replay_settled`] do, which repeat themselves.
+    edits: u64,
+    /// Nothing is pinned or fenced ([`ProgramCache::unpin_all`] ran last).
+    idle: bool,
+    /// Whether anything may be protected: [`ProgramCache::protected_across`] costs nothing where
+    /// nothing is.
+    any_protected: bool,
     /// Every call, while logging ([`ProgramCache::set_log`]).
     log: Option<Vec<Event>>,
+    /// Byte ranges `(offset, bytes)` taken out of `free` though nothing resident covers them: what
+    /// a queued copy evicted that a list queued before it may still run from
+    /// ([`ProgramCache::restore_queued`]). Free again at [`ProgramCache::unpin_all`].
+    fenced: Vec<(u64, u64)>,
+    /// Whether what is placed now is reserved ([`ProgramCache::set_reserving`]).
+    reserving: bool,
+    /// Whether anything was reserved since [`ProgramCache::unreserve_all`]: every op calls it, so
+    /// it costs nothing where none was.
+    any_reserved: bool,
 }
 
 /// Is a role program of `words` words cached on a tile, rather than run from
@@ -303,60 +212,86 @@ impl ProgramCache {
         let base = region.base.next_multiple_of(ALIGN);
         ProgramCache {
             region,
-            free: BTreeMap::from([(base, region.end - base)]),
+            free: IntervalFreeList::whole(base, region.end - base),
             resident: Vec::new(),
             by_hash: HashMap::new(),
             clock: 0,
             stats: CacheStats::default(),
             clears: 0,
             changes: 0,
+            edits: 0,
+            idle: true,
+            any_protected: false,
             log: None,
+            fenced: Vec::new(),
+            reserving: false,
+            any_reserved: false,
         }
     }
 
-    /// Record every call from now on ([`Event`]), or stop and drop what was recorded. A log
-    /// begun on a cache that holds programs starts with them ([`Event::Resident`]).
-    pub fn set_log(&mut self, on: bool) {
-        self.log = match (on, self.log.take()) {
-            (false, _) => None,
-            (true, Some(log)) => Some(log),
-            (true, None) => {
-                let mut by_use: Vec<&Resident> = self.resident.iter().collect();
-                by_use.sort_by_key(|r| r.last_use);
-                Some(
-                    by_use
-                        .into_iter()
-                        .map(|r| Event::Resident {
-                            hash: r.hash,
-                            words: r.words.len() as u32,
-                            at: r.at,
-                            held: r.held,
-                            protected: r.protected,
-                            pinned: r.pinned,
-                        })
-                        .collect(),
-                )
-            }
-        };
+    /// Whether every program is only resident or held: none pinned, protected or reserved, no fence.
+    pub(crate) fn at_rest(&self) -> bool {
+        let open = |r: &Resident| r.pinned || r.protected || r.reserved;
+        self.fenced.is_empty() && !self.resident.iter().any(open)
     }
 
-    /// What was recorded since the last take, emptied (logging stays as it was).
-    pub fn take_log(&mut self) -> Vec<Event> {
-        self.log.as_mut().map(std::mem::take).unwrap_or_default()
+    /// Its contents in a snapshot (`Session::take_snapshot`), a program as `number` numbers its words
+    /// and hash. Of a cache [`ProgramCache::at_rest`].
+    pub(crate) fn write_to(
+        &self,
+        w: &mut Writer,
+        number: &mut impl FnMut(&Arc<[u32]>, u64) -> usize,
+    ) {
+        w.u64(self.region.base);
+        w.u64(self.region.end);
+        self.free.write_to(w);
+        w.all(&self.resident, |w, r| {
+            w.len(number(&r.words, r.hash));
+            w.u64(r.at);
+            w.u64(r.last_use);
+            w.u64(r.held.into());
+        });
+        w.u64(self.clock);
     }
 
-    fn note(&mut self, event: impl FnOnce(&Self) -> Event) {
-        if let Some(mut log) = self.log.take() {
-            log.push(event(self));
-            self.log = Some(log);
+    /// The cache [`ProgramCache::write_to`] wrote, its programs among `programs`, in place of this one:
+    /// a later life of it ([`ProgramCache::generation`]), so that no hold and no record of this one's is
+    /// taken for its. The caller writes each program it lists ([`ProgramCache::programs`]) to L1 before
+    /// anything runs it. `None` for a cache of another region.
+    pub(crate) fn read_from(
+        &self,
+        r: &mut Reader,
+        programs: &[(Arc<[u32]>, u64)],
+    ) -> Option<ProgramCache> {
+        let mut c = ProgramCache::new(self.region);
+        if [r.u64()?, r.u64()?] != [self.region.base, self.region.end] {
+            return None;
         }
-    }
-
-    fn hash_at(&self, at: u64) -> u64 {
-        self.resident
-            .iter()
-            .find(|r| r.at == at)
-            .map_or(0, |r| r.hash)
+        c.free = IntervalFreeList::read_from(r)?;
+        c.resident = r.all(|r| {
+            let (words, hash) = programs.get(r.size()?)?.clone();
+            let (at, last_use) = (r.u64()?, r.u64()?);
+            let bytes = (words.len() as u64 * 4).next_multiple_of(ALIGN);
+            (at % ALIGN == 0 && self.region.contains(at, bytes)).then_some(Resident {
+                words,
+                hash,
+                at,
+                last_use,
+                pinned: false,
+                held: r.u32()?,
+                protected: false,
+                reserved: false,
+            })
+        })?;
+        for (i, p) in c.resident.iter().enumerate() {
+            c.by_hash.entry(p.hash).or_default().push(i);
+        }
+        c.clock = r.u64()?;
+        c.stats = self.stats;
+        c.clears = self.clears + 1;
+        c.changes = self.changes + 1;
+        c.edits = self.edits + 1;
+        Some(c)
     }
 
     /// Will a program of `words` words be cached rather than bypassed?
@@ -369,170 +304,11 @@ impl ProgramCache {
         self.region
     }
 
-    /// Place `words`, pinning it until [`ProgramCache::unpin_all`].
-    pub fn place(&mut self, words: &[u32]) -> Result<Placed, CacheError> {
-        self.place_hashed(&Arc::from(words), hash(words))
-    }
-
-    /// [`ProgramCache::place`] of words whose [`hash`] the caller kept: a
-    /// hit on the same allocation costs no pass over the words (a role
-    /// program is up to eight thousand of them, and every kernel of every
-    /// list looks its three up).
-    pub fn place_hashed(&mut self, words: &Arc<[u32]>, h: u64) -> Result<Placed, CacheError> {
-        self.place_hashed_evicting(words, h, false)
-    }
-
-    /// [`ProgramCache::place_hashed`], evicting programs traces hold too when `held_too` (and
-    /// nothing else makes room): only where nothing in flight can name one, since a queued
-    /// replay does not pin its programs.
-    pub fn place_hashed_evicting(
-        &mut self,
-        words: &Arc<[u32]>,
-        h: u64,
-        held_too: bool,
-    ) -> Result<Placed, CacheError> {
-        let r = self.place_inner(words, h, held_too);
-        self.note(|_| Event::Place {
-            hash: h,
-            words: words.len() as u32,
-            held_too,
-            result: Outcome::of(&r),
-        });
-        r
-    }
-
-    fn place_inner(
-        &mut self,
-        words: &Arc<[u32]>,
-        h: u64,
-        held_too: bool,
-    ) -> Result<Placed, CacheError> {
-        if !self.admits(words.len()) {
-            self.stats.bypassed += 1;
-            return Ok(Placed::Bypass);
-        }
-        self.clock += 1;
-        if let Some(&i) = self.by_hash.get(&h).and_then(|v| {
-            v.iter().find(|&&i| {
-                let r = &self.resident[i].words;
-                Arc::ptr_eq(r, words) || **r == **words
-            })
-        }) {
-            let r = &mut self.resident[i];
-            r.last_use = self.clock;
-            r.pinned = true;
-            self.stats.hits += 1;
-            return Ok(Placed::Hit(r.at));
-        }
-        let bytes = (words.len() as u64 * 4).next_multiple_of(ALIGN);
-        let at = self.free_run(bytes, held_too)?;
-        self.carve(at, bytes);
-        self.resident.push(Resident {
-            words: words.clone(),
-            hash: h,
-            at,
-            last_use: self.clock,
-            pinned: true,
-            held: 0,
-            protected: false,
-        });
-        self.by_hash
-            .entry(h)
-            .or_default()
-            .push(self.resident.len() - 1);
-        self.stats.misses += 1;
-        self.stats.bytes_uploaded += words.len() as u64 * 4;
-        Ok(Placed::Upload(at))
-    }
-
-    /// The lowest free run of `bytes`, after evicting the least recently used programs
-    /// nothing in flight names and the capture in progress does not hold (those no trace holds
-    /// first) until one fits.
-    fn free_run(&mut self, bytes: u64, held_too: bool) -> Result<u64, CacheError> {
-        loop {
-            if let Some((&at, _)) = self.free.iter().find(|(_, &len)| len >= bytes) {
-                return Ok(at);
-            }
-            let victim = self
-                .resident
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| !r.pinned && !r.protected && (r.held == 0 || held_too))
-                .min_by_key(|(_, r)| (r.held > 0, r.last_use))
-                .map(|(i, _)| i)
-                .ok_or(CacheError::Full { bytes })?;
-            self.evict(victim);
-        }
-    }
-
-    /// Evict every resident across `[at, at + bytes)`.
-    fn evict_across(&mut self, at: u64, bytes: u64) {
-        let across = |r: &Resident| {
-            let len = (r.words.len() as u64 * 4).next_multiple_of(ALIGN);
-            r.at < at + bytes && at < r.at + len
-        };
-        // Highest index first: each eviction moves the last resident into its index, which is
-        // then never one still to evict.
-        let mut evicted: Vec<usize> = (0..self.resident.len())
-            .filter(|&i| across(&self.resident[i]))
-            .collect();
-        evicted.sort_unstable_by(|a, b| b.cmp(a));
-        for i in evicted {
-            self.evict(i);
-        }
-    }
-
-    /// Take `[at, at + bytes)` out of the free range that holds it.
-    fn carve(&mut self, at: u64, bytes: u64) {
-        let (&start, &len) = self
-            .free
-            .range(..=at)
-            .next_back()
-            .filter(|(&s, &l)| s + l >= at + bytes)
-            .expect("the bytes are free");
-        self.free.remove(&start);
-        if at > start {
-            self.free.insert(start, at - start);
-        }
-        if start + len > at + bytes {
-            self.free.insert(at + bytes, start + len - at - bytes);
-        }
-    }
-
-    /// Evict resident `i`. The last resident takes its index, and the hash index is mended for
-    /// both, rather than rebuilt (a restore evicts many; a rebuild a time cost a 120-unit
-    /// generation tens of milliseconds, `docs/plans/roadmap.md` item 1a).
-    fn evict(&mut self, i: usize) {
-        let last = self.resident.len() - 1;
-        let r = self.resident.swap_remove(i);
-        if let Some(v) = self.by_hash.get_mut(&r.hash) {
-            v.retain(|&j| j != i);
-            if v.is_empty() {
-                self.by_hash.remove(&r.hash);
-            }
-        }
-        if i != last {
-            let moved = self.resident[i].hash;
-            for j in self.by_hash.get_mut(&moved).into_iter().flatten() {
-                if *j == last {
-                    *j = i;
-                }
-            }
-        }
-        let bytes = (r.words.len() as u64 * 4).next_multiple_of(ALIGN);
-        release(&mut self.free, r.at, bytes);
-        self.stats.evictions += 1;
-        if r.held > 0 {
-            self.stats.held_evictions += 1;
-            self.stats.held_evicted_bytes += bytes;
-        }
-        self.changes += 1;
-    }
-
     /// A trace names the program at `at`: it stays resident, whatever is
     /// placed after it, until [`ProgramCache::release`]. Returns whether one
     /// is there.
     pub fn hold(&mut self, at: u64) -> bool {
+        self.edits += 1;
         self.note(|c| Event::Hold {
             hash: c.hash_at(at),
             at,
@@ -562,6 +338,7 @@ impl ProgramCache {
 
     /// One trace no longer names the program at `at`.
     pub fn release(&mut self, at: u64) {
+        self.edits += 1;
         self.note(|c| Event::Release {
             hash: c.hash_at(at),
             at,
@@ -581,6 +358,8 @@ impl ProgramCache {
     /// The capture in progress holds the program at `at`: it stays until
     /// [`ProgramCache::unprotect_all`].
     pub fn protect(&mut self, at: u64) {
+        self.edits += 1;
+        self.any_protected = true;
         self.note(|c| Event::Protect {
             hash: c.hash_at(at),
             at,
@@ -593,6 +372,8 @@ impl ProgramCache {
     /// The capture ended: its programs are held as any trace's are.
     pub fn unprotect_all(&mut self) {
         self.note(|_| Event::UnprotectAll);
+        self.edits += 1;
+        self.any_protected = false;
         for r in &mut self.resident {
             r.protected = false;
         }
@@ -606,101 +387,92 @@ impl ProgramCache {
             .map(|r| (r.words.clone(), r.hash))
     }
 
-    /// Put `words` (of [`hash`] `h`) back at `at`, where a trace names it, pinned and held:
-    /// [`Placed::Hit`] if it is there, else [`Placed::Upload`] once whatever lay
-    /// across its bytes is evicted, the caller to write it before any list runs it.
-    /// [`CacheError::Full`] if a pinned or protected program lies across them, or any does and
-    /// not `evict` (a queued replay may run it: the caller drains first).
-    pub fn restore(
-        &mut self,
-        words: &Arc<[u32]>,
-        h: u64,
-        at: u64,
-        evict: bool,
-    ) -> Result<Placed, CacheError> {
-        let r = self.restore_inner(words, h, at, evict);
-        self.note(|_| Event::Restore {
-            hash: h,
-            words: words.len() as u32,
-            at,
-            evict,
-            result: Outcome::of(&r),
-        });
-        r
-    }
-
-    fn restore_inner(
-        &mut self,
-        words: &Arc<[u32]>,
-        h: u64,
-        at: u64,
-        evict: bool,
-    ) -> Result<Placed, CacheError> {
-        let bytes = (words.len() as u64 * 4).next_multiple_of(ALIGN);
-        self.clock += 1;
-        let hit = self.by_hash.get(&h).and_then(|v| {
-            v.iter().copied().find(|&i| {
-                let r = &self.resident[i];
-                r.at == at && (Arc::ptr_eq(&r.words, words) || *r.words == **words)
+    /// Every program resident, the least recently used first: what
+    /// `Session::programs_aside` takes out for a measurement and puts back.
+    pub fn programs(&self) -> Vec<Kept> {
+        let mut all: Vec<&Resident> = self.resident.iter().collect();
+        all.sort_by_key(|r| r.last_use);
+        all.into_iter()
+            .map(|r| Kept {
+                at: r.at,
+                words: r.words.clone(),
+                hash: r.hash,
+                held: r.held,
+                protected: r.protected,
             })
-        });
-        if let Some(i) = hit {
-            let r = &mut self.resident[i];
-            r.last_use = self.clock;
-            r.pinned = true;
-            r.held = r.held.max(1);
-            self.stats.hits += 1;
-            return Ok(Placed::Hit(at));
-        }
-        assert!(
-            at % ALIGN == 0 && self.region.contains(at, bytes),
-            "a program restored where none could have been placed"
-        );
-        let across = |r: &Resident| {
-            let len = (r.words.len() as u64 * 4).next_multiple_of(ALIGN);
-            r.at < at + bytes && at < r.at + len
-        };
-        if self
-            .resident
-            .iter()
-            .any(|r| across(r) && (r.pinned || r.protected || !evict))
-        {
-            return Err(CacheError::Full { bytes });
-        }
-        // Every byte across it is free then, in one coalesced range.
-        self.evict_across(at, bytes);
-        self.carve(at, bytes);
-        self.resident.push(Resident {
-            words: words.clone(),
-            hash: h,
-            at,
-            last_use: self.clock,
-            pinned: true,
-            held: 1,
-            protected: false,
-        });
-        self.by_hash
-            .entry(h)
-            .or_default()
-            .push(self.resident.len() - 1);
-        self.stats.misses += 1;
-        self.stats.bytes_uploaded += words.len() as u64 * 4;
-        Ok(Placed::Upload(at))
+            .collect()
     }
 
-    /// Nothing in flight names any program any more.
+    /// Does a program the capture in progress protects lie in `[at, at + bytes)`?
+    pub fn protected_across(&self, at: u64, bytes: u64) -> bool {
+        if !self.any_protected {
+            return false;
+        }
+        self.resident.iter().any(|r| {
+            let len = (r.words.len() as u64 * 4).next_multiple_of(ALIGN);
+            r.protected && r.at < at + bytes && at < r.at + len
+        })
+    }
+
+    /// Bytes fenced ([`ProgramCache::restore_queued`]) until nothing queued runs.
+    pub fn fenced_bytes(&self) -> u64 {
+        self.fenced.iter().map(|&(_, l)| l).sum()
+    }
+
+    /// Nothing in flight names any program any more: the fenced bytes are free again too.
     pub fn unpin_all(&mut self) {
         self.note(|_| Event::UnpinAll);
+        self.idle = true;
         for r in &mut self.resident {
             r.pinned = false;
         }
+        for (at, len) in std::mem::take(&mut self.fenced) {
+            self.free.release(at, len);
+        }
+    }
+
+    /// From now until `set_reserving(false)`, every program placed or hit is reserved: kept
+    /// whatever unpins or clears, until [`ProgramCache::unreserve_all`]. For an op whose units
+    /// wait on each other's credits (`Session::place_linked`): all its lists' programs must stay
+    /// resident together until every unit's lists are queued.
+    pub fn set_reserving(&mut self, on: bool) {
+        self.note(|_| Event::Reserving(on));
+        self.edits += 1;
+        self.reserving = on;
+        self.any_reserved |= on;
+    }
+
+    /// The op whose programs were reserved is queued: they are pinned or held as any are.
+    pub fn unreserve_all(&mut self) {
+        if !self.any_reserved {
+            return;
+        }
+        self.note(|_| Event::UnreserveAll);
+        self.edits += 1;
+        (self.reserving, self.any_reserved) = (false, false);
+        for r in &mut self.resident {
+            r.reserved = false;
+        }
+    }
+
+    /// Bytes reserved ([`ProgramCache::set_reserving`]).
+    pub fn reserved_bytes(&self) -> u64 {
+        self.resident
+            .iter()
+            .filter(|r| r.reserved)
+            .map(|r| (r.words.len() as u64 * 4).next_multiple_of(ALIGN))
+            .sum()
     }
 
     /// Evict everything no trace holds: room made at once, as
     /// [`ProgramCache::clear`] would, but for the programs a trace names.
     pub fn clear_unheld(&mut self) {
         self.note(|_| Event::ClearUnheld);
-        while let Some(i) = self.resident.iter().position(|r| r.held == 0) {
+        while let Some(i) = self
+            .resident
+            .iter()
+            .position(|r| r.held == 0 && !r.reserved)
+        {
             self.evict(i);
         }
     }
@@ -711,7 +483,11 @@ impl ProgramCache {
     /// in, so first fit packs its programs from the region's base.
     pub fn clear_unprotected(&mut self) {
         self.note(|_| Event::ClearUnprotected);
-        while let Some(i) = self.resident.iter().position(|r| !r.pinned && !r.protected) {
+        while let Some(i) = self
+            .resident
+            .iter()
+            .position(|r| !r.pinned && !r.protected && !r.reserved)
+        {
             self.evict(i);
         }
     }
@@ -723,6 +499,7 @@ impl ProgramCache {
         let mut resized = ProgramCache::new(region);
         resized.stats = self.stats;
         (resized.clears, resized.changes) = (self.clears, self.changes);
+        resized.edits = self.edits + 1;
         resized.log = self.log.take();
         *self = resized;
     }
@@ -732,11 +509,13 @@ impl ProgramCache {
     pub fn clear(&mut self) {
         self.note(|_| Event::Clear);
         let (stats, clears, changes) = (self.stats, self.clears + 1, self.changes + 1);
+        let edits = self.edits + 1;
         let log = self.log.take();
         *self = ProgramCache::new(self.region);
         self.stats = stats;
         self.clears = clears;
         self.changes = changes;
+        self.edits = edits;
         self.log = log;
     }
 
@@ -786,11 +565,24 @@ impl ProgramCache {
             at = at.max(start + bytes);
         }
         largest = largest.max(self.region.end.saturating_sub(at));
+        let (mut others, mut busy, mut used) = (0, 0, 0);
+        for r in &self.resident {
+            used += size(r);
+            if r.protected {
+            } else if r.held > 0 {
+                others += size(r);
+            } else if r.pinned || r.reserved {
+                busy += size(r);
+            }
+        }
         Room {
             region: self.region.len(),
             held,
             protected,
             largest,
+            others,
+            busy,
+            used,
         }
     }
 }
@@ -806,540 +598,28 @@ pub struct Room {
     pub protected: u64,
     /// The largest run of bytes no protected program covers.
     pub largest: u64,
+    /// Bytes other traces hold that the capture in progress does not: evictable once nothing
+    /// queued runs them, a replay of theirs putting them back.
+    pub others: u64,
+    /// Bytes neither protected nor held that queued lists, or the op being queued, run (pinned
+    /// or reserved).
+    pub busy: u64,
+    /// Bytes every resident program takes, as placed: the rest of the region is free.
+    pub used: u64,
 }
 
-fn release(free: &mut BTreeMap<u64, u64>, at: u64, len: u64) {
-    let (mut at, mut len) = (at, len);
-    if let Some((&p, &plen)) = free.range(..at).next_back() {
-        if p + plen == at {
-            free.remove(&p);
-            at = p;
-            len += plen;
-        }
-    }
-    if let Some(&nlen) = free.get(&(at + len)) {
-        free.remove(&(at + len));
-        len += nlen;
-    }
-    free.insert(at, len);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn region(bytes: u64) -> Region {
-        Region {
-            name: "test",
-            base: 0x14_1000,
-            end: 0x14_1000 + bytes,
-        }
-    }
-
-    fn prog(tag: u32, words: usize) -> Vec<u32> {
-        (0..words as u32).map(|i| tag << 16 | i).collect()
-    }
-
-    #[test]
-    fn a_second_placement_is_a_hit_at_the_same_address() {
-        let mut c = ProgramCache::new(region(0x1000));
-        let p = prog(1, 10);
-        let Placed::Upload(at) = c.place(&p).unwrap() else {
-            panic!()
-        };
-        c.unpin_all();
-        assert_eq!(c.place(&p).unwrap(), Placed::Hit(at));
-        // Different words are a different program, even of the same length.
-        assert!(matches!(c.place(&prog(2, 10)).unwrap(), Placed::Upload(b) if b != at));
-        let s = c.stats();
-        assert_eq!((s.hits, s.misses, s.bytes_uploaded), (1, 2, 80));
-    }
-
-    #[test]
-    fn the_least_recently_used_is_evicted_and_its_bytes_reused() {
-        // Room for two 256-byte programs.
-        let mut c = ProgramCache::new(region(0x200));
-        let (a, b, d) = (prog(1, 64), prog(2, 64), prog(3, 64));
-        let Placed::Upload(at_a) = c.place(&a).unwrap() else {
-            panic!()
-        };
-        c.place(&b).unwrap();
-        c.unpin_all();
-        c.place(&b).unwrap(); // b is now the more recent
-        c.unpin_all();
-        assert_eq!(c.place(&d).unwrap(), Placed::Upload(at_a), "a was evicted");
-        assert_eq!(c.stats().evictions, 1);
-        c.unpin_all();
-        assert!(
-            matches!(c.place(&a).unwrap(), Placed::Upload(_)),
-            "a is gone"
-        );
-    }
-
-    #[test]
-    fn a_pinned_program_is_never_evicted() {
-        let mut c = ProgramCache::new(region(0x200));
-        c.place(&prog(1, 64)).unwrap();
-        c.place(&prog(2, 64)).unwrap();
-        // Both pinned: a third does not fit, and nothing may make room.
-        assert_eq!(c.place(&prog(3, 64)), Err(CacheError::Full { bytes: 256 }));
-        c.unpin_all();
-        assert!(c.place(&prog(3, 64)).is_ok());
-    }
-
-    #[test]
-    fn a_program_over_half_the_region_bypasses_the_cache() {
-        let mut c = ProgramCache::new(region(0x400));
-        assert!(c.admits(128));
-        assert!(!c.admits(129));
-        assert_eq!(c.place(&prog(1, 129)).unwrap(), Placed::Bypass);
-        assert_eq!(c.stats().bypassed, 1);
-        assert_eq!(c.resident_bytes(), 0);
-    }
-
-    #[test]
-    fn freed_space_coalesces_and_clear_forgets_everything() {
-        // Three 256-byte programs leave 256 bytes free, at the far end.
-        let mut c = ProgramCache::new(region(0x400));
-        for t in 0..3 {
-            c.place(&prog(t, 64)).unwrap();
-        }
-        c.unpin_all();
-        // A 512-byte program needs the two oldest evicted and merged.
-        assert!(matches!(c.place(&prog(9, 128)).unwrap(), Placed::Upload(_)));
-        assert_eq!(c.stats().evictions, 2);
-        c.clear();
-        assert_eq!(c.resident_bytes(), 0);
-        assert!(matches!(c.place(&prog(9, 128)).unwrap(), Placed::Upload(_)));
-    }
-
-    /// Random placements: nothing resident overlaps, everything is inside the
-    /// region and aligned, and a pinned program keeps its address.
-    #[test]
-    fn random_placements_never_overlap() {
-        let mut c = ProgramCache::new(region(0x4000));
-        let mut seed = 0x9e37_u64;
-        let mut next = |n: u64| {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (seed >> 33) % n
-        };
-        let mut seen: Vec<(u64, Vec<u32>)> = Vec::new();
-        for step in 0..3000 {
-            let p = prog(next(40) as u32, 1 + next(600) as usize);
-            match c.place(&p) {
-                Ok(Placed::Hit(at)) | Ok(Placed::Upload(at)) => {
-                    assert!(at % ALIGN == 0 && c.region.contains(at, p.len() as u64 * 4));
-                    seen.push((at, p));
-                }
-                Ok(Placed::Bypass) | Err(CacheError::Full { .. }) => {}
-            }
-            // Now and then a program put back where it once was, as a replay does.
-            if next(3) == 0 && !seen.is_empty() {
-                let (at, w) = &seen[next(seen.len() as u64) as usize];
-                let _ = c.restore(&Arc::from(&w[..]), hash(w), *at, next(2) == 0);
-            }
-            // The hash index names every resident once, at its index.
-            let mut rebuilt: HashMap<u64, Vec<usize>> = HashMap::new();
-            for (i, r) in c.resident.iter().enumerate() {
-                rebuilt.entry(r.hash).or_default().push(i);
-            }
-            let mut index = c.by_hash.clone();
-            for v in index.values_mut().chain(rebuilt.values_mut()) {
-                v.sort_unstable();
-            }
-            assert_eq!(index, rebuilt, "step {step}: the hash index");
-            let mut spans: Vec<(u64, u64)> = c
-                .resident
-                .iter()
-                .map(|r| (r.at, r.at + r.words.len() as u64 * 4))
-                .collect();
-            spans.sort_unstable();
-            for w in spans.windows(2) {
-                assert!(w[0].1 <= w[1].0, "step {step}: {w:?} overlap");
-            }
-            if next(4) == 0 {
-                c.unpin_all();
-            }
-        }
-        assert!(c.stats().hits > 0 && c.stats().evictions > 0);
-    }
-
-    #[test]
-    fn clearing_for_room_keeps_held_programs() {
-        let mut c = ProgramCache::new(tensix_isa::l1::PROGRAM_CACHE);
-        let Ok(Placed::Upload(a)) = c.place(&[1, 2, 3]) else {
-            panic!("a first program is uploaded")
-        };
-        let Ok(Placed::Upload(b)) = c.place(&[4, 5, 6]) else {
-            panic!("a second program is uploaded")
-        };
-        assert!(c.hold(a));
-        c.unpin_all();
-        c.clear_unheld();
-        assert!(matches!(c.place(&[1, 2, 3]), Ok(Placed::Hit(at)) if at == a));
-        assert!(!c.hold(b), "the unheld program was evicted");
-    }
-
-    /// A capture whose programs went in between another trace's is refused a program its bytes
-    /// would fit once the other's are evicted: its own are scattered. Taken again after
-    /// [`ProgramCache::clear_unprotected`], its programs pack from the base and the program fits;
-    /// the other trace's still restore where they name, evicting the new one's.
-    #[test]
-    fn a_capture_scattered_between_held_programs_fits_once_taken_again_in_a_cleared_cache() {
-        let mut c = ProgramCache::new(region(0x1000));
-        let held: Vec<Arc<[u32]>> = (0..8).map(|t| prog(t, 64).into()).collect();
-        let capture: Vec<Arc<[u32]>> = (8..16).map(|t| prog(t, 64).into()).collect();
-        let wide: Arc<[u32]> = prog(99, 256).into();
-        let take = |c: &mut ProgramCache, programs: &[Arc<[u32]>]| -> Vec<u64> {
-            programs
-                .iter()
-                .map(|p| match c.place_hashed(p, hash(p)) {
-                    Ok(Placed::Upload(at)) => at,
-                    other => panic!("{other:?}"),
-                })
-                .collect()
-        };
-        // The other trace's programs and the capture's, alternating over the region.
-        let mut held_at = Vec::new();
-        for (h, p) in held.iter().zip(&capture) {
-            held_at.extend(take(&mut c, std::slice::from_ref(h)));
-            let at = take(&mut c, std::slice::from_ref(p))[0];
-            c.protect(at);
-        }
-        for &at in &held_at {
-            assert!(c.hold(at));
-        }
-        c.unpin_all();
-        assert!(matches!(
-            c.place_hashed_evicting(&wide, hash(&wide), true),
-            Err(CacheError::Full { .. })
-        ));
-        let room = c.room();
-        assert_eq!((room.protected, room.largest), (2048, 256));
-        assert!(room.region - room.protected >= wide.len() as u64 * 4);
-        // The refused capture ends; taken again in a cleared cache.
-        c.unprotect_all();
-        c.unpin_all();
-        c.clear_unprotected();
-        assert_eq!(c.resident_bytes(), 0, "held programs are evicted too");
-        let again = take(&mut c, &capture);
-        assert_eq!(
-            again,
-            (0..8).map(|i| 0x14_1000 + i * 256).collect::<Vec<_>>()
-        );
-        for &at in &again {
-            c.protect(at);
-        }
-        assert!(matches!(
-            c.place_hashed_evicting(&wide, hash(&wide), true),
-            Ok(Placed::Upload(_))
-        ));
-        // The other trace's replay puts its first program back where it names it.
-        c.unprotect_all();
-        c.unpin_all();
-        assert_eq!(
-            c.restore(&held[0], hash(&held[0]), held_at[0], true),
-            Ok(Placed::Upload(held_at[0]))
-        );
-    }
-
-    #[test]
-    fn a_release_after_a_clear_leaves_the_new_hold_alone() {
-        let mut c = ProgramCache::new(tensix_isa::l1::PROGRAM_CACHE);
-        let Ok(Placed::Upload(old)) = c.place(&[1, 2, 3]) else {
-            panic!("a first program is uploaded")
-        };
-        assert!(c.hold(old));
-        let before = c.generation();
-        c.clear();
-        assert_ne!(c.generation(), before);
-        // A later trace's program lands where the first one was.
-        let Ok(Placed::Upload(new)) = c.place(&[4, 5, 6]) else {
-            panic!("the cleared cache uploads again")
-        };
-        assert_eq!(new, old);
-        assert!(c.hold(new));
-        // The first trace is released late: it must not unhold the second.
-        c.release_held(before, old);
-        c.unpin_all();
-        c.clear_unheld();
-        assert!(matches!(c.place(&[4, 5, 6]), Ok(Placed::Hit(at)) if at == new));
-        c.release_held(c.generation(), new);
-        c.clear_unheld();
-        assert!(!c.hold(new), "released in its own life, it is evictable");
-    }
-
-    #[test]
-    fn room_is_what_the_capture_in_progress_protects_and_the_largest_gap_it_leaves() {
-        let mut c = ProgramCache::new(region(0x400));
-        let Ok(Placed::Upload(a)) = c.place(&prog(1, 64)) else {
-            panic!("a is uploaded")
-        };
-        c.place(&prog(2, 64)).unwrap();
-        let Ok(Placed::Upload(b)) = c.place(&prog(3, 64)) else {
-            panic!("b is uploaded")
-        };
-        assert!(c.hold(a) && c.hold(b));
-        c.protect(a);
-        c.protect(b);
-        let room = c.room();
-        assert_eq!((room.region, room.held, room.protected), (0x400, 512, 512));
-        // Free once the rest goes: the 256 between them and the 256 after.
-        assert_eq!(room.largest, 256);
-        c.unprotect_all();
-        assert_eq!(c.room().largest, 0x400, "a held program is evictable");
-    }
-
-    #[test]
-    fn a_held_program_is_evicted_after_unheld_ones_and_a_protected_one_never() {
-        let region = Region {
-            name: "test",
-            base: 0,
-            end: 1024,
-        };
-        let mut c = ProgramCache::new(region);
-        let a = vec![1u32; 96]; // 384 bytes
-        let Placed::Upload(at_a) = c.place(&a).unwrap() else {
-            panic!()
-        };
-        assert!(c.hold(at_a));
-        c.unpin_all();
-        // Two more of the same size do not fit beside `a`: the unheld one goes first.
-        let b = vec![2u32; 96];
-        assert!(matches!(c.place(&b), Ok(Placed::Upload(_))));
-        c.unpin_all();
-        let d = vec![3u32; 96];
-        assert!(
-            matches!(c.place(&d), Ok(Placed::Upload(_))),
-            "b is evicted, a is not"
-        );
-        c.unpin_all();
-        assert_eq!(c.place(&a).unwrap(), Placed::Hit(at_a));
-        c.unpin_all();
-        // Held but not protected, a held program goes when nothing else makes room: `d` held
-        // too, a 480-byte program beside the two takes the least recently used of them.
-        let Placed::Hit(at_d) = c.place(&d).unwrap() else {
-            panic!("d is resident")
-        };
-        assert!(c.hold(at_d));
-        c.unpin_all();
-        assert_eq!(c.place(&a).unwrap(), Placed::Hit(at_a));
-        c.unpin_all();
-        let e = vec![4u32; 120];
-        let ae: Arc<[u32]> = e.clone().into();
-        assert_eq!(
-            c.place(&e),
-            Err(CacheError::Full { bytes: 480 }),
-            "not while a queued replay may run a held program"
-        );
-        assert!(matches!(
-            c.place_hashed_evicting(&ae, hash(&ae), true),
-            Ok(Placed::Upload(_))
-        ));
-        let holds = |at: u64, p: &[u32]| c.resident_at(at).is_some_and(|(w, _)| *w == *p);
-        assert!(!holds(at_d, &d) && holds(at_a, &a), "d goes, a stays");
-        // Protected, they stay.
-        c.clear();
-        let Placed::Upload(at_a) = c.place(&a).unwrap() else {
-            panic!()
-        };
-        let Placed::Upload(at_e) = c.place(&e).unwrap() else {
-            panic!()
-        };
-        for at in [at_a, at_e] {
-            c.hold(at);
-            c.protect(at);
-        }
-        c.unpin_all();
-        let f: Arc<[u32]> = vec![5u32; 120].into();
-        assert_eq!(
-            c.place_hashed_evicting(&f, hash(&f), true),
-            Err(CacheError::Full { bytes: 480 })
-        );
-    }
-
-    /// A program restored where a trace named it: there already, a hit; evicted, put back at
-    /// its address over what lies there now; refused across a pinned program.
-    #[test]
-    fn restore_puts_a_program_back_at_its_address() {
-        let mut c = ProgramCache::new(region(0x400));
-        let a: Arc<[u32]> = prog(1, 64).into();
-        let ha = hash(&a);
-        let Ok(Placed::Upload(at)) = c.place_hashed(&a, ha) else {
-            panic!("a is uploaded")
-        };
-        c.unpin_all();
-        assert_eq!(c.restore(&a, ha, at, true), Ok(Placed::Hit(at)));
-        c.unpin_all();
-        c.clear();
-        // Two others now span `a`'s address.
-        c.place(&prog(2, 32)).unwrap();
-        c.place(&prog(3, 64)).unwrap();
-        assert_eq!(
-            c.restore(&a, ha, at, true),
-            Err(CacheError::Full { bytes: 256 }),
-            "pinned programs lie across it"
-        );
-        c.unpin_all();
-        assert_eq!(c.restore(&a, ha, at, true), Ok(Placed::Upload(at)));
-        assert_eq!(c.resident_at(at).map(|(w, _)| w), Some(a.clone()));
-        // The rest of the region is still first fit, nothing overlapping.
-        c.unpin_all();
-        let Ok(Placed::Upload(other)) = c.place(&prog(4, 64)) else {
-            panic!("room after it")
-        };
-        assert!(other >= at + 256 || other + 256 <= at);
-    }
-
-    /// A 4 KiB cache whose even 256-byte slots another trace holds and whose odd ones are free,
-    /// then a capture of eight 256-byte programs, each protected as it lands.
-    fn fragmented_capture(log: bool) -> ProgramCache {
-        let mut c = ProgramCache::new(region(0x1000));
-        c.set_log(log);
-        let mut slots = Vec::new();
-        for t in 0..16 {
-            let Ok(Placed::Upload(at)) = c.place(&prog(t, 64)) else {
-                panic!("the cache fills in order")
-            };
-            slots.push(at);
-        }
-        for &at in slots.iter().step_by(2) {
-            c.hold(at);
-        }
-        c.unpin_all();
-        c.clear_unheld();
-        for t in 100..108 {
-            let w: Arc<[u32]> = prog(t, 64).into();
-            let at = match c.place_hashed_evicting(&w, hash(&w), true) {
-                Ok(Placed::Upload(at)) => at,
-                other => panic!("placed: {other:?}"),
-            };
-            c.hold(at);
-            c.protect(at);
-        }
-        c
-    }
-
-    /// First fit puts a capture in the gaps held programs leave: nothing larger than one slot is
-    /// left beside it, and no held program is evicted. (Packing it instead, at the cost of the
-    /// held programs under it, lost on the card: `docs/learnings/failed-approaches.md`.)
-    #[test]
-    fn first_fit_places_a_capture_in_the_gaps_held_programs_leave() {
-        let c = fragmented_capture(false);
-        assert_eq!(c.room().largest, 256);
-        assert_eq!(c.stats().held_evictions, 0);
-    }
-
-    /// A log begun on a cache that already holds programs starts with them, least recently used
-    /// first (the order eviction takes them in), each with its holds.
-    #[test]
-    fn a_log_begun_mid_life_starts_with_the_residents() {
-        let mut c = fragmented_capture(false);
-        c.unprotect_all();
-        c.unpin_all();
-        // Recency against address order: the highest-addressed programs used longest ago.
-        let order: Vec<u32> = (0..16).step_by(2).rev().chain((100..108).rev()).collect();
-        for &t in &order {
-            let w: Arc<[u32]> = prog(t, 64).into();
-            assert!(matches!(c.place_hashed(&w, hash(&w)), Ok(Placed::Hit(_))));
-        }
-        c.unpin_all();
-        c.set_log(true);
-        let residents: Vec<_> = c
-            .take_log()
-            .into_iter()
-            .map(|e| match e {
-                Event::Resident {
-                    hash,
-                    held,
-                    protected,
-                    pinned,
-                    ..
-                } => (hash, held, protected, pinned),
-                other => panic!("only residents: {other:?}"),
-            })
-            .collect();
-        let want: Vec<_> = order
-            .iter()
-            .map(|&t| (hash(&prog(t, 64)), 1, false, false))
-            .collect();
-        assert_eq!(residents, want);
-    }
-
-    #[test]
-    fn a_log_reads_back() {
-        let mut c = fragmented_capture(true);
-        c.unprotect_all();
-        let w: Arc<[u32]> = prog(0, 64).into();
-        let at = c.resident_at(0x14_1000).map(|_| 0x14_1000).unwrap();
-        assert_eq!(c.restore(&w, hash(&w), at, true), Ok(Placed::Hit(at)));
-        let log = c.take_log();
-        assert!(c.take_log().is_empty(), "taken");
-        for e in &log {
-            assert_eq!(Event::parse(&e.line()).as_ref(), Some(e), "{}", e.line());
-        }
-        assert_eq!(Event::parse("bogus\t1"), None);
-    }
-}
-
-#[cfg(test)]
-mod restore_cost {
-    use super::*;
-
-    /// Not a gate: the host's cost of restoring a trace's programs, three traces of ~100 KB taking
-    /// turns in a 240 KB cache (`cargo test -p tt-kernels --release restore_cost -- --ignored
-    /// --nocapture`).
-    #[test]
-    #[ignore = "timing probe"]
-    fn three_traces_taking_turns() {
-        let region = Region {
-            name: "test",
-            base: 0x14_1000,
-            end: 0x14_1000 + 240 * 1024,
-        };
-        let mut c = ProgramCache::new(region);
-        let mut s = 7u64;
-        let mut traces = Vec::new();
-        for t in 0..3u32 {
-            // Place the trace's programs as a capture would, evicting what it must, and keep where
-            // they landed.
-            let mut programs = Vec::new();
-            let mut bytes = 0;
-            let mut k = 0;
-            while bytes < 100 * 1024 {
-                s = s
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                let words = 16 + (s >> 33) as usize % 400;
-                let w: Arc<[u32]> = (0..words as u32).map(|i| t << 24 | k << 12 | i).collect();
-                let h = hash(&w);
-                let Ok(Placed::Upload(at)) = c.place_hashed_evicting(&w, h, true) else {
-                    panic!("placed")
-                };
-                c.unpin_all();
-                programs.push((at, w, h));
-                bytes += words * 4;
-                k += 1;
-            }
-            traces.push(programs);
-        }
-        let start = std::time::Instant::now();
-        let mut n = 0;
-        for round in 0..300 {
-            for (at, w, h) in &traces[round % 3] {
-                c.restore(w, *h, *at, true).unwrap();
-            }
-            c.unpin_all();
-            n += 1;
-        }
-        eprintln!(
-            "{} programs a trace, {} resident, {:?} a trace restored, {} evictions",
-            traces[0].len(),
-            c.resident.len(),
-            start.elapsed() / n,
-            c.stats.evictions
-        );
+impl Room {
+    /// Who has the region's bytes, for a refusal: the capture's, other traces', in flight, and
+    /// free (the rest resident is unheld and evictable).
+    pub fn who(&self) -> String {
+        format!(
+            "of its {} bytes the capture in progress holds {}, other traces {}, queued work {}, \
+             {} are free",
+            self.region,
+            self.protected,
+            self.others,
+            self.busy,
+            self.region.saturating_sub(self.used)
+        )
     }
 }

@@ -256,7 +256,7 @@ fn a_block_float_cache_write_is_the_f32_write_cast() {
             let f32_cache =
                 Tensor::<TtBackend, 2>::from_data(TensorData::new(start, [heads * len, dim]), &d)
                     .to_device(&d);
-            let mut cache = f32_cache.clone().with_storage(format);
+            let mut cache = f32_cache.clone().with_row_storage(format);
             let mut want = f32_cache;
             for (k, positions) in [
                 vec![0usize],

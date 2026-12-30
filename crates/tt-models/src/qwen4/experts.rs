@@ -4,24 +4,20 @@
 //! is dequantised (`e4m3 * scale`, one F32 rounding: [`crate::fp8::dequantize_blocks`]) only when a
 //! token is routed to it. 256 experts a layer, 40 layers: 31 GB as FP8, 129 GB as F32.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 
 use super::Qwen4Config;
-use crate::fp8::dequantize_blocks;
-use crate::load::LoadError;
-use crate::moe::ExpertWeights;
-use crate::quant::{bfp_round_trip, Format};
+use crate::expert_bank::{ExpertMatrix, PackedExperts};
+use crate::fp8::dequantize_blocks_transposed;
+use crate::load::{LoadError, MappedFile};
 
 /// FP8 weights' block of rows and columns per scale.
 const BLOCK: [usize; 2] = [128, 128];
 
-/// The dequantised experts kept, by `(layer, expert)`, and their order of first use.
-type Lru = (
-    HashMap<(usize, usize), Arc<ExpertWeights>>,
-    VecDeque<(usize, usize)>,
-);
+/// The routed experts of every layer, or of a run of them, each dequantised when asked for.
+pub type ExpertBank = crate::expert_bank::ExpertBank<CheckpointExperts>;
 
 /// Where one projection lies: its values' file and offset, and its scales.
 #[derive(Clone, Debug)]
@@ -33,58 +29,77 @@ struct Packed {
     scales: Vec<f32>,
 }
 
-/// The routed experts of every layer, packed in the memory-mapped checkpoint, each dequantised
-/// when asked for; the most recently used are kept.
-pub struct ExpertBank {
-    paths: Vec<PathBuf>,
-    maps: Vec<memmap2::Mmap>,
+/// The routed experts packed in the memory-mapped checkpoint.
+pub struct CheckpointExperts {
+    maps: Vec<MappedFile>,
+    /// The layer `experts` begin with.
+    first: usize,
     /// `[layer][expert]`: gate, up, down.
     experts: Vec<Vec<[Packed; 3]>>,
     hidden: usize,
     ff: usize,
-    cache: Mutex<Lru>,
-    capacity: usize,
-    /// The block format each expert is put through as it is read ([`Self::rounded`]).
-    format: Option<Format>,
 }
 
-impl std::fmt::Debug for ExpertBank {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ExpertBank")
-            .field("layers", &self.experts.len())
-            .field("experts", &self.experts.first().map_or(0, Vec::len))
-            .finish()
+impl CheckpointExperts {
+    fn matrix(&self, matrix: ExpertMatrix) -> (&Packed, &[u8]) {
+        let p = &self.experts[matrix.layer - self.first][matrix.expert][matrix.proj as usize];
+        (p, &self.maps[p.file][p.offset..][..p.rows * p.cols])
+    }
+}
+
+impl PackedExperts for CheckpointExperts {
+    fn size(&self) -> [usize; 2] {
+        [self.hidden, self.ff]
+    }
+
+    fn layers(&self) -> usize {
+        self.experts.len()
+    }
+
+    fn experts(&self) -> usize {
+        self.experts.first().map_or(0, Vec::len)
+    }
+
+    fn fill(
+        &self,
+        matrix: ExpertMatrix,
+        rows: Range<usize>,
+        cols: Range<usize>,
+        out: &mut [f32],
+        stride: usize,
+    ) {
+        let (p, bytes) = self.matrix(matrix);
+        // The file's `[out, in]` transposed: its columns are the block's rows.
+        let size = [p.rows, p.cols];
+        dequantize_blocks_transposed(bytes, size, &p.scales, BLOCK, rows, cols, out, stride, 0);
     }
 }
 
 impl ExpertBank {
     /// The experts of the first `cfg.mixer.layers` layers in `files`, every shape checked.
     pub fn open(files: &[PathBuf], cfg: &Qwen4Config) -> Result<Self, LoadError> {
-        let (h, ff, e, layers) = (
-            cfg.mixer.hidden,
-            cfg.expert_ff,
-            cfg.experts,
-            cfg.mixer.layers,
-        );
+        Self::open_layers(files, cfg, 0..cfg.mixer.layers, &|l| {
+            format!("model.language_model.layers.{l}.")
+        })
+    }
+
+    /// The experts of `layers`, layer `l`'s tensors named from `stem(l)` on.
+    pub(crate) fn open_layers(
+        files: &[PathBuf],
+        cfg: &Qwen4Config,
+        layers: Range<usize>,
+        stem: &dyn Fn(usize) -> String,
+    ) -> Result<Self, LoadError> {
+        let (h, ff, e) = (cfg.mixer.hidden, cfg.expert_ff, cfg.experts);
+        let stems: Vec<String> = layers.clone().map(stem).collect();
         let mut maps = Vec::new();
         let mut values: HashMap<String, (usize, usize, Vec<usize>, safetensors::Dtype)> =
             HashMap::new();
         let mut scales: HashMap<String, (Vec<usize>, Vec<f32>)> = HashMap::new();
         for (fi, path) in files.iter().enumerate() {
-            if !path.exists() {
-                return Err(LoadError::NotFetched(path.clone()));
-            }
-            let f = std::fs::File::open(path).map_err(|e| LoadError::Store(e.to_string()))?;
-            // SAFETY: the pinned checkpoint is read-only and verified; nothing writes it while mapped.
-            let map =
-                unsafe { memmap2::Mmap::map(&f) }.map_err(|e| LoadError::Store(e.to_string()))?;
-            let tensors = safetensors::SafeTensors::deserialize(&map)
-                .map_err(|e| LoadError::Store(format!("{}: {e}", path.display())))?;
-            let base = map.as_ptr() as usize;
-            for (name, t) in tensors.tensors() {
-                if !name.starts_with("model.language_model.layers.")
-                    || !name.contains(".mlp.experts.")
-                {
+            let map = MappedFile::open(path)?;
+            for (name, t) in map.tensors()?.tensors() {
+                if !name.contains(".mlp.experts.") || !stems.iter().any(|s| name.starts_with(s)) {
                     continue;
                 }
                 if let Some(stem) = name.strip_suffix("_scale_inv") {
@@ -99,20 +114,21 @@ impl ExpertBank {
                         scales.insert(stem.to_string(), (vec![], vec![]));
                     }
                 } else {
-                    let offset = t.data().as_ptr() as usize - base;
-                    values.insert(name.clone(), (fi, offset, t.shape().to_vec(), t.dtype()));
+                    values.insert(
+                        name.clone(),
+                        (fi, map.offset(&t), t.shape().to_vec(), t.dtype()),
+                    );
                 }
             }
             maps.push(map);
         }
         let mut problems = Vec::new();
-        let mut experts = Vec::with_capacity(layers);
-        for l in 0..layers {
+        let mut experts = Vec::with_capacity(stems.len());
+        for stem in &stems {
             let mut row = Vec::with_capacity(e);
             for x in 0..e {
                 let mut find = |proj: &str, rows: usize, cols: usize| {
-                    let name =
-                        format!("model.language_model.layers.{l}.mlp.experts.{x}.{proj}.weight");
+                    let name = format!("{stem}mlp.experts.{x}.{proj}.weight");
                     let grid = vec![rows.div_ceil(BLOCK[0]), cols.div_ceil(BLOCK[1])];
                     match (values.get(&name), scales.get(&name)) {
                         (Some((file, offset, shape, dtype)), Some((sshape, s)))
@@ -151,122 +167,140 @@ impl ExpertBank {
             problems.truncate(20);
             return Err(LoadError::Mismatch(problems));
         }
-        Ok(Self {
-            paths: files.to_vec(),
+        let packed = CheckpointExperts {
             maps,
+            first: layers.start,
             experts,
             hidden: h,
             ff,
-            cache: Mutex::new((HashMap::new(), VecDeque::new())),
-            // 12.6 MB an expert in F32: 3.2 GB, a token's 8 experts in each of 32 layers.
-            capacity: 256,
-            format: None,
-        })
-    }
-
-    /// The same experts put through `format` (a block floating-point format) as they are read,
-    /// as the card holds them: blocks of 16 consecutive columns of `gate` and `up` (`[hidden,
-    /// ff]`, the card's `[hidden, experts ff]` rows) and of `down` (`[ff, hidden]`) share an
-    /// exponent. The host reference of a model whose experts the card stores so.
-    pub fn rounded(&self, format: Format) -> Result<Self, LoadError> {
-        assert!(
-            matches!(format, Format::Bfp8 | Format::Bfp4 | Format::Bfp2),
-            "{format:?} is not a block format"
-        );
-        let maps = self
-            .paths
-            .iter()
-            .map(|path| {
-                let f = std::fs::File::open(path).map_err(|e| LoadError::Store(e.to_string()))?;
-                // SAFETY: as in `open`.
-                unsafe { memmap2::Mmap::map(&f) }.map_err(|e| LoadError::Store(e.to_string()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self {
-            paths: self.paths.clone(),
-            maps,
-            experts: self.experts.clone(),
-            hidden: self.hidden,
-            ff: self.ff,
-            cache: Mutex::new((HashMap::new(), VecDeque::new())),
-            capacity: self.capacity,
-            format: Some(format),
-        })
-    }
-
-    /// A projection's `[out, in]` FP8 matrix dequantised and transposed to `[in, out]`, the right
-    /// operand of `x @ w`.
-    fn dequantise(&self, p: &Packed) -> Vec<f32> {
-        let bytes = &self.maps[p.file][p.offset..][..p.rows * p.cols];
-        let w = dequantize_blocks(bytes, [p.rows, p.cols], &p.scales, BLOCK);
-        let mut t = vec![0f32; w.len()];
-        for r in 0..p.rows {
-            for c in 0..p.cols {
-                t[c * p.rows + r] = w[r * p.cols + c];
-            }
-        }
-        t
-    }
-
-    /// Expert `expert` of layer `layer`, dequantised.
-    pub fn expert(&self, layer: usize, expert: usize) -> Arc<ExpertWeights> {
-        if let Some(hit) = self.cache.lock().unwrap().0.get(&(layer, expert)) {
-            return hit.clone();
-        }
-        let [g, u, d] = &self.experts[layer][expert];
-        let round = |v: Vec<f32>, cols: usize| match self.format {
-            Some(format) => bfp_round_trip(&v, cols, format),
-            None => v,
         };
-        let weights = Arc::new(ExpertWeights {
-            gate: round(self.dequantise(g), self.ff),
-            up: round(self.dequantise(u), self.ff),
-            down: round(self.dequantise(d), self.hidden),
-        });
-        debug_assert_eq!(weights.down.len(), self.ff * self.hidden);
-        let mut cache = self.cache.lock().unwrap();
-        let (map, order) = &mut *cache;
-        if map.insert((layer, expert), weights.clone()).is_none() {
-            order.push_back((layer, expert));
-            while order.len() > self.capacity {
-                let old = order.pop_front().unwrap();
-                map.remove(&old);
+        // 12.6 MB an expert in F32: 3.2 GB, a token's 8 experts in each of 32 layers.
+        Ok(Self::new(packed, 256))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expert_bank::assert_reads;
+    use crate::fp8::dequantize_blocks;
+    use crate::quant::Format;
+
+    /// A checkpoint of `layers` layers' FP8 experts (every byte value, or every `finite` one, scales
+    /// with low bits set) written to a temporary file, and a bank over it.
+    fn bank(
+        hidden: usize,
+        ff: usize,
+        experts: usize,
+        layers: usize,
+        finite: bool,
+    ) -> (ExpertBank, PathBuf) {
+        let mut cfg = super::super::QWEN4_TOY;
+        (
+            cfg.mixer.hidden,
+            cfg.expert_ff,
+            cfg.experts,
+            cfg.mixer.layers,
+        ) = (hidden, ff, experts, layers);
+        let mut tensors: Vec<(String, safetensors::Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
+        let mut k = 0u32;
+        for l in 0..layers {
+            for x in 0..experts {
+                for (proj, rows, cols) in [
+                    ("gate_proj", ff, hidden),
+                    ("up_proj", ff, hidden),
+                    ("down_proj", hidden, ff),
+                ] {
+                    let name =
+                        format!("model.language_model.layers.{l}.mlp.experts.{x}.{proj}.weight");
+                    let values = (0..rows * cols)
+                        .map(|i| (i as u32 * 31 + k * 7 + i as u32 / 5) as u8)
+                        .map(|b| if finite && b & 0x7f == 0x7f { b ^ 1 } else { b })
+                        .collect();
+                    let grid = [rows.div_ceil(BLOCK[0]), cols.div_ceil(BLOCK[1])];
+                    let scales: Vec<u8> = (0..grid[0] * grid[1])
+                        .flat_map(|i| {
+                            f32::from_bits(0x3b80_0001 + (i as u32 + k) * 0x0001_3579).to_le_bytes()
+                        })
+                        .collect();
+                    tensors.push((
+                        name.clone(),
+                        safetensors::Dtype::F8_E4M3,
+                        vec![rows, cols],
+                        values,
+                    ));
+                    tensors.push((
+                        format!("{name}_scale_inv"),
+                        safetensors::Dtype::F32,
+                        grid.to_vec(),
+                        scales,
+                    ));
+                    k += 1;
+                }
             }
         }
-        weights
-    }
-
-    /// Layer `layer`'s experts as three dense matrices, row-major: `gate` and `up` `[hidden,
-    /// experts ff]` (expert `e`'s columns `e ff..`), `down` `[experts ff, hidden]`. Dequantised
-    /// in parallel, past the cache.
-    pub fn dense(&self, layer: usize) -> [Vec<f32>; 3] {
-        use rayon::prelude::*;
-        let (h, ff) = (self.hidden, self.ff);
-        let e = self.experts[layer].len();
-        let experts: Vec<[Vec<f32>; 3]> = self.experts[layer]
-            .par_iter()
-            .map(|[g, u, d]| [self.dequantise(g), self.dequantise(u), self.dequantise(d)])
+        let views: Vec<(String, safetensors::tensor::TensorView<'_>)> = tensors
+            .iter()
+            .map(|(n, d, s, b)| {
+                (
+                    n.clone(),
+                    safetensors::tensor::TensorView::new(*d, s.clone(), b).unwrap(),
+                )
+            })
             .collect();
-        let mut gate = vec![0f32; h * e * ff];
-        let mut up = vec![0f32; h * e * ff];
-        gate.par_chunks_mut(e * ff)
-            .zip(up.par_chunks_mut(e * ff))
-            .enumerate()
-            .for_each(|(r, (g, u))| {
-                for (x, [eg, eu, _]) in experts.iter().enumerate() {
-                    g[x * ff..][..ff].copy_from_slice(&eg[r * ff..][..ff]);
-                    u[x * ff..][..ff].copy_from_slice(&eu[r * ff..][..ff]);
-                }
-            });
-        let mut down = Vec::with_capacity(e * ff * h);
-        for [_, _, d] in &experts {
-            down.extend_from_slice(d);
-        }
-        [gate, up, down]
+        let path = std::env::temp_dir().join(format!(
+            "qwen4-experts-test-{}-{hidden}-{ff}-{layers}.safetensors",
+            std::process::id()
+        ));
+        safetensors::serialize_to_file(views, None, &path).unwrap();
+        (
+            ExpertBank::open(std::slice::from_ref(&path), &cfg).unwrap(),
+            path,
+        )
     }
 
-    /// Layers held.
-    pub fn layers(&self) -> usize {
-        self.experts.len()
+    /// A bank that rounds gives a layer's dense matrices of the experts it gives one at a time.
+    #[test]
+    fn a_rounding_banks_dense_layer_is_its_rounded_experts() {
+        let (h, ff, e) = (300, 96, 4);
+        let (bank, path) = bank(h, ff, e, 1, true);
+        let rounded = bank.rounded(Format::Bfp4);
+        let [gate, up, down] = rounded.dense(0, 0..e);
+        for x in 0..e {
+            let one = rounded.expert(0, x);
+            for r in 0..h {
+                let at = r * e * ff + x * ff;
+                assert_eq!(
+                    gate[at..][..ff],
+                    one.gate[r * ff..][..ff],
+                    "gate {x}, row {r}"
+                );
+                assert_eq!(up[at..][..ff], one.up[r * ff..][..ff], "up {x}, row {r}");
+            }
+            assert_eq!(down[x * ff * h..][..ff * h], one.down[..], "down {x}");
+        }
+        assert_ne!(gate, bank.dense(0, 0..e)[0], "control: the format rounds");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn the_fused_dense_layer_is_the_per_expert_one_bit_for_bit() {
+        // Ragged blocks both ways (hidden 300 = 2 blocks + 44, ff 96), two layers of 4 experts.
+        let (bank, path) = bank(300, 96, 4, 2, false);
+        // Each expert dequantised whole, then transposed.
+        let by_expert = |matrix: ExpertMatrix| {
+            let (p, bytes) = bank.packed().matrix(matrix);
+            let w = dequantize_blocks(bytes, [p.rows, p.cols], &p.scales, BLOCK);
+            (0..w.len())
+                .map(|i| w[i % p.rows * p.cols + i / p.rows])
+                .collect()
+        };
+        for layer in 0..2 {
+            for range in [0..4, 1..3] {
+                assert_reads(&bank, layer, range, &by_expert);
+            }
+        }
+        drop(bank);
+        let _ = std::fs::remove_file(path);
     }
 }

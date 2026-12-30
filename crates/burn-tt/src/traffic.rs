@@ -1,6 +1,6 @@
 //! How much tensor data has crossed between host and device, process-wide.
 //!
-//! The Phase 9 claim is that a steady-state training step moves almost none;
+//! A steady-state training step is to move almost none;
 //! this is what a gate asserts it with. Counted where `burn-tt` moves tensor
 //! data (uploads and downloads), not at the transport, so it says which tensors
 //! fell back to the host rather than how many bytes of descriptors a kernel
@@ -92,7 +92,12 @@ pub(crate) fn uploaded(rows: usize, cols: usize) {
 }
 
 pub(crate) fn uploaded_width(rows: usize, cols: usize, width: usize) {
-    UP.fetch_add((rows * cols * width) as u64, Ordering::Relaxed);
+    uploaded_bytes(rows, cols, (rows * cols * width) as u64);
+}
+
+/// A `[rows, cols]` tensor uploaded as `bytes` (a packed one's tiles).
+pub(crate) fn uploaded_bytes(rows: usize, cols: usize, bytes: u64) {
+    UP.fetch_add(bytes, Ordering::Relaxed);
     UPLOADS.fetch_add(1, Ordering::Relaxed);
     log(Direction::Up, rows, cols);
 }
@@ -108,8 +113,10 @@ pub(crate) fn downloaded_width(rows: usize, cols: usize, width: usize) {
 }
 
 /// Wall-clock time spent in device calls, by kind: where a training step's
-/// time goes. Measured on the calling thread around each server round trip.
+/// time goes. Measured on the calling thread around each server round trip, from the first call of
+/// this on: call it before the work and after, and take the difference.
 pub fn device_time() -> Vec<(&'static str, u64, std::time::Duration)> {
+    crate::report::start_reporting();
     TIMES
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -122,7 +129,11 @@ static TIMES: std::sync::Mutex<
     std::collections::BTreeMap<&'static str, (u64, std::time::Duration)>,
 > = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// `f`, its time added to `kind`'s in [`device_time`] while `crate::report::reporting`.
 pub(crate) fn timed<R>(kind: &'static str, f: impl FnOnce() -> R) -> R {
+    if !crate::report::reporting() {
+        return f();
+    }
     let t0 = std::time::Instant::now();
     let r = f();
     let d = t0.elapsed();

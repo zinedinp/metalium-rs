@@ -1,4 +1,4 @@
-//! Qwen4-35B-A3B's text model (`qwen4_moe`), the plan in `docs/plans/qwen4-35b-a3b.md`.
+//! Qwen4-35B-A3B's text model (`qwen4_moe`), described in `README.md` here.
 //!
 //! The model is a Qwen3.5-style hybrid with four additions. Its token mixers are the Qwen3.5 ones
 //! ([`crate::qwen35`]): three Gated DeltaNet layers, then one gated softmax attention, repeated.
@@ -8,15 +8,15 @@
 //! - **Hyper-connections.** The residual is four streams of the hidden width
 //!   ([`Qwen4Config::hc_count`]). A block reads a gated mean of the normalised streams, and its
 //!   output is added back to each stream with a per-stream weight in `(0, 2)`.
-//! - **QSA.** The attention layers carry an indexer that selects the top 512 groups of 4 keys. Up
-//!   to 2,051 tokens it selects every causal key, so the attention is exactly dense; longer contexts
-//!   are refused until the indexer is built (Phase 6 of the plan).
+//! - **QSA.** The attention layers carry an indexer that selects the top 512 groups of 4 keys
+//!   ([`qsa`]). Up to 2,051 tokens it selects every causal key, so the attention is exactly dense
+//!   and no selection is computed.
 //! - **PLE.** One layer ([`Qwen4Config::ple_layer`]) adds hashed n-gram embeddings. Their table
 //!   stays on the host SSD (ADR 0007; [`ple`]).
 //!
 //! The reference is `transformers`' `modeling_qwen4_moe.py` at
 //! `08641c5b43aff7e606734299c606e3a62171bc5f`. These are its details the configuration does not
-//! state (`docs/plans/qwen4-35b-a3b.md`, Phase 0):
+//! state:
 //! - Every RMSNorm is zero-centred (`1 + w`, in F32), the stream norms grouped per `hidden`
 //!   features. The exception is the DeltaNet's output norm: plain `w`, gated by `sigmoid(z)`.
 //! - There is no final norm: the hyper-connection mixer's read goes straight to the head.
@@ -26,7 +26,9 @@
 pub mod experts;
 pub mod hyper;
 pub mod model;
+pub mod mtp;
 pub mod ple;
+pub mod qsa;
 
 use crate::qwen35::{GateActivation, Qwen35Config};
 
@@ -83,6 +85,7 @@ pub const QWEN4_35B_A3B: Qwen4Config = Qwen4Config {
         head_dim: 256,
         rotary_dim: 64,
         rope_theta: 10_000_000.0,
+        yarn: None,
         linear_k_heads: 16,
         linear_k_dim: 128,
         linear_v_heads: 32,
@@ -92,10 +95,10 @@ pub const QWEN4_35B_A3B: Qwen4Config = Qwen4Config {
         ff: 0,
         vocab: 248_320,
         layers: 40,
+        model_layers: 40,
         eps: 1e-6,
         tied_head: false,
         output_gate: GateActivation::Sigmoid,
-        yarn: None,
     },
     experts: 256,
     top_k: 8,
@@ -132,6 +135,7 @@ pub const QWEN4_TOY: Qwen4Config = Qwen4Config {
         head_dim: 32,
         rotary_dim: 8,
         rope_theta: 10_000_000.0,
+        yarn: None,
         linear_k_heads: 2,
         linear_k_dim: 32,
         linear_v_heads: 4,
@@ -141,10 +145,10 @@ pub const QWEN4_TOY: Qwen4Config = Qwen4Config {
         ff: 0,
         vocab: 96,
         layers: 4,
+        model_layers: 4,
         eps: 1e-6,
         tied_head: false,
         output_gate: GateActivation::Sigmoid,
-        yarn: None,
     },
     experts: 8,
     top_k: 2,

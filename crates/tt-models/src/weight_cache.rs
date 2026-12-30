@@ -1,10 +1,9 @@
 //! Quantized weights as the bytes they occupy in GDDR.
 //!
-//! The first load packs each matrix on the card and writes each channel's extent here: the
-//! column layout when that is how the weight was stored, the interleaved layout otherwise,
-//! including each slot's alignment tail. Every later start allocates that same layout and
-//! writes the bytes back. The header checksum covers the checkpoint, the precision plan, the
-//! file version and the layout stamp (channel count, column mode, architecture). Each record
+//! The first load packs each matrix and writes its tiles here in tile order, each its slot's bytes
+//! (`burn_tt::storage::BfpTiles`), so a file does not depend on how a card deals tiles over its
+//! channels. Every later start uploads them as they are. The header checksum covers the
+//! checkpoint, the precision plan, the file version and the architecture. Each record
 //! carries its own checksum (hashed on all cores), checked before its bytes reach the card;
 //! the trailer counts the records and hashes their checksums, so a write that stopped early
 //! is refused.
@@ -16,7 +15,7 @@ use std::path::{Path, PathBuf};
 /// File format. Stays 1 until the format is merged; until then a changed format means deleting old caches.
 pub const VERSION: u32 = 1;
 
-const MAGIC: &[u8; 8] = b"TTWCLAY1";
+const MAGIC: &[u8; 8] = b"TTWCLAY2";
 const TRAILER: &[u8; 8] = b"TTWCEND1";
 
 /// What the header checksum is taken over.
@@ -26,7 +25,7 @@ pub struct Identity {
     pub model: String,
     /// The precision plan, one rule a line.
     pub plan: String,
-    /// Channel count, column mode and the architecture the images were packed for.
+    /// The architecture the tiles were packed for.
     pub layout: String,
 }
 
@@ -48,7 +47,7 @@ impl Identity {
     }
 }
 
-/// One record. An [`Record::Image`] is one weight's GDDR extents. [`Record::Values`] is a
+/// One record. An [`Record::Image`] is one weight's packed tiles. [`Record::Values`] is a
 /// parameter the card does not store as BFP (a norm, the convolution, a derived scale), as
 /// its logical floats.
 #[derive(Clone, Debug, PartialEq)]
@@ -57,12 +56,11 @@ pub enum Record {
         name: String,
         /// 8, 4 or 2.
         format: u8,
-        /// 0 interleaved, 1 by column.
-        layout: u8,
         rows: u32,
         cols: u32,
         slot_bytes: u32,
-        channels: Vec<Vec<u8>>,
+        /// `rows / 32 x cols / 32` slots (rounded up), row-major.
+        tiles: Vec<u8>,
     },
     Values {
         name: String,
@@ -85,29 +83,20 @@ impl Record {
             Self::Image {
                 name,
                 format,
-                layout,
                 rows,
                 cols,
                 slot_bytes,
-                channels,
+                tiles,
             } => {
                 if !matches!(format, 2 | 4 | 8) {
                     return Err(format!("{name}: format {format} is not BFP2/4/8"));
                 }
-                if !matches!(layout, 0 | 1) {
-                    return Err(format!("{name}: layout {layout}"));
-                }
                 if *rows == 0 || *cols == 0 || *slot_bytes == 0 || slot_bytes % 64 != 0 {
                     return Err(format!("{name}: empty or unaligned image"));
                 }
-                if channels.is_empty()
-                    || channels.iter().any(|c| c.len() % *slot_bytes as usize != 0)
-                {
-                    return Err(format!("{name}: a channel is not a whole number of slots"));
-                }
-                let n = channels[0].len();
-                if channels.iter().any(|c| c.len() != n) {
-                    return Err(format!("{name}: channels differ in length"));
+                let count = rows.div_ceil(32) as usize * cols.div_ceil(32) as usize;
+                if tiles.len() != count * *slot_bytes as usize {
+                    return Err(format!("{name}: {} bytes for {count} tiles", tiles.len()));
                 }
                 Ok(())
             }
@@ -251,28 +240,19 @@ fn parse(body: &[u8]) -> Result<Record, String> {
     let record = match kind {
         1 => {
             let format = c.u8()?;
-            let layout = c.u8()?;
-            c.take(2)?;
+            c.take(3)?;
             let rows = c.u32()?;
             let cols = c.u32()?;
             let slot_bytes = c.u32()?;
-            let nchan = c.u32()? as usize;
-            if nchan > 1024 {
-                return Err(format!("{name}: {nchan} channels"));
-            }
-            let mut channels = Vec::with_capacity(nchan);
-            for _ in 0..nchan {
-                let len = c.u64()? as usize;
-                channels.push(c.take(len)?.to_vec());
-            }
+            let len = c.u64()? as usize;
+            let tiles = c.take(len)?.to_vec();
             Record::Image {
                 name,
                 format,
-                layout,
                 rows,
                 cols,
                 slot_bytes,
-                channels,
+                tiles,
             }
         }
         2 => {
@@ -287,7 +267,7 @@ fn parse(body: &[u8]) -> Result<Record, String> {
             let values = c
                 .take(n * 4)?
                 .chunks_exact(4)
-                .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
+                .map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]]))
                 .collect();
             Record::Values {
                 name,
@@ -325,12 +305,19 @@ impl<'a> Cursor<'a> {
         Ok(self.take(1)?[0])
     }
 
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        let bytes = self.take(N)?;
+        bytes
+            .try_into()
+            .map_err(|_| format!("weight cache: {} bytes, not {N}", bytes.len()))
+    }
+
     fn u32(&mut self) -> Result<u32, String> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        Ok(u32::from_le_bytes(self.array()?))
     }
 
     fn u64(&mut self) -> Result<u64, String> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        Ok(u64::from_le_bytes(self.array()?))
     }
 }
 
@@ -375,28 +362,23 @@ impl Writer {
         match record {
             Record::Image {
                 format,
-                layout,
                 rows,
                 cols,
                 slot_bytes,
-                channels,
+                tiles,
                 ..
             } => {
-                body.reserve(32 + name.len() + channels.iter().map(|c| c.len() + 8).sum::<usize>());
+                body.reserve(32 + name.len() + tiles.len());
                 body.push(1);
                 body.extend([0, 0, 0]);
                 body.extend(name);
                 body.push(*format);
-                body.push(*layout);
-                body.extend([0, 0]);
+                body.extend([0, 0, 0]);
                 body.extend(rows.to_le_bytes());
                 body.extend(cols.to_le_bytes());
                 body.extend(slot_bytes.to_le_bytes());
-                body.extend((channels.len() as u32).to_le_bytes());
-                for channel in channels {
-                    body.extend((channel.len() as u64).to_le_bytes());
-                    body.extend(channel);
-                }
+                body.extend((tiles.len() as u64).to_le_bytes());
+                body.extend(tiles);
             }
             Record::Values {
                 dtype,
@@ -495,7 +477,7 @@ fn fnv1a64_words(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mut words = bytes.chunks_exact(8);
     for w in &mut words {
-        hash ^= u64::from_le_bytes(w.try_into().unwrap());
+        hash ^= u64::from_le_bytes(std::array::from_fn(|i| w[i]));
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     fnv1a64_continue(hash, words.remainder())
@@ -546,11 +528,10 @@ mod tests {
         Record::Image {
             name: name.into(),
             format: 8,
-            layout: 1,
             rows: 32,
             cols: 64,
             slot_bytes: 64,
-            channels: vec![[1, 2, 3, 4].repeat(16), [9, 8, 7, 6].repeat(16)],
+            tiles: [[1, 2, 3, 4].repeat(16), [9, 8, 7, 6].repeat(16)].concat(),
         }
     }
 

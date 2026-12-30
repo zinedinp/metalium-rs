@@ -1,4 +1,4 @@
-//! `MathMode::{Precise, Approx}` (`hardware-coverage.md` S10): a fast,
+//! `MathMode::{Precise, Approx}` (`isa-coverage.md` S10): a fast,
 //! opt-in approximate mode for the transcendentals.
 //!
 //! Every S3/S4 program in [`super::ops`] is built for a derived bound of a few
@@ -44,9 +44,10 @@
 //! (a `REPLAY` counts its body). `step145_approx_math` prints the table; the
 //! silicon-only `approx_per_tile_saving` in `silicon_perf` measures the time.
 
-use super::kernel::{A_ROW, OUT_ROW};
+use super::kernel::{A_ROW, B_ROW, OUT_ROW};
+use super::op_kind::{ApproxOp, SfpuOp};
 use super::ops::kind_sfpu;
-use super::{Cond, ConfigLReg, Format, LReg, Program};
+use super::{Cond, ConfigLReg, Format, LReg, Program, Scope};
 use crate::code::Code;
 use tensix_isa::isa::generated::defs;
 use tensix_isa::isa::Instruction;
@@ -55,7 +56,7 @@ use tensix_isa::isa::Instruction;
 /// approximate one. `Precise` is the default.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum MathMode {
-    /// The programs of `hardware-coverage.md` S3/S4, held to `EXP_BOUND` and
+    /// The programs of `isa-coverage.md` S3/S4, held to `EXP_BOUND` and
     /// the rest.
     #[default]
     Precise,
@@ -77,14 +78,14 @@ pub mod kind {
     pub const TANH: u32 = 0x1d4;
     /// `0.5 a (1 + erf(a / sqrt 2))`, within [`super::gelu_approx_bound`].
     pub const GELU: u32 = 0x1d5;
-    /// The first and last Approx kind.
-    pub const FIRST: u32 = EXP;
-    pub const LAST: u32 = GELU;
+    /// `a sigmoid(a) b`, [`super::SILU_MUL_APPROX_BOUND`]. No mode picks it (it is not of
+    /// [`super::TWINS`]): the caller of an op whose result is rounded to BF16 names it.
+    pub const SILU_MUL: u32 = 0x1d6;
 }
 
 /// Whether `kind` is one of this module's programs.
-pub const fn is_approx(kind: u32) -> bool {
-    kind >= kind::FIRST && kind <= kind::LAST
+pub fn is_approx(kind: u32) -> bool {
+    matches!(SfpuOp::try_from(kind), Ok(SfpuOp::Approx(_)))
 }
 
 /// `(precise, approx)` for every op with an Approx program.
@@ -282,6 +283,11 @@ pub const RECIP_RANGE_BITS: u32 = 0x7680_0000;
 /// `±inf` give `1` and `0`, a NaN stays one; from `x = -87` the result is `0`.
 pub const SIGMOID_APPROX_BOUND: f64 = 1.13e-4;
 
+/// [`silu_mul_code`]'s derived bound, relative to `x sigmoid(x) y`: the logistic's and the two
+/// products' roundings, `1.13e-4 + 2u (1.2e-7)`. A BF16 result's own rounding is `2^-9 = 1.95e-3`.
+/// Special values are the products': a NaN operand gives one, and so does `-inf` (`-inf * 0`).
+pub const SILU_MUL_APPROX_BOUND: f64 = 1.132e-4;
+
 /// [`tanh_body`]'s derived bound, relative.
 ///
 /// `tanh a = t / (t + 2)`, `t = e^(2a) - 1 = 2^n r g(r) + (2^n - 1)` with
@@ -335,8 +341,8 @@ fn bits(c: f64) -> u32 {
 
 /// A unary program: `L0` in (raw bits), `L7` out (FP32 store, which flushes a
 /// denormal result as the Precise programs' does), the constants in `LReg[11..]`.
-fn unary(c13: Option<u32>, c14: Option<u32>, body: impl Fn(&mut Program)) -> Code {
-    let mut p = Program::new();
+fn unary(scope: Scope, c13: Option<u32>, c14: Option<u32>, body: impl Fn(&mut Program)) -> Code {
+    let mut p = Program::over(scope);
     p.constant(MASK, 0x7fff_ffff);
     p.constant(INFINITY, 0x7f80_0000);
     if let Some(b) = c13 {
@@ -390,11 +396,16 @@ fn exp_body(p: &mut Program, x: LReg, d: LReg, s: [LReg; 5], ends: bool) {
     }
 }
 
-fn exp_code() -> Code {
-    unary(Some(bits(EXP_COEFFS[3])), Some(bits(EXP_COEFFS[2])), |p| {
-        use LReg as R;
-        exp_body(p, R::L0, R::L7, [R::L1, R::L2, R::L3, R::L4, R::L5], true)
-    })
+fn exp_code(scope: Scope) -> Code {
+    unary(
+        scope,
+        Some(bits(EXP_COEFFS[3])),
+        Some(bits(EXP_COEFFS[2])),
+        |p| {
+            use LReg as R;
+            exp_body(p, R::L0, R::L7, [R::L1, R::L2, R::L3, R::L4, R::L5], true)
+        },
+    )
 }
 
 /// `ln x` of `x` (`L0`) into `L7`; `LReg[13]`, `LReg[14]` hold `c4`, `c3`.
@@ -435,8 +446,9 @@ fn log_body(p: &mut Program) {
     p.if_(Cond::LessEq(f, x), |p| p.mov(x, d));
 }
 
-fn log_code() -> Code {
+fn log_code(scope: Scope) -> Code {
     unary(
+        scope,
         Some(bits(LOG_COEFFS[4])),
         Some(bits(LOG_COEFFS[3])),
         log_body,
@@ -463,8 +475,8 @@ fn recip_body(p: &mut Program) {
     });
 }
 
-fn recip_code() -> Code {
-    unary(None, None, recip_body)
+fn recip_code(scope: Scope) -> Code {
+    unary(scope, None, None, recip_body)
 }
 
 /// `1/(1 + e)` or `e/(1 + e)` (by `x`'s sign) into `out`, `e = e^-|z|`
@@ -496,12 +508,33 @@ fn sigmoid_body(p: &mut Program) {
     keep_nan(p, x, R::L3, R::L7);
 }
 
-fn sigmoid_code() -> Code {
+fn sigmoid_code(scope: Scope) -> Code {
     unary(
+        scope,
         Some(bits(EXP_COEFFS[3])),
         Some(bits(EXP_COEFFS[2])),
         sigmoid_body,
     )
+}
+
+/// `x sigmoid(x) y`, the products in `ops::kind_sfpu::SILU_MUL`'s order.
+fn silu_mul_code(scope: Scope) -> Code {
+    use LReg as R;
+    let mut p = Program::over(scope);
+    p.constant(C0, bits(EXP_COEFFS[3]));
+    p.constant(C1, bits(EXP_COEFFS[2]));
+    p.for_each_row_group(64, |p, o| {
+        p.load(R::L0, Format::Fp32, A_ROW + o);
+        p.abs(R::L0, R::L1);
+        p.neg(R::L1, R::L1);
+        let scratch = [R::L3, R::L4, R::L5, R::L6, R::L7];
+        logistic(p, R::L0, R::L1, R::L2, scratch, R::L7);
+        p.mul(R::L0, R::L7, R::L2);
+        p.load(R::L1, Format::Fp32, B_ROW + o);
+        p.mul(R::L2, R::L1, R::L2);
+        p.store(R::L2, Format::Fp32, OUT_ROW + o);
+    });
+    p.finish_code()
 }
 
 /// `tanh x` of `x` (`L0`) into `L7`; `LReg[13]`, `LReg[14]` hold `b3`, `b2`.
@@ -545,8 +578,9 @@ fn tanh_body(p: &mut Program) {
     keep_nan(p, x, magic, d);
 }
 
-fn tanh_code() -> Code {
+fn tanh_code(scope: Scope) -> Code {
     unary(
+        scope,
         Some(bits(EXPM1_COEFFS[3])),
         Some(bits(EXPM1_COEFFS[2])),
         tanh_body,
@@ -578,25 +612,26 @@ fn gelu_body(p: &mut Program) {
     keep_nan(p, x, R::L3, R::L7);
 }
 
-fn gelu_code() -> Code {
+fn gelu_code(scope: Scope) -> Code {
     unary(
+        scope,
         Some(bits(EXP_COEFFS[3])),
         Some(bits(EXP_COEFFS[2])),
         gelu_body,
     )
 }
 
-/// The Approx program for `kind`, if it is one of [`TWINS`]' second column.
-pub fn code(kind: u32) -> Option<Code> {
-    Some(match kind {
-        kind::EXP => exp_code(),
-        kind::LOG => log_code(),
-        kind::RECIP => recip_code(),
-        kind::SIGMOID => sigmoid_code(),
-        kind::TANH => tanh_code(),
-        kind::GELU => gelu_code(),
-        _ => return None,
-    })
+/// `op`'s program.
+pub fn code(op: ApproxOp, scope: Scope) -> Code {
+    match op {
+        ApproxOp::Exp => exp_code(scope),
+        ApproxOp::Log => log_code(scope),
+        ApproxOp::Recip => recip_code(scope),
+        ApproxOp::Sigmoid => sigmoid_code(scope),
+        ApproxOp::Tanh => tanh_code(scope),
+        ApproxOp::Gelu => gelu_code(scope),
+        ApproxOp::SiluMul => silu_mul_code(scope),
+    }
 }
 
 /// How many instructions the math thread executes running `program` over one
@@ -927,6 +962,64 @@ mod tests {
         }
     }
 
+    /// Against f64, with its special values, and in well under half `SILU_MUL`'s instructions.
+    #[test]
+    fn silu_mul_is_within_its_bound_and_shorter() {
+        let mut x = linspace(-86.0, 86.0, 80_000);
+        x.extend(linspace(-1.0, 1.0, 20_000));
+        let y: Vec<f32> = (0..x.len()).map(|i| (i % 37) as f32 * 0.31 - 5.0).collect();
+        let (rows, cols) = (x.len().div_ceil(256), 256);
+        let whole = |v: &[f32]| {
+            let mut v = v.to_vec();
+            v.resize(rows * cols, 1.0);
+            v
+        };
+        let run = |x: &[f32], y: &[f32], rows, cols| {
+            reference(kind::SILU_MUL, 0.0, x, Some(y), rows, cols)
+        };
+        let got = run(&whole(&x), &whole(&y), rows, cols);
+        let mut worst = 0.0f64;
+        for ((&x, &y), &got) in x.iter().zip(&y).zip(&got) {
+            let (x, y) = (f64::from(x), f64::from(y));
+            let want = x / (1.0 + (-x).exp()) * y;
+            if want.abs() > f64::from(f32::MIN_POSITIVE) {
+                worst = worst.max(((f64::from(got) - want) / want).abs());
+            } else {
+                assert!(got.abs() <= f32::MIN_POSITIVE, "{x} {y}: {got}");
+            }
+        }
+        assert!(worst <= SILU_MUL_APPROX_BOUND, "{worst:e}");
+        assert!(worst > SILU_MUL_APPROX_BOUND / 4.0, "{worst:e}");
+
+        let (inf, nan) = (f32::INFINITY, f32::NAN);
+        let xs = [0.0, -0.0, inf, -inf, nan, -nan, 1.0, 1.0, -100.0, 1e-40];
+        let ys = [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, nan, -inf, 3.0, 1.0];
+        let at = |v: &[f32]| {
+            let mut v = v.to_vec();
+            v.resize(32 * 32, 1.0);
+            v
+        };
+        let approx = run(&at(&xs), &at(&ys), 32, 32);
+        let precise = reference(kind_sfpu::SILU_MUL, 0.0, &at(&xs), Some(&at(&ys)), 32, 32);
+        for i in 0..xs.len() {
+            let (a, p) = (approx[i], precise[i]);
+            assert!(
+                a == p || a.is_nan() && p.is_nan(),
+                "{} {}: {a} {p}",
+                xs[i],
+                ys[i]
+            );
+        }
+
+        let count = |kind| {
+            let (_, code) = ops::code_for(kind, [0.0; 2], ops::Broadcast::None).unwrap();
+            instructions_per_tile(&code.expand())
+        };
+        let [precise, approx] = [kind_sfpu::SILU_MUL, kind::SILU_MUL].map(count);
+        println!("silu_mul: {precise} instructions a tile, {approx} within the bound");
+        assert!(2 * approx < precise, "{precise} {approx}");
+    }
+
     #[test]
     fn sigmoid_is_within_its_bound() {
         let mut xs = linspace(-87.0, 87.0, 80_000);
@@ -981,7 +1074,7 @@ mod tests {
         let denorm = f32::from_bits(0x0000_1234);
         let is = |kind: u32, x: f32| run(kind, &[x])[0];
         let bits = |kind: u32, x: f32| is(kind, x).to_bits();
-        for k in kind::FIRST..=kind::LAST {
+        for (_, k) in TWINS {
             for n in nans {
                 assert!(is(k, f32::from_bits(n)).is_nan(), "kind {k:#x}({n:#x})");
             }

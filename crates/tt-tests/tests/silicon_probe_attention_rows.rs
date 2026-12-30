@@ -1,5 +1,5 @@
 //! What a decode step's attention as one op (`Session::attention_rows`) spends its time on, kernel
-//! by kernel: decode-to-bandwidth Phase 1.
+//! by kernel: `docs/guide/attention.md`.
 //!
 //! `cargo xtask silicon --release --device 0 --include-ignored --filter silicon_probe_attention_rows`
 //!
@@ -115,16 +115,20 @@ fn attention_rows_kernel_by_kernel() {
                 .collect();
             let mut op = |s: &mut Card| {
                 s.attention_rows(
-                    &q,
-                    &k,
-                    &v,
-                    &mask,
-                    &items,
-                    tt_kernels::attention::Placement::stacked(items.len(), 1, d),
-                    [1, d, l, d],
-                    0.125,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    &tt_kernels::attention::Rows {
+                        of: tt_kernels::attention::Operands {
+                            q: &q,
+                            k: &k,
+                            v: &v,
+                            mask: &mask,
+                        },
+                        items: &items,
+                        place: tt_kernels::attention::Placement::stacked(items.len(), 1, d),
+                        dims: [1, d, l, d],
+                        scale: 0.125,
+                        how: (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
+                        sinks: None,
+                    },
                     BUDGET,
                 )
                 .unwrap()
@@ -288,7 +292,7 @@ impl Batch32 {
     }
 }
 
-/// A batch-32 decode step's attention (W3, `docs/plans/batched-decode.md`): 32 sequences of 32 heads
+/// A batch-32 decode step's attention (`docs/guide/attention.md`): 32 sequences of 32 heads
 /// of `head_dim` 64, 1,024 items, the queries as RoPE leaves them (sequence `b` on row `b`, head `h`
 /// at column `h d`) and the context where they lay (`Placement`), the keys and values each
 /// sequence's block of a BF16 `[32 x 512, 2048]` cache, as `traced_batched_generation` runs it. At
@@ -318,16 +322,20 @@ fn attention_rows_batched() {
             let kv_mb = (all.len() * 2 * l * d * 2) as f64 / 1e6;
             let op = |s: &mut Card, items: &[Item]| {
                 s.attention_rows(
-                    &q,
-                    &k,
-                    &v,
-                    &mask,
-                    items,
-                    place,
-                    [1, d, l, d],
-                    0.125,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    &tt_kernels::attention::Rows {
+                        of: tt_kernels::attention::Operands {
+                            q: &q,
+                            k: &k,
+                            v: &v,
+                            mask: &mask,
+                        },
+                        items,
+                        place,
+                        dims: [1, d, l, d],
+                        scale: 0.125,
+                        how: (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
+                        sinks: None,
+                    },
                     BUDGET,
                 )
                 .unwrap()
@@ -392,7 +400,7 @@ fn attention_rows_batched() {
     }
 }
 
-/// A2's bound (`docs/plans/batched-decode.md`, P1): how much of the batched op a unit could save by
+/// The bound of reading ahead (`docs/guide/attention.md`): how much of the batched op a unit could save by
 /// reading its next job's keys and values while its current job's kernels run. For batch 32's and
 /// batch 8's items (1,024 and 256) at each length (`TT_ATTENTION_LENGTHS`, default `256,512`):
 /// - the whole op;
@@ -408,7 +416,7 @@ fn attention_rows_batched() {
 /// variant in the profile mode's pipeline detail (`tt_tests::pipeline_meter`), its units ranked
 /// by their reads' issue time against their grid position and channels.
 ///
-/// Attention's read rate (`docs/plans/batched-decode.md`, P1): each variant also reports the
+/// Attention's read rate (`docs/guide/attention.md`): each variant also reports the
 /// bytes its capture's records read (slots, the mask's runs and the query rows), and the whole op
 /// and the reads alone run again without the mask's reads (`probe_skip_mask`), which bounds what
 /// reading the mask once a job costs. `TT_IN_FLIGHT_CAP` (B's own cap) is swept by process;
@@ -455,16 +463,20 @@ fn attention_rows_read_ahead_bound() {
             let mask = s.upload_bits(&later, 1, l, Elem::Bool).unwrap();
             let op = |s: &mut Card, items: &[Item]| {
                 s.attention_rows(
-                    &q,
-                    &k,
-                    &v,
-                    &mask,
-                    items,
-                    place,
-                    [1, d, l, d],
-                    0.125,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    &tt_kernels::attention::Rows {
+                        of: tt_kernels::attention::Operands {
+                            q: &q,
+                            k: &k,
+                            v: &v,
+                            mask: &mask,
+                        },
+                        items,
+                        place,
+                        dims: [1, d, l, d],
+                        scale: 0.125,
+                        how: (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
+                        sinks: None,
+                    },
                     BUDGET,
                 )
                 .unwrap()
@@ -642,16 +654,20 @@ fn attention_rows_split_in_half() {
                 let us = fits.then(|| {
                     let (us, out) = op_us(s, |s| {
                         s.attention_rows(
-                            &q,
-                            &k,
-                            &v,
-                            &mask,
-                            items,
-                            tt_kernels::attention::Placement::stacked(items.len(), 1, d),
-                            [1, d, len, d],
-                            0.125,
-                            SrcRoute::Tf32FromFp32,
-                            Fidelity::HiFi4,
+                            &tt_kernels::attention::Rows {
+                                of: tt_kernels::attention::Operands {
+                                    q: &q,
+                                    k: &k,
+                                    v: &v,
+                                    mask: &mask,
+                                },
+                                items,
+                                place: tt_kernels::attention::Placement::stacked(items.len(), 1, d),
+                                dims: [1, d, len, d],
+                                scale: 0.125,
+                                how: (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
+                                sinks: None,
+                            },
                             BUDGET,
                         )
                         .unwrap()

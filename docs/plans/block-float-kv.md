@@ -2,7 +2,7 @@
 
 ## The format
 
-A block-float tile is a 16-byte header, 64 exponent bytes (one a face-row: 16 datums), then the datums
+A block-float tile is 64 exponent bytes (one a face-row: 16 datums), then the datums
 face-row by face-row (16 bytes a face-row at BFP8, 8 at BFP4). **A row of a tile is two face-rows and their two
 exponents, independent of every other row**: a position's keys encoded alone are the bytes the whole cache's
 encoding holds for that row. So a cache write can move encoded rows, never re-encoding a tile, and the cache's
@@ -18,4 +18,7 @@ and the logits differ from the BF16 cache's.
 
 ## Not done
 
-Flash attention, BFP2, per-layer formats.
+BFP2, per-layer formats.
+
+`burn_tt::attention_online` reads a block-float cache where it lies, as the step's one-op attention does.
+`WeightOptions::online_attention` runs it for every chunk of whole tile rows, so a chunk holds no scores in GDDR.

@@ -1,5 +1,5 @@
 //! A batched matmul whose products are not whole tile rows, over blocks that are not either
-//! (`docs/completed-plans/attention-jobs.md`, P1 and P2).
+//! (`docs/guide/attention.md`).
 //!
 //! `Session::matmul_dram_batched` refused a batch whose `m` was not whole tiles, and burn-tt then
 //! ran attention's products one head at a time (two element repacks and a matmul a head, then a row
@@ -153,7 +153,7 @@ fn check<T: tt_device::Transport>(
             .upload(&block(b.data, b.dims[1], bb.at, eb, bb.transposed), k, n)
             .unwrap();
         let want = s
-            .matmul_dram(&pa, false, &pb, false, ROUTE, Fidelity::HiFi4, BUDGET)
+            .matmul_dram(&pa, &pb, (ROUTE, Fidelity::HiFi4), BUDGET)
             .unwrap();
         let want = s.download(&want).unwrap();
         assert_bits(
@@ -305,7 +305,7 @@ fn shared_blocks_and_a_transposed_k_side() {
     });
 }
 
-/// Padding off `K` is used as it is (`docs/completed-plans/decode-attention.md` A1): a decode step's `Q`
+/// Padding off `K` is used as it is (`docs/guide/matmul.md`): a decode step's `Q`
 /// (`[heads m, d]`, `d` whole tiles) whose padding rows hold a bias (`x + b` with `b` a row: the
 /// padding rows are `b`), against `K^T` blocks, queues the same ops as the clean `Q` -- no fill
 /// before the product -- and every product stays bit for bit its block computed alone. With `K`
@@ -358,7 +358,7 @@ fn padding_off_k_is_used_as_it_is() {
                     .upload(&block(&kv, dk, [h * t, 0], [t, dk], true), dk, t)
                     .unwrap();
                 let want = s
-                    .matmul_dram(&pa, false, &pb, false, ROUTE, Fidelity::HiFi4, BUDGET)
+                    .matmul_dram(&pa, &pb, (ROUTE, Fidelity::HiFi4), BUDGET)
                     .unwrap();
                 let want = s.download(&want).unwrap();
                 assert_bits(

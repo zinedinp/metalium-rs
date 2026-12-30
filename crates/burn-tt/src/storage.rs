@@ -19,6 +19,7 @@ use burn_backend::{DType, TensorMetadata};
 use burn_tensor::{Tensor, TensorPrimitive};
 use std::sync::Arc;
 pub use tt_kernels::bfp::BfpFormat;
+pub use tt_kernels::source::{RowSource, Rows};
 
 /// Physical precision, independent of logical dtype. Higher values have higher
 /// precision; mixed arithmetic promotes using this ordering.
@@ -42,6 +43,40 @@ impl StorageFormat {
     }
 }
 impl TtTensor {
+    /// The whole of the card's buffer `id`, `[rows, cols]` in `format`.
+    fn stored_ref(
+        id: crate::BufferId,
+        [rows, cols]: [usize; 2],
+        storage: StorageFormat,
+        device: crate::TtDevice,
+    ) -> DramRef {
+        DramRef {
+            buffer: Arc::new(Buffer {
+                id,
+                device,
+                rows,
+                cols,
+                parent: None,
+                storage,
+                plain: Default::default(),
+            }),
+            transposed: false,
+            generation: 0,
+        }
+    }
+
+    /// The logical F32 tensor of `shape` the card's buffer `id`, `dims` in `format`, holds.
+    pub(crate) fn held_as(
+        id: crate::BufferId,
+        dims: [usize; 2],
+        format: StorageFormat,
+        shape: burn_backend::Shape,
+        device: crate::TtDevice,
+    ) -> Self {
+        let dram = Self::stored_ref(id, dims, format, device);
+        Self::on_device(dram, shape, DType::F32, device)
+    }
+
     pub fn storage_format(&self) -> StorageFormat {
         self.physical_storage()
     }
@@ -51,14 +86,13 @@ impl TtTensor {
         self.stored_as(format, false)
     }
 
-    /// [`Self::with_storage`] for a tensor written by rows (a block-float KV cache,
-    /// `docs/plans/block-float-kv.md`): interleaved, as a row scatter takes it, rather than laid
-    /// by column as a stored weight is (`Session::store_bfp`).
+    /// [`Self::with_storage`] for a tensor written by rows (a block-float KV cache): interleaved,
+    /// as a row scatter takes it, rather than laid by column as a stored weight is.
     pub fn with_row_storage(self, format: StorageFormat) -> Self {
         self.stored_as(format, true)
     }
 
-    fn stored_as(self, format: StorageFormat, rows: bool) -> Self {
+    fn stored_as(self, format: StorageFormat, by_rows: bool) -> Self {
         let _op = crate::report::enter("with_storage", true);
         if self.dtype() == DType::BF16 {
             return self.bf16_with_storage(format);
@@ -69,6 +103,31 @@ impl TtTensor {
             crate::server::mesh_execution(self.device).is_none(),
             "BFP mesh storage is not supported"
         );
+        // Values still only on the host are packed there and uploaded packed (`Session::upload_bfp`,
+        // the card's packer bit for bit): no F32 copy crosses PCIe or lands in GDDR.
+        if let Some(packed) = format.packed().filter(|_| !by_rows) {
+            if let Some((data, [rows, cols])) = self.host_only_f32() {
+                let id = match self.deal() {
+                    // Dealt by expert as it goes up (`crate::tp::place_experts`).
+                    Some((dim, experts)) => crate::server::store_experts(
+                        self.device,
+                        data,
+                        [rows, cols],
+                        dim,
+                        experts,
+                        Some(packed),
+                    ),
+                    None => crate::server::upload_bfp(self.device, data, rows, cols, packed),
+                };
+                let shape = self.shape();
+                return Self::on_device(
+                    Self::stored_ref(id, [rows, cols], format, self.device),
+                    shape,
+                    DType::F32,
+                    self.device,
+                );
+            }
+        }
         let input = if self.storage_format() != StorageFormat::F32 && format != StorageFormat::F32 {
             self.with_storage(StorageFormat::F32)
         } else {
@@ -99,7 +158,7 @@ impl TtTensor {
                 format == StorageFormat::Bf16,
             )
         } else {
-            crate::server::cast_bfp(input.device, src.buffer.id, dims, format.packed(), rows)
+            crate::server::cast_bfp(input.device, src.buffer.id, dims, format.packed(), by_rows)
         };
         let dram = DramRef {
             buffer: Arc::new(Buffer {
@@ -159,16 +218,51 @@ pub trait StorageBackend: burn_backend::Backend {
         format: StorageFormat,
     ) -> Self::FloatTensorPrimitive;
     fn storage_format(tensor: &Self::FloatTensorPrimitive) -> StorageFormat;
-    /// [`StorageBackend::with_storage`] for a tensor written by rows (a block-float KV cache):
-    /// laid out as a row scatter takes it. By default the same as `with_storage`.
+    /// [`StorageBackend::with_storage`] for a tensor written by rows (a block-float KV cache): laid
+    /// out as a row scatter takes it. By default the same as `with_storage`.
     fn with_row_storage(
         tensor: Self::FloatTensorPrimitive,
         format: StorageFormat,
     ) -> Self::FloatTensorPrimitive {
         Self::with_storage(tensor, format)
     }
+    /// The F32 matrix `source` gives, stored as `format`: what its values uploaded and then
+    /// [`StorageBackend::with_storage`] make, bit for bit. To a block format on one card it goes with no copy of the
+    /// matrix on the host, decoded on the card's own thread.
+    fn from_source(
+        source: Arc<dyn RowSource>,
+        format: StorageFormat,
+        device: &Self::Device,
+    ) -> Self::FloatTensorPrimitive {
+        let data = burn_backend::TensorData::new(source.values(), source.shape());
+        Self::with_storage(Self::float_from_data(data, device), format)
+    }
 }
 impl StorageBackend for TtBackend {
+    fn from_source(
+        source: Arc<dyn RowSource>,
+        format: StorageFormat,
+        device: &crate::TtDevice,
+    ) -> TtTensor {
+        let shape = source.shape();
+        let [rows, cols] = shape;
+        match format.packed() {
+            Some(packed) if rows * cols > 0 && crate::server::supports_dram(*device) => {
+                assert!(
+                    !crate::server::on_a_mesh(*device),
+                    "BFP mesh storage is not supported"
+                );
+                let id = crate::server::upload_bfp_source(*device, source, packed);
+                let dram = TtTensor::stored_ref(id, shape, format, *device);
+                TtTensor::on_device(dram, shape.into(), DType::F32, *device)
+            }
+            _ => {
+                let data = burn_backend::TensorData::new(source.values(), shape);
+                <Self as burn_backend::ops::FloatTensorOps<Self>>::float_from_data(data, device)
+                    .with_storage(format)
+            }
+        }
+    }
     fn with_storage(t: TtTensor, f: StorageFormat) -> TtTensor {
         t.with_storage(f)
     }
@@ -221,6 +315,14 @@ impl StorageBackend for burn_fusion::Fusion<TtBackend> {
     fn storage_format(t: &Self::FloatTensorPrimitive) -> StorageFormat {
         crate::fusion::resolve_float_tensor(t).storage_format()
     }
+    fn from_source(
+        source: Arc<dyn RowSource>,
+        format: StorageFormat,
+        device: &Self::Device,
+    ) -> Self::FloatTensorPrimitive {
+        let native = <TtBackend as StorageBackend>::from_source(source, format, device);
+        crate::fusion::register_float_tensor(native)
+    }
 }
 
 /// A fused tensor cast by `cast`. Resolving executes pending work before the cast. Register a new
@@ -249,6 +351,68 @@ fn fusion_stored(
     )
 }
 
+/// A matrix stored block-float, as its packed tiles in tile order: what a weight cache on disk keeps
+/// ([`bfp_tiles`], [`tensor_from_bfp_tiles`]). The same bytes whatever layout the card holds it in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BfpTiles {
+    pub rows: usize,
+    pub cols: usize,
+    pub format: BfpFormat,
+    pub tiles: Vec<u8>,
+}
+
+/// The packed tiles of `tensor` where it is a matrix stored block-float, `Ok(None)` where not.
+#[cfg(feature = "fusion")]
+pub fn bfp_tiles<const D: usize>(
+    tensor: &Tensor<crate::Tt, D>,
+) -> Result<Option<BfpTiles>, crate::TtError> {
+    let TensorPrimitive::Float(t) = tensor.clone().into_primitive() else {
+        return Ok(None);
+    };
+    let native = crate::fusion::resolve_float_tensor(&t);
+    let Some(format) = native.storage_format().packed() else {
+        return Ok(None);
+    };
+    let (rows, cols) = {
+        let b = &native.to_dram().buffer;
+        (b.rows, b.cols)
+    };
+    let mut got = crate::rows_to_host(&[vec![crate::TileRows::all(&native)?]])?;
+    Ok(Some(BfpTiles {
+        rows,
+        cols,
+        format,
+        tiles: got.pop().unwrap_or_default(),
+    }))
+}
+
+/// `image` as a logical F32 matrix on `device`, stored as it was.
+#[cfg(feature = "fusion")]
+pub fn tensor_from_bfp_tiles(device: &crate::TtDevice, image: BfpTiles) -> Tensor<crate::Tt, 2> {
+    let dims = [image.rows, image.cols];
+    let storage = match image.format {
+        BfpFormat::Bfp8 => StorageFormat::Bfp8,
+        BfpFormat::Bfp4 => StorageFormat::Bfp4,
+        BfpFormat::Bfp2 => StorageFormat::Bfp2,
+    };
+    let (id, dims) = crate::server::upload_bfp_tiles(*device, dims, image.format, image.tiles);
+    let native = TtTensor::held_as(id, dims, storage, dims.into(), *device);
+    Tensor::from_primitive(TensorPrimitive::Float(
+        crate::fusion::register_float_tensor(native),
+    ))
+}
+
+/// The F32 matrix `source` gives, on `device` in `format` ([`StorageBackend::from_source`]).
+pub fn from_source<B: StorageBackend>(
+    source: Arc<dyn RowSource>,
+    format: StorageFormat,
+    device: &B::Device,
+) -> Tensor<B, 2> {
+    Tensor::from_primitive(TensorPrimitive::Float(B::from_source(
+        source, format, device,
+    )))
+}
+
 /// Import this trait for `Tensor::with_storage` and `storage_format`.
 pub trait TensorStorageExt: Sized {
     fn with_storage(self, format: StorageFormat) -> Self;
@@ -275,144 +439,6 @@ impl<B: StorageBackend, const D: usize> TensorStorageExt for Tensor<B, D> {
         };
         B::storage_format(&t)
     }
-}
-
-/// A stored BFP weight's GDDR image, in the shape a cache file records.
-#[derive(Clone, Debug)]
-pub struct WeightImageParts {
-    pub rows: u32,
-    pub cols: u32,
-    /// 8, 4 or 2.
-    pub format: u8,
-    /// 0 interleaved, 1 by column.
-    pub layout: u8,
-    pub slot_bytes: u32,
-    pub channels: Vec<Vec<u8>>,
-}
-
-/// [`bfp_image`] as [`WeightImageParts`], `Ok(None)` when `tensor` is not stored BFP.
-pub fn bfp_image_parts<const D: usize>(
-    tensor: &Tensor<crate::Tt, D>,
-) -> Result<Option<WeightImageParts>, crate::TtError> {
-    let Some(image) = bfp_image(tensor)? else {
-        return Ok(None);
-    };
-    Ok(Some(WeightImageParts {
-        rows: image.rows as u32,
-        cols: image.cols as u32,
-        format: match image.format {
-            tt_kernels::bfp::BfpFormat::Bfp8 => 8,
-            tt_kernels::bfp::BfpFormat::Bfp4 => 4,
-            tt_kernels::bfp::BfpFormat::Bfp2 => 2,
-        },
-        layout: match image.layout {
-            tt_kernels::tensor::Layout::ByColumn => 1,
-            tt_kernels::tensor::Layout::Interleaved => 0,
-        },
-        slot_bytes: image.format.slot_bytes() as u32,
-        channels: image.channels,
-    }))
-}
-
-/// The GDDR image of a stored BFP weight, `Ok(None)` when `tensor` is not one.
-/// A fused tensor is resolved first, so the image is what the card holds.
-pub fn bfp_image<const D: usize>(
-    tensor: &Tensor<crate::Tt, D>,
-) -> Result<Option<tt_kernels::bfp::BfpImage>, crate::TtError> {
-    let TensorPrimitive::Float(tensor) = tensor.clone().into_primitive() else {
-        return Ok(None);
-    };
-    native_of(&tensor).bfp_image()
-}
-
-/// [`tensor_from_bfp_image`] from the fields a weight-cache record stores.
-pub fn tensor_from_bfp_parts(
-    device: &crate::TtDevice,
-    rows: usize,
-    cols: usize,
-    format: u8,
-    layout: u8,
-    slot_bytes: u32,
-    channels: Vec<Vec<u8>>,
-) -> Result<Tensor<crate::Tt, 2>, crate::TtError> {
-    let format = match format {
-        8 => tt_kernels::bfp::BfpFormat::Bfp8,
-        4 => tt_kernels::bfp::BfpFormat::Bfp4,
-        2 => tt_kernels::bfp::BfpFormat::Bfp2,
-        _ => {
-            return Err(crate::TtError::Device(format!(
-                "weight format {format} is not BFP2/4/8"
-            )))
-        }
-    };
-    if format.slot_bytes() != slot_bytes as u64 {
-        return Err(crate::TtError::Device(format!(
-            "slot {slot_bytes} is not {}",
-            format.slot_bytes()
-        )));
-    }
-    let layout = match layout {
-        0 => tt_kernels::tensor::Layout::Interleaved,
-        1 => tt_kernels::tensor::Layout::ByColumn,
-        _ => return Err(crate::TtError::Device(format!("weight layout {layout}"))),
-    };
-    tensor_from_bfp_image(
-        device,
-        tt_kernels::bfp::BfpImage {
-            rows,
-            cols,
-            format,
-            layout,
-            channels,
-        },
-    )
-}
-
-/// `image` as a logical F32 matrix on `device`, in `image`'s layout.
-pub fn tensor_from_bfp_image(
-    device: &crate::TtDevice,
-    image: tt_kernels::bfp::BfpImage,
-) -> Result<Tensor<crate::Tt, 2>, crate::TtError> {
-    let native = crate::TtTensor::from_bfp_image(*device, image)?;
-    Ok(Tensor::from_primitive(TensorPrimitive::Float(fuse(native))))
-}
-
-#[cfg(not(feature = "fusion"))]
-fn native_of(tensor: &crate::TtTensor) -> crate::TtTensor {
-    tensor.clone()
-}
-
-#[cfg(feature = "fusion")]
-fn native_of(
-    tensor: &burn_fusion::FusionTensor<crate::fusion::TtFusionRuntime>,
-) -> crate::TtTensor {
-    crate::fusion::resolve_float_tensor(tensor)
-}
-
-#[cfg(not(feature = "fusion"))]
-fn fuse(tensor: crate::TtTensor) -> crate::TtTensor {
-    tensor
-}
-
-#[cfg(feature = "fusion")]
-fn fuse(tensor: crate::TtTensor) -> burn_fusion::FusionTensor<crate::fusion::TtFusionRuntime> {
-    use burn_tensor::TensorMetadata;
-    let device = tensor.device;
-    let shape = tensor.shape();
-    let dtype = tensor.dtype();
-    let client = burn_fusion::get_client::<crate::TtBackend>(&device);
-    let id = client.register_tensor_handle(crate::TtHandle::Tensor(tensor));
-    burn_fusion::Client::change_client_float::<crate::TtBackend>(
-        burn_ir::TensorIr {
-            id,
-            shape,
-            dtype,
-            status: burn_ir::TensorStatus::ReadWrite,
-        },
-        client.clone(),
-        client,
-        burn_fusion::stream::StreamId::current(),
-    )
 }
 
 /// A shared model can name storage boundaries without requiring every backend

@@ -1,4 +1,5 @@
 //! Resident block-float conversion, physical allocation and replay lifetimes.
+use tt_kernels::tensor::Operand;
 use tt_kernels::{
     bfp::BfpFormat,
     session::{Session, TileChoice},
@@ -61,12 +62,12 @@ fn bfp_product(
     let (db, owned_b) = operand(s, b, b_transposed);
     let out = s
         .matmul_dram(
-            &da,
-            a_transposed,
-            &db,
-            b_transposed,
-            tt_kernels::matmul::SrcRoute::Tf32FromFp32,
-            tt_kernels::matmul::Fidelity::HiFi4,
+            Operand::new(&da, a_transposed),
+            Operand::new(&db, b_transposed),
+            (
+                tt_kernels::matmul::SrcRoute::Tf32FromFp32,
+                tt_kernels::matmul::Fidelity::HiFi4,
+            ),
             1 << 40,
         )
         .unwrap();
@@ -217,6 +218,71 @@ fn resident_formats_match_physical_and_decoded_oracles() {
     });
 }
 
+/// The three threads of a run start a few cycles apart, and the unpacker loads the first tile while
+/// the math thread may not have begun: what it does to `Dst` on starting must not touch the tile.
+/// Seen in SmolLM2-1.7B's weights, the first tile of a unit's runs (run `1798166868`).
+#[test]
+fn a_math_thread_that_starts_late_loses_no_datum() {
+    with_session(|s| {
+        let (rows, cols) = (64, 96);
+        let values: Vec<_> = (0..rows * cols)
+            .map(|i| (i as f32 % 73.0 + 1.0) / 8.0)
+            .collect();
+        let input = s.upload(&values, rows, cols).unwrap();
+        for format in [BfpFormat::Bfp8, BfpFormat::Bfp4, BfpFormat::Bfp2] {
+            let (raw, decoded) = expected(&values, rows, cols, format);
+            for nops in [0, 100, 400, 1000, 2000, 4000, 7000] {
+                tt_kernels::matmul::probe_late_math(nops, false);
+                let packed = s.bfp_from_f32(&input, format).unwrap();
+                let got = s.download_bfp(&packed).unwrap();
+                tt_kernels::matmul::probe_late_math(0, false);
+                let got_raw = s.download_bfp_raw(&packed).unwrap();
+                for (tile, (got, want)) in got_raw.iter().zip(&raw).enumerate() {
+                    let off = (16..want.len()).filter(|&i| got[i] != want[i]).count();
+                    assert_eq!(off, 0, "{format:?}, {nops} late, tile {tile}: bytes wrong");
+                }
+                for (i, (&got, &want)) in got.iter().zip(&decoded).enumerate() {
+                    assert_eq!(got.to_bits(), want, "{format:?}, {nops} late, datum {i}");
+                }
+                s.free_bfp(packed).unwrap();
+            }
+        }
+        s.free(input).unwrap();
+    });
+}
+
+/// The control of [`a_math_thread_that_starts_late_loses_no_datum`]: with the clear of `Dst` back at
+/// the start of the math role, a role late enough erases what was unpacked, and only that: a wrong
+/// datum is a zero. It prints how late that is, in instructions.
+#[test]
+fn a_late_clear_erases_what_was_unpacked() {
+    with_session(|s| {
+        let (rows, cols) = (64, 96);
+        let values = vec![1.0f32; rows * cols];
+        let input = s.upload(&values, rows, cols).unwrap();
+        let mut worst = 0;
+        // On the card the unpacker first waits for its tiles' reads from GDDR, which the simulator
+        // answers at once, so a math role races it only when it is later still.
+        let late = (0..100).step_by(10).chain((100..1000).step_by(50));
+        for nops in late.chain((1000..=7000).step_by(250)) {
+            tt_kernels::matmul::probe_late_math(nops, true);
+            let packed = s.bfp_from_f32(&input, BfpFormat::Bfp8).unwrap();
+            tt_kernels::matmul::probe_late_math(0, false);
+            let got = s.download_bfp(&packed).unwrap();
+            s.free_bfp(packed).unwrap();
+            assert!(got.iter().all(|&x| x == 0.0 || x == 1.0), "{nops} late");
+            let erased = got.iter().filter(|&&x| x == 0.0).count();
+            println!(
+                "{nops} instructions late: {erased} of {} datums erased",
+                got.len()
+            );
+            worst = worst.max(erased);
+        }
+        assert!(worst > 0, "the clear never raced the unpack");
+        s.free(input).unwrap();
+    });
+}
+
 #[test]
 fn conversion_replays_changed_input_and_defers_packed_frees() {
     with_session(|s| {
@@ -346,8 +412,9 @@ fn special_groups_and_physical_mutants_follow_measured_conversion() {
         let input = s.upload(&values, 32, 32).unwrap();
         for format in [BfpFormat::Bfp8, BfpFormat::Bfp4, BfpFormat::Bfp2] {
             let packed = s.bfp_from_f32(&input, format).unwrap();
-            let mut original = s.download_bfp_raw(&packed).unwrap().remove(0);
-            original.resize(format.slot_bytes() as usize, 0);
+            let original = s.download_bfp_raw(&packed).unwrap().remove(0);
+            let header = format.tile_image().header_bytes();
+            assert_eq!(original.len() - header, format.slot_bytes() as usize);
             let window = s
                 .device()
                 .alloc_window(tt_device::tlb::WindowKind::FourGib)
@@ -357,7 +424,7 @@ fn special_groups_and_physical_mutants_follow_measured_conversion() {
                 .iter_mut()
                 .for_each(|e| *e = e.wrapping_add(1));
             s.device()
-                .dram_write(&window, packed.slot(0), &wrong)
+                .dram_write(&window, packed.slot(0), &wrong[header..])
                 .unwrap();
             assert_ne!(
                 s.download_bfp(&packed).unwrap(),
@@ -384,7 +451,7 @@ fn special_groups_and_physical_mutants_follow_measured_conversion() {
                 }
             }
             s.device()
-                .dram_write(&window, packed.slot(0), &wrong)
+                .dram_write(&window, packed.slot(0), &wrong[header..])
                 .unwrap();
             assert_ne!(
                 s.download_bfp(&packed).unwrap(),
@@ -655,5 +722,58 @@ fn conversion_sweeps_significand_ties_clamping_and_exponent_boundaries() {
             }
             s.free(input).unwrap();
         }
+    });
+}
+
+/// A trace reads what `burn_tt::overwrite` puts in its weight's buffer, bit for bit as a product of a
+/// tensor made with those values, and the first values again once they are put back.
+#[test]
+fn a_trace_reads_the_weight_written_over_its_own() {
+    use burn::tensor::{Tensor, TensorData, TensorPrimitive};
+    use burn_tt::storage::{from_source, Rows, StorageFormat};
+    use burn_tt::{InputPayload, OutputPayload, TracedInference, TtBackend, TtTensor};
+    let native = |t: &Tensor<TtBackend, 2>| -> TtTensor {
+        match t.clone().into_primitive() {
+            TensorPrimitive::Float(t) => t,
+            _ => unreachable!("a float tensor"),
+        }
+    };
+    tt_tests::burn_device::with_device(Default::default(), |d| {
+        let values = |seed: usize, n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| ((i * seed + 7) % 31) as f32 / 16.0 - 0.9)
+                .collect()
+        };
+        let weight = |seed: usize, format| {
+            let rows = Rows::new(values(seed, 64 * 96), [64, 96]);
+            from_source::<TtBackend>(std::sync::Arc::new(rows), format, &d)
+        };
+        let x =
+            Tensor::<TtBackend, 2>::from_data(TensorData::new(values(5, 32 * 64), [32, 64]), &d);
+        native(&x).ensure_resident();
+        let held = weight(11, StorageFormat::Bfp8);
+        let product = |w: &Tensor<TtBackend, 2>| x.clone().matmul(w.clone());
+        let fresh = |w: &Tensor<TtBackend, 2>| product(w).into_data().to_vec::<f32>().unwrap();
+        let (first, second) = (fresh(&held), fresh(&weight(13, StorageFormat::Bfp8)));
+        assert_ne!(first, second);
+        let (trace, _) =
+            TracedInference::capture(&[&native(&x)], || vec![native(&product(&held))]).unwrap();
+        let run = || match &trace
+            .run(vec![InputPayload::F32(values(5, 32 * 64))])
+            .unwrap()[..]
+        {
+            [OutputPayload::F32(y)] => y.clone(),
+            _ => panic!("one F32 output"),
+        };
+        assert_eq!(run(), first);
+        for (seed, want) in [(13, &second), (11, &first)] {
+            burn_tt::overwrite(&native(&held), &native(&weight(seed, StorageFormat::Bfp8)))
+                .unwrap();
+            assert_eq!(&run(), want, "{seed}");
+        }
+        // Another format's slots are not the trace's.
+        let other = native(&weight(13, StorageFormat::Bfp4));
+        assert!(burn_tt::overwrite(&native(&held), &other).is_err());
+        assert_eq!(run(), first);
     });
 }

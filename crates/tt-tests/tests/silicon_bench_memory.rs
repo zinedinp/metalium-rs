@@ -120,13 +120,22 @@ fn bench_writes(what: &str) -> bool {
 /// The gate tile's mover, traced, with each channel's first MiB at [`BASE`]
 /// holding a known pattern.
 fn one_tile(d: &mut Dev<'static>, f: impl FnOnce(&mut One<'_>)) {
+    one_tile_on(d, bench_mover(), f);
+}
+
+/// [`one_tile`] with `mover`'s image given.
+fn one_tile_on(
+    d: &mut Dev<'static>,
+    mover: (dm::Mover, &'static [u8]),
+    f: impl FnOnce(&mut One<'_>),
+) {
     let w = d.alloc_window(WindowKind::TwoMib).unwrap();
     let w4 = d.alloc_window(WindowKind::FourGib).unwrap();
     let dram = d.dram_grid(&w).unwrap();
     let t = tensix_tile();
     let c = Conditions::measure(d, device_index(), t);
     c.print();
-    let (mover, image) = bench_mover();
+    let (mover, image) = mover;
     println!("MEASURE mover: {:?}", mover.core);
     let m = DataMover::start_on(d, &w, t, &dram, mover, image).unwrap();
     let write_noc = match std::env::var("BENCH_WRITE_NOC").as_deref() {
@@ -330,7 +339,13 @@ fn mover_gather_rate() {
     const COLS: u32 = 8;
     let slot = dm::BF16_TILE_SLOT as u32;
     on_card(|d| {
-        one_tile(d, |one| {
+        // B's mover with the gather probe (`dm::PROBE_GATHER`), which a `profile` build carries in
+        // its own image (`dm_b_probe`) and not in `dm_b`: the same mover as `dm_b` otherwise.
+        #[cfg(feature = "profile")]
+        let image = tt_firmware_images::DM_B_PROBE.1;
+        #[cfg(not(feature = "profile"))]
+        let image = tt_firmware_images::DM_B.1;
+        one_tile_on(d, (dm::Mover::B, image), |one| {
             let data = pattern(1 << 20, 7);
             let chans: Vec<_> = one.dram.channels().collect();
             for ch in &chans {
@@ -814,7 +829,7 @@ enum Mix {
     /// Reads, `r` tiles a channel ([`banked_tiles`]: the tiles moved to the front channel by
     /// channel), tile `t` reading only channel `t / r` (its own share of it) through the NoC #0
     /// endpoint of that channel nearest above it ([`nearest_port`]): F27's bank-local reads at
-    /// more than one reader a channel (`docs/completed-plans/decode-to-bandwidth.md` Phase 10, A1).
+    /// more than one reader a channel (`docs/guide/matmul.md`).
     Banked(u8),
     /// Today's decode product's weight reads (an `m = 1`, `K`-whole job a unit): tile `t` reads
     /// `nc` consecutive columns of a weight `n * nc` tiles wide and `entries / nc` tall,
@@ -834,6 +849,66 @@ enum Mix {
     /// [`Mix::DecodeContiguous`]'s layout with its channel shifted, its share and entries its own
     /// ([`UnitStream`]): the per-unit read meter ([`decode_unit_read_rate`]).
     Unit(UnitStream),
+    /// A blocked product's reads of a weight laid by column ([`Block`]).
+    Block(Block),
+}
+
+/// A blocked product's reads of its weight, as `record::GATHER` issues them of a `B` laid by column
+/// (`docs/guide/storage-formats.md`): unit `u` reads `cols` columns from column `u * cols`, `k`
+/// tiles each, `kt` tiles of every column a chunk, in pieces of at most `piece` bytes, piece 0 of
+/// each column first.
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct Block {
+    cols: u32,
+    kt: u32,
+    k: u32,
+    piece: u32,
+    /// Wait for a chunk's reads before the next chunk's, as a product's list does.
+    waits: bool,
+    /// Unit `u` starts at chunk `u % chunks`, so that no two neighbours read the same rows at once.
+    rotated: bool,
+}
+
+impl Block {
+    const SLOT: u32 = tensix_isa::format::TileFormat::BFP8.slot_bytes() as u32;
+    /// Half of the ring its chunks land in, below the trace buffer.
+    const HALF: u32 = 0x5_0000;
+
+    fn reads(self, unit: usize, chans: &[u8]) -> Vec<Entry> {
+        let n = chans.len() as u32;
+        let chunks = self.k.div_ceil(self.kt);
+        let mut list = Vec::new();
+        for i in 0..chunks {
+            let c = match self.rotated {
+                true => (i + unit as u32) % chunks,
+                false => i,
+            };
+            let first = c * self.kt;
+            let bytes = self.kt.min(self.k - first) * Self::SLOT;
+            let half = L1 + (i % 2) * Self::HALF;
+            assert!(self.cols * self.kt * Self::SLOT <= Self::HALF, "the ring");
+            for p in 0..bytes.div_ceil(self.piece) {
+                for r in 0..self.cols {
+                    let (col, at) = (unit as u32 * self.cols + r, p * self.piece);
+                    let off = BASE
+                        + u64::from(col / n * self.k * Self::SLOT)
+                        + u64::from(first * Self::SLOT + at);
+                    list.push(entry(
+                        op::READ,
+                        chans[(col % n) as usize],
+                        (p * self.cols + r) % 3,
+                        off,
+                        half + r * self.kt * Self::SLOT + at,
+                        (bytes - at).min(self.piece),
+                    ));
+                }
+            }
+            if self.waits {
+                list.push([op::WAIT, 0, 0, 0, 0, 0, 0, 0]);
+            }
+        }
+        list
+    }
 }
 
 /// The subchannel (our port) tt-metal's `dram_views` give NoC #0 on each
@@ -1117,6 +1192,16 @@ fn agg_list(fleet: &Fleet, tile: usize, n: usize, mix: Mix, shape: Shape) -> Vec
             list.extend(s.reads(tile, &chans));
             return list;
         }
+        Mix::Block(b) => {
+            assert_eq!(
+                (b.cols * b.k, Block::SLOT),
+                (entries, len),
+                "the shape is the block's"
+            );
+            list.extend(b.reads(tile, &chans));
+            assert!(list.len() < dm::LIST_MAX as usize, "{} entries", list.len());
+            return list;
+        }
         _ => {}
     }
     for i in 0..entries {
@@ -1240,8 +1325,8 @@ fn submit_writes(d: &mut Dev<'_>, w: &Window, m: &mut DataMover<Noc0>, list: &[E
     m.enqueue(d, w, &packet).unwrap();
 }
 
-/// One run of `n` tiles' lists at once: per tile, its rate from barrier exit
-/// to list end; together, all bytes over the earliest exit to the latest end
+/// One run of `n` tiles' lists at once: per tile, its rate from the last tile's barrier entry
+/// to its list end; together, all bytes over that entry to the latest end
 /// on tile 0's clock (each tile's events less its offset); and the host's
 /// time from the last list submitted to the last seen done. Also how many of
 /// the tiles' requests waited for room under the in-flight cap.
@@ -1289,7 +1374,7 @@ fn agg_run(d: &mut Dev<'_>, f: &mut Fleet, n: usize, mix: Mix, shape: Shape) -> 
     }
     let host_us = h0.elapsed().as_secs_f64() * 1e6;
     let bytes = shape.bytes();
-    let mut rates = Vec::new();
+    let mut ends = Vec::new();
     let (mut first, mut last) = (i64::MAX, i64::MIN);
     let (mut last_release, mut first_end) = (i64::MIN, i64::MAX);
     // `AGG_TRACE=full`: every tile's read entries' ends on tile 0's clock, with their bytes.
@@ -1309,7 +1394,9 @@ fn agg_run(d: &mut Dev<'_>, f: &mut Fleet, n: usize, mix: Mix, shape: Shape) -> 
                     .map(|e| (e.cycles as i64 - f.offset[i], shape.len as u64)),
             );
         }
-        // The barrier is the list's first entry: its end is the release.
+        // The barrier is the list's first entry. Its end is this tile's arrival (split barriers,
+        // `dm::SPLIT_BARRIERS`: the wait is made before the first read) or its release: either
+        // way no tile reads before the last of them.
         let released = trace
             .iter()
             .find(|e| ev::split(e.token) == (ev::MOVER, ev::ENTRY_END))
@@ -1331,12 +1418,18 @@ fn agg_run(d: &mut Dev<'_>, f: &mut Fleet, n: usize, mix: Mix, shape: Shape) -> 
             .rfind(|e| ev::split(e.token) == (ev::MOVER, ev::LIST_END))
             .expect("no list end")
             .cycles;
-        rates.push(f.c.rate(bytes, (end - released) as f64));
+        ends.push(end as i64 - f.offset[i]);
         first = first.min(released as i64 - f.offset[i]);
         last = last.max(end as i64 - f.offset[i]);
         last_release = last_release.max(released as i64 - f.offset[i]);
         first_end = first_end.min(end as i64 - f.offset[i]);
     }
+    let release_spread = (last_release - first) as f64;
+    let first = last_release;
+    let rates = ends
+        .iter()
+        .map(|end| f.c.rate(bytes, (end - first) as f64))
+        .collect();
     let together = f.c.rate(bytes * n as f64, (last - first) as f64);
     let stalls = throttle(d, f) - stalls_before;
     // What the card read while every tile was reading, and in tenths of the run.
@@ -1364,7 +1457,7 @@ fn agg_run(d: &mut Dev<'_>, f: &mut Fleet, n: usize, mix: Mix, shape: Shape) -> 
         together,
         host_us,
         stalls,
-        release_spread: (last_release - first) as f64,
+        release_spread,
         end_spread: (last - first_end) as f64,
         all_running,
         tenths,
@@ -1374,12 +1467,12 @@ fn agg_run(d: &mut Dev<'_>, f: &mut Fleet, n: usize, mix: Mix, shape: Shape) -> 
 struct AggRun {
     /// Each tile's rate, bytes per second.
     rates: Vec<f64>,
-    /// All tiles' bytes over the earliest start to the latest end.
+    /// All tiles' bytes over the last barrier entry to the latest end.
     together: f64,
     host_us: f64,
     /// Requests, over every tile, that waited under the in-flight cap.
     stalls: u64,
-    /// Cycles from the first tile's barrier release to the last's, and from
+    /// Cycles from the first tile's barrier entry's end to the last's, and from
     /// the first tile's list end to the last's: how far "together" is from
     /// every tile moving at once.
     release_spread: f64,
@@ -1971,7 +2064,7 @@ fn gddr_adjacent_banks() {
     });
 }
 
-/// F27's first question (`docs/completed-plans/decode-to-bandwidth.md` Phase 10, A1): does a channel still
+/// F27's first question (`docs/guide/matmul.md`): does a channel still
 /// give its ~64 GB/s when 2, 4 or 8 tiles beside it share it, and at decode's one-tile entries,
 /// and what does today's decode deal ([`Mix::Decode`]) read at on the same card.
 ///
@@ -2122,7 +2215,57 @@ fn gddr_readers_by_channel() {
     });
 }
 
-/// T4 item 13d of `docs/plans/tensor-parallelism.md`: one unit's GDDR read rate against its
+/// What a blocked product's own reads run at with nothing else on the card ([`Block`]): `BLOCKS`
+/// (default Muse Glimmer's `gate|up`, `down` and head), each `units:cols:kt:k[:piece[:flags]]`, the
+/// piece in bytes (default 16,384, the mover's), the flags `n` (no wait between
+/// chunks) and `r` (each unit starts at a chunk of its own), at the in-flight caps `BLOCK_CAPS`
+/// (default `3,8`).
+#[test]
+#[ignore = "benchmark"]
+fn gddr_block_reads() {
+    on_card(|d| {
+        let mut f = fleet(d);
+        let card = f.c.gddr_card();
+        let var = |v: &str, default: &str| std::env::var(v).unwrap_or_else(|_| default.into());
+        for spec in var("BLOCKS", "90:7:32:208,52:4:64:208,96:33:8:104").split(',') {
+            let p: Vec<&str> = spec.trim().split(':').collect();
+            let num = |i: usize| p[i].parse::<u32>().unwrap();
+            let flags = p.get(5).copied().unwrap_or("");
+            let block = Block {
+                cols: num(1),
+                kt: num(2),
+                k: num(3),
+                piece: p.get(4).map_or(16384, |v| v.parse().unwrap()),
+                waits: !flags.contains('n'),
+                rotated: flags.contains('r'),
+            };
+            let shape = Shape {
+                entries: block.cols * block.k,
+                len: Block::SLOT,
+            };
+            for cap in var("BLOCK_CAPS", "3,8").split(',') {
+                let units = num(0) as usize;
+                for m in &f.movers[..units] {
+                    m.set_in_flight_cap(d, &f.w, cap.parse().unwrap()).unwrap();
+                }
+                let label = format!("block {spec} cap {cap}");
+                let runs = measure(
+                    d,
+                    &mut f,
+                    units,
+                    Mix::Block(block),
+                    shape,
+                    card.as_ref(),
+                    &label,
+                );
+                let gbs = Stats::of(runs.iter().map(|r| r.together / 1e9)).median;
+                println!("MEASURE block reads: {spec} cap {cap}: {gbs:.1} GB/s");
+            }
+        }
+    });
+}
+
+/// One unit's GDDR read rate against its
 /// requests in flight and their size, alone and with up to every tile reading at once, by the
 /// channel each reads (reads on NoC #0 only: B's, through the endpoints NoC #0 owns).
 ///
@@ -2747,5 +2890,138 @@ fn copy_pipeline() {
             d.write32(&w, t, dm::TRACE, 0).unwrap();
             m.stop(d, &w).unwrap();
         }
+    });
+}
+
+/// What one face row costs the movers when rows are picked by an index the card holds
+/// (`record::SCATTER_ROWS` on NC, `record::SELECT_ROWS` on B), against the same bytes as whole
+/// tiles and against plain 64-byte entries: the screen for writing a product's rows where an index
+/// says (`docs/learnings/silicon-operating-notes.md`, the movers' per-entry costs). One unit, NC's
+/// writes on NoC #1 as a session sends them; `X` interleaved over every channel, 8 tile columns
+/// a record, 32 indices.
+/// - `scattered`: 32 distinct rows from 32 tile rows, 512 face-row writes a record.
+/// - `whole tile row`: rows `64..96`, the record's tile form: 8 writes of 4 KiB, the same bytes.
+/// - `one row`: all 32 indices one row, written once: 16 writes, and the record's whole loop.
+/// - `plain`: the 512 writes of `scattered` as `op::WRITE` entries of a list.
+/// - B's `SELECT_ROWS` of `scattered`'s rows: 512 face-row reads.
+#[test]
+#[ignore = "benchmark"]
+fn row_moves_per_face_row() {
+    use tensix_isa::dm::record::{self, TensorRef};
+    const COLS: u32 = 8;
+    const RECORDS: usize = 64;
+    const BOUND: u32 = 32 * 32;
+    let (idx_at, stage_at) = (L1, L1 + dm::TILE_SLOT as u32);
+    let base = (BASE + (96 << 20)) as u32;
+    let rows_of = |pattern: &str| -> Vec<u32> {
+        (0..32u32)
+            .map(|r| match pattern {
+                "scattered" => (r * 37 + 5) % 32 * 32 + r % 32,
+                "whole tile row" => 64 + r,
+                _ => 100,
+            })
+            .collect()
+    };
+    let x_of = |one: &One<'_>| {
+        let mut x = TensorRef {
+            ct: COLS,
+            ..Default::default()
+        };
+        for (i, ch) in one.dram.channels().enumerate() {
+            x.n += 1;
+            x.channels[i] = ch.index();
+            x.base[i] = base;
+        }
+        x
+    };
+    // The index tile: index `r` at `(0, r)`.
+    let put_indices = |one: &mut One<'_>, rows: &[u32]| {
+        let t = one.m.tile();
+        for (r, &v) in rows.iter().enumerate() {
+            let at = idx_at + 16 + ((r as u32 / 16) * 256 + r as u32 % 16) * 4;
+            one.d.write32(&one.w, t, at as u64, v).unwrap();
+        }
+    };
+    let record_list = |head: u32, x: &TensorRef| -> Vec<Entry> {
+        let [m0, m1] = x.encode();
+        let rec = [head, idx_at, 32, BOUND, 0, COLS, stage_at, 0];
+        (0..RECORDS).flat_map(|_| [rec, m0, m1]).collect()
+    };
+    let per = |one: &One<'_>, what: &str, cycles: Stats, moves: f64| {
+        report(
+            &format!("{what}, per face row"),
+            "cycles",
+            "device",
+            cycles.map(|c| c / moves),
+        );
+        report(
+            &format!("{what}, per face row"),
+            "us",
+            "device",
+            cycles.map(|c| one.c.cycles_to_us(c) / moves),
+        );
+    };
+    on_card(|d| {
+        one_tile_on(d, (dm::Mover::NC, tt_firmware_images::DM_NC.1), |one| {
+            one.m.set_write_noc(one.d, &one.w, WriteNoc::Noc1).unwrap();
+            let x = x_of(one);
+            for (pattern, moves) in [
+                ("scattered", 32 * COLS * 2),
+                ("whole tile row", 32 * COLS * 2),
+                ("one row", COLS * 2),
+            ] {
+                put_indices(one, &rows_of(pattern));
+                let list = record_list(record::SCATTER_ROWS, &x);
+                let cycles = list_cycles(one.d, &one.w, &mut one.m, &list);
+                report(
+                    &format!("NC SCATTER_ROWS {pattern}, {RECORDS} records"),
+                    "cycles",
+                    "device",
+                    cycles,
+                );
+                per(
+                    one,
+                    &format!("NC SCATTER_ROWS {pattern}"),
+                    cycles,
+                    (RECORDS as u32 * moves) as f64,
+                );
+            }
+            // The same writes `scattered` makes, as plain entries (as the record emits them).
+            let rows = rows_of("scattered");
+            let mut plain = Vec::new();
+            record::expand_writes(
+                &record_list(record::SCATTER_ROWS, &x)[..3],
+                |at| {
+                    let r = (at - idx_at - 16) / 4;
+                    rows[(r / 256 * 16 + r % 256) as usize]
+                },
+                |e| {
+                    plain.push(e);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(plain.len(), 32 * COLS as usize * 2);
+            plain.truncate(480);
+            let cycles = list_cycles(one.d, &one.w, &mut one.m, &plain);
+            per(
+                one,
+                "NC plain 64-byte WRITE entries",
+                cycles,
+                plain.len() as f64,
+            );
+        });
+        one_tile_on(d, (dm::Mover::B, tt_firmware_images::DM_B.1), |one| {
+            let x = x_of(one);
+            put_indices(one, &rows_of("scattered"));
+            let list = record_list(record::SELECT_ROWS, &x);
+            let cycles = list_cycles(one.d, &one.w, &mut one.m, &list);
+            per(
+                one,
+                "B SELECT_ROWS scattered",
+                cycles,
+                (RECORDS as u32 * 32 * COLS * 2) as f64,
+            );
+        });
     });
 }

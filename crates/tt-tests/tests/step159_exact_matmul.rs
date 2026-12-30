@@ -4,7 +4,7 @@
 //! The oracle is a host loop that is not the implementation: for each output, start from `+0.0`, and
 //! for `k = 0, 1, ...` add the product, each product and each sum an F32 operation with denormal inputs
 //! and results flushed to zero and NaN canonical, which is how the SFPU `mul` and `add` programs are
-//! specified (`tt-kernels/src/sfpu/ops.rs`, `mover`). The device must equal it bit for bit, on
+//! specified (`tt-kernels/src/sfpu/ops/`, `mover`). The device must equal it bit for bit, on
 //! random operands of wide exponent spread, on every special value, and through every route a matmul
 //! takes (batch broadcast, transposed and ragged views, `linear`, `conv2d`, autodiff, a trace). Nothing
 //! may be downloaded or computed on the host.
@@ -16,7 +16,7 @@ use burn::backend::Autodiff;
 use burn::tensor::module::{conv2d, linear};
 use burn::tensor::ops::ConvOptions;
 use burn::tensor::{Tensor, TensorData, TensorPrimitive};
-use burn_tt::{exact_matmul, with_matmul_mode, MatmulMode, TtBackend};
+use burn_tt::{exact_matmul, with_matmul_mode, MatmulMode, Tt, TtBackend};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
 
 fn exact() -> Config {
@@ -402,6 +402,33 @@ fn the_default_is_fast_and_the_config_and_the_override_choose() {
         assert_eq!(run(&d), truth, "an exact device is exact");
         assert_ne!(with_matmul_mode(MatmulMode::Fast, || run(&d)), truth);
         assert_eq!(run(&d), truth);
+    });
+}
+
+/// On `Tt` the products run later, on the device's fusion thread: each still runs in the mode in
+/// force where it was called, though none has run before the first is read.
+#[test]
+fn a_scope_holds_for_the_products_queued_on_the_fusion_stream() {
+    let (m, k) = (32usize, 64usize);
+    let a: Vec<f32> = (0..m * k).map(|i| (125 + i % 125) as f32).collect();
+    let b: Vec<f32> = (0..k).map(|i| (1 + i % 53) as f32).collect();
+    let truth = matmul(&a, &b, m, k, 1);
+    with_device(fast(), |d| {
+        let t = |v: &[f32], r: usize, c: usize| {
+            Tensor::<Tt, 2>::from_data(TensorData::new(v.to_vec(), [r, c]), &d)
+        };
+        let (a, b) = (t(&a, m, k), t(&b, k, 1));
+        let product = || a.clone().matmul(b.clone());
+        let before = product();
+        let (exact, fast_inside) =
+            exact_matmul(|| (product(), with_matmul_mode(MatmulMode::Fast, product)));
+        let after = product();
+        let host = |t: Tensor<Tt, 2>| t.into_data().to_vec::<f32>().unwrap();
+        let fast = host(before);
+        assert_ne!(fast, truth, "the default is the fast path");
+        assert_eq!(host(exact), truth);
+        assert_eq!(host(fast_inside), fast);
+        assert_eq!(host(after), fast);
     });
 }
 
