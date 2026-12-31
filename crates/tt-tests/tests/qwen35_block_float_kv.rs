@@ -163,7 +163,9 @@ fn a_long_step_attends_online_as_composed() {
     use tt_kernels::attention::online_merges;
     use tt_models::generate::TracedGenerator;
     let prompt = ladder_support::prompt(70, CONFIG.vocab);
-    let shapes = Shapes::new(4096, &[32]).with_prefixes(&[]).with_steps(&[]);
+    let shapes = Shapes::new(32_768, &[32])
+        .with_prefixes(&[])
+        .with_steps(&[]);
     let config = Config {
         tiles: Some(burn_tt::TileChoice::All),
         ..Config::default()

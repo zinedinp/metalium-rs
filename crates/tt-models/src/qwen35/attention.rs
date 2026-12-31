@@ -319,5 +319,7 @@ pub(crate) enum Reads<'a, B: Backend> {
 pub(crate) const ONLINE_ROWS: usize = 512;
 
 /// The fewest keys a decode step attends to as the online attention, where a model runs it for
-/// every chunk (`WeightOptions::online_attention`). Shorter steps fit the one-op step.
-pub(crate) const ONLINE_STEP_KEYS: usize = 4096;
+/// every chunk (`WeightOptions::online_attention`). A 27B's step, composed against online: 80.8 and
+/// 87.2 ms at 8,192 keys, 91.9 and 92.2 at 32,768, 108 and 98.5 at 65,536, 215 and 112 at 131,072.
+/// From 32,768 its traces are the smaller ones too.
+pub(crate) const ONLINE_STEP_KEYS: usize = 32_768;
