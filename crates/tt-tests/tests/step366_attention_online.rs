@@ -335,16 +335,24 @@ fn chains_split_over_the_units_are_combined_within_the_bound() {
 
 /// A decode step's rows: one tile row a key/value head (its query heads the first rows, the rest
 /// zero), one mask row for all, so fewer chains than units: each chain is cut over the units it
-/// would leave idle, and its pieces merged. Held to the same bound, with the same control.
+/// would leave idle, and its pieces merged. Held to the same bound. The control: a merge without the
+/// last piece falls outside it where that piece holds a key the rows see, and not where it is masked
+/// whole.
 #[test]
 fn a_steps_few_chains_are_cut_over_every_unit_within_the_bound() {
     with_device(config(), |d| {
         burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
             use tt_kernels::attention::{online_merges, probe_online_merge_drop_last};
-            for c in [
+            for (c, last_seen) in [
                 // One chain on four units, two on four.
-                case(&d, 1, 1, 32, 512, 64, 440, true, 19),
-                case_dim(&d, 2, 1, 32, 512, 64, 300, true, 23, 64),
+                (case(&d, 1, 1, 32, 512, 64, 440, true, 19), true),
+                (case_dim(&d, 2, 1, 32, 512, 64, 300, true, 23, 64), true),
+                // A piece a block.
+                (case(&d, 1, 1, 32, 256, 64, 200, true, 29), true),
+                // Pieces every key of which is masked: a cache far longer than its text.
+                (case(&d, 1, 1, 32, 512, 64, 20, true, 37), false),
+                // Heads of eight tiles, as Qwen3.5's.
+                (case_dim(&d, 1, 1, 32, 1024, 256, 900, true, 31, 256), true),
             ] {
                 let before = online_merges();
                 check(&c, &d);
@@ -355,7 +363,7 @@ fn a_steps_few_chains_are_cut_over_every_unit_within_the_bound() {
                 let (dropped, _) = online(&c, &c.mask);
                 probe_online_merge_drop_last(false);
                 let (n, _) = outside(&dropped, &want, &bound);
-                assert!(n > 0, "{}: a piece left out gave the same rows", c.what);
+                assert_eq!(n > 0, last_seen, "{}: the last piece left out", c.what);
             }
         })
     })

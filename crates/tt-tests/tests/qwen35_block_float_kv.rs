@@ -138,6 +138,18 @@ fn through_fusion_a_block_float_cache_generates_traced_as_eager() {
     });
 }
 
+/// Draws every weight now: a clone of a parameter not yet read draws its own.
+struct Drawn;
+
+impl<B: burn::tensor::backend::Backend> burn::module::ModuleVisitor<B> for Drawn {
+    fn visit_float<const D: usize>(
+        &mut self,
+        param: &burn::module::Param<burn::tensor::Tensor<B, D>>,
+    ) {
+        param.val();
+    }
+}
+
 /// A long cache's decode steps as the online attention (`WeightOptions::online_attention`): a
 /// key/value head's query heads in one tile row, its chain cut over the units and merged. Traced as
 /// eager, bit for bit; against the composed steps the same tokens and logits within the performance
@@ -158,6 +170,7 @@ fn a_long_step_attends_online_as_composed() {
     };
     with_device(config, |d| {
         let model = Qwen35::<burn_tt::Tt>::new(&CONFIG, &d);
+        burn::module::Module::visit(&model, &mut Drawn);
         let made = |online_attention| {
             model.clone().for_inference(
                 Numerics::Performance,
