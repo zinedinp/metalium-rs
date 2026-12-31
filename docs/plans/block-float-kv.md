@@ -25,4 +25,5 @@ from the cache, the host's memory and the card, the logits are the whole prompt'
 BFP2, per-layer formats.
 
 `burn_tt::attention_online` reads a block-float cache where it lies, as the step's one-op attention does.
-`WeightOptions::online_attention` runs it for every chunk of whole tile rows, so a chunk holds no scores in GDDR.
+`WeightOptions::online_attention` runs it for every chunk of whole tile rows, so a chunk holds no scores in GDDR, and
+for the decode steps of a long cache.

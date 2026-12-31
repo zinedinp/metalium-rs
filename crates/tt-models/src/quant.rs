@@ -108,7 +108,8 @@ pub struct WeightOptions {
     pub kv_block_float: Option<burn_tt::storage::BfpFormat>,
     /// Under the performance contract, a prompt chunk of any whole tile rows attends by the online
     /// attention (`burn_tt::attention_online`), not only one long enough to be faster so: it holds one
-    /// block of keys in L1 and no scores in GDDR, which a long context has no room for. Qwen3.5 only.
+    /// block of keys in L1 and no scores in GDDR, which a long context has no room for. A decode step
+    /// over a long cache too. Qwen3.5 only.
     pub online_attention: bool,
 }
 

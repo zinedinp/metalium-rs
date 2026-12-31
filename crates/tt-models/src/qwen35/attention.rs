@@ -273,6 +273,21 @@ impl<B: Backend> GatedAttention<B> {
                 burn_tt::attention_online(&q, &keys, &values, mask, scale, block, t)
             })
             .flatten();
+        // One token's step (`online` a tile row or less): a key/value head's query heads, one row
+        // each and one mask row for all, are the first rows of one tile row, so its keys are read
+        // once for all of them and shared over the units.
+        let fast = fast.or_else(|| {
+            let step = t == 1 && online <= 32 && groups <= 32 && len >= ONLINE_STEP_KEYS;
+            step.then(|| {
+                let rest = Tensor::zeros([n, kv_heads, 32 - groups, d], (&q.device(), q.dtype()));
+                let rows = Tensor::cat(vec![q.clone(), rest], 2);
+                let block = crate::attention_sinks::flash_block(len);
+                let scale = (d as f64).powf(-0.5);
+                burn_tt::attention_online(&rows, &keys, &values, mask, scale, block, 32)
+                    .map(|out| out.narrow(2, 0, groups))
+            })
+            .flatten()
+        });
         let out = fast.unwrap_or_else(|| {
             // The mask over every folded row: a query head's `t` rows each, the same for each head.
             let mask = match mask.dims()[2] {
@@ -302,3 +317,7 @@ pub(crate) enum Reads<'a, B: Backend> {
 /// grid's units. Fewer leave units idle while each chain walks every block (the screen measured
 /// 1,024 rows, 256 chains: 16.66 ms against composed 19.72, `1797882482`); a shorter chunk composes.
 pub(crate) const ONLINE_ROWS: usize = 512;
+
+/// The fewest keys a decode step attends to as the online attention, where a model runs it for
+/// every chunk (`WeightOptions::online_attention`). Shorter steps fit the one-op step.
+pub(crate) const ONLINE_STEP_KEYS: usize = 4096;

@@ -138,6 +138,66 @@ fn through_fusion_a_block_float_cache_generates_traced_as_eager() {
     });
 }
 
+/// A long cache's decode steps as the online attention (`WeightOptions::online_attention`): a
+/// key/value head's query heads in one tile row, its chain cut over the units and merged. Traced as
+/// eager, bit for bit; against the composed steps the same tokens and logits within the performance
+/// contract's rounding, not their bits (else the online step did not run).
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask silicon --release --filter qwen35_block_float_kv"
+)]
+fn a_long_step_attends_online_as_composed() {
+    use tt_kernels::attention::online_merges;
+    use tt_models::generate::TracedGenerator;
+    let prompt = ladder_support::prompt(70, CONFIG.vocab);
+    let shapes = Shapes::new(4096, &[32]).with_prefixes(&[]).with_steps(&[]);
+    let config = Config {
+        tiles: Some(burn_tt::TileChoice::All),
+        ..Config::default()
+    };
+    with_device(config, |d| {
+        let model = Qwen35::<burn_tt::Tt>::new(&CONFIG, &d);
+        let made = |online_attention| {
+            model.clone().for_inference(
+                Numerics::Performance,
+                WeightOptions {
+                    kv_block_float: Some(BfpFormat::Bfp4),
+                    online_attention,
+                    ..WeightOptions::default()
+                },
+            )
+        };
+        let composed = generate_fixed(&made(false), &prompt, 4, &shapes, &d).unwrap();
+        let m = made(true);
+        let before = online_merges();
+        let eager = generate_fixed(&m, &prompt, 4, &shapes, &d).unwrap();
+        assert!(online_merges() > before, "no step's chains were split");
+        let g = TracedGenerator::<_, burn_tt::Tt>::new(&m, &shapes, &d).unwrap();
+        let got = g.generate(&prompt, 4).unwrap();
+        assert_eq!(got.tokens, eager.tokens, "traced against eager");
+        let mut moved = 0;
+        for ((a, b), c) in got.logits.iter().zip(&eager.logits).zip(&composed.logits) {
+            assert_eq!(ladder_support::bits(a), ladder_support::bits(b));
+            let norm =
+                |x: &mut dyn Iterator<Item = f32>| x.map(|x| f64::from(x).powi(2)).sum::<f64>();
+            let off = norm(&mut a.iter().zip(c).map(|(a, c)| a - c)) / norm(&mut c.iter().copied());
+            assert!(
+                off.sqrt() < 1e-3,
+                "logits off by {:.2e} of the composed",
+                off.sqrt()
+            );
+            moved += usize::from(off > 0.0);
+            eprintln!("logits off by {:.2e} of the composed", off.sqrt());
+        }
+        assert!(
+            moved > 0,
+            "the composed step's bits: the online step did not run"
+        );
+        assert_eq!(got.tokens, composed.tokens, "online against composed");
+    });
+}
+
 /// A conversation's next prompt gone on with where the last one left the cache, and, once another was
 /// read over it, from what is kept in the host's memory or on the card: the logits of the whole prompt
 /// read from position 0, bit for bit, for each way the keys and values are stored.

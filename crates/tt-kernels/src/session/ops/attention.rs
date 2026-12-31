@@ -211,21 +211,27 @@ impl<T: Transport> Session<T> {
         let [d, lb, dv] = dims;
         let blocks: usize = chains.iter().map(|c| c.blocks.len() * c.q.len()).sum();
         let work = blocks * (d / 32 + dv / 32) * lb.div_ceil(32);
-        let units = self.spread_for(work).min(chains.len()).max(1);
-        // The balance: the chains past the units' last whole round would give some units one
+        let spread = self.spread_for(work).max(1);
+        // Fewer than half as many chains as units (a decode step's one tile row a key/value head):
+        // every chain is cut over the units it would leave idle. Else the balance: the chains past the units' last whole round would give some units one
         // chain more than the rest, and the op is as long as its busiest unit. Each is cut into as
         // many pieces of its blocks as the units leave for it, the pieces dealt after the whole
         // chains (one a unit), and a second op merges each chain's pieces (card 0, Qwen4 four
         // layers, 1,024-row chunks: -30.7 ms an 8k prefill, attn-ab 2026-12-22). Performance
         // contract only: the online attention is refused under the reference contract.
-        let (chains, merges) = match chains.len() % units {
-            extra if extra > 0 && chains.len() > units => {
+        let few = chains.len() * 2 <= spread;
+        let extra = match few {
+            true => chains.len(),
+            false => chains.len() % spread.min(chains.len()).max(1),
+        };
+        let (chains, merges) = match extra {
+            extra if extra > 0 => {
                 let whole = chains.len() - extra;
                 let mut cut: Vec<crate::attention::OnlineChain> = chains[..whole].to_vec();
                 let mut merges = Vec::new();
                 let mut piece = 0;
                 for c in &chains[whole..] {
-                    let n = (units / extra).min(c.blocks.len());
+                    let n = (spread / extra).min(c.blocks.len());
                     if n < 2 {
                         cut.push(c.clone());
                         continue;
@@ -252,6 +258,7 @@ impl<T: Transport> Session<T> {
             }
             _ => (std::borrow::Cow::Borrowed(chains), Vec::new()),
         };
+        let units = spread.min(chains.len()).max(1);
         let g = chains.first().map_or(0, |c| c.q.len());
         let pieces = merges.iter().map(|m| m.pieces.len()).sum::<usize>();
         let partials = match pieces {

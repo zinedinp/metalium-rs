@@ -333,6 +333,34 @@ fn chains_split_over_the_units_are_combined_within_the_bound() {
     })
 }
 
+/// A decode step's rows: one tile row a key/value head (its query heads the first rows, the rest
+/// zero), one mask row for all, so fewer chains than units: each chain is cut over the units it
+/// would leave idle, and its pieces merged. Held to the same bound, with the same control.
+#[test]
+fn a_steps_few_chains_are_cut_over_every_unit_within_the_bound() {
+    with_device(config(), |d| {
+        burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
+            use tt_kernels::attention::{online_merges, probe_online_merge_drop_last};
+            for c in [
+                // One chain on four units, two on four.
+                case(&d, 1, 1, 32, 512, 64, 440, true, 19),
+                case_dim(&d, 2, 1, 32, 512, 64, 300, true, 23, 64),
+            ] {
+                let before = online_merges();
+                check(&c, &d);
+                assert!(online_merges() > before, "{}: no chain was split", c.what);
+                let parts = partials(&c, &d);
+                let (want, bound) = exact(&c, &parts, None);
+                probe_online_merge_drop_last(true);
+                let (dropped, _) = online(&c, &c.mask);
+                probe_online_merge_drop_last(false);
+                let (n, _) = outside(&dropped, &want, &bound);
+                assert!(n > 0, "{}: a piece left out gave the same rows", c.what);
+            }
+        })
+    })
+}
+
 /// The online steps' SFPU trim (`tt_kernels::attention::OnlineTrim`, always taken): the scale
 /// folded into the queries where it is a power of two (heads of 64: `1/8`), the combine's column
 /// steps in column 0 alone, the exponentials over non-positive arguments with their lower range

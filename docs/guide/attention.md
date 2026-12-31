@@ -20,7 +20,7 @@ A model that calls Burn's `attention` gets one of the first three rows, whicheve
 | One op for a step's rows (`Session::attention_rows`) | a few query rows a key/value head (rows x value columns at most 1,024), one mask row for all, whole tiles, and it fits L1 | bit for bit the composition |
 | Scores kept padded (`padded_attention`) | no mask, no bias; a causal mask of at most 2^20 elements | bit for bit |
 | Composition | everything else | the definition of the reference contract |
-| `burn_tt::attention_online` | a prompt chunk over many keys | performance contract only |
+| `burn_tt::attention_online` | a prompt chunk or a decode step over many keys | performance contract only |
 | `burn_tt::attention_bounded` | a chunk or step whose scores have a known bound | performance contract only |
 | `burn_tt::attention_partials` | attention with a bias or sinks, in blocks of keys | bit for bit its own composition |
 | `burn_tt::attention_sinks` | a step's rows with a bias and sink logits | bit for bit its composition |
@@ -48,7 +48,10 @@ maximum, with the clamps Burn uses. Over a row too long for one reduction it is 
 **In blocks, combined as they come** (`attention_online`, "flash-style"). The keys are cut into blocks. Each block has
 its own maximum, sum and output, and a running state rescales by `exp(old max - new max)`. L1 holds one block, so
 there is no longest context. Up to four query heads share a block's keys. The sums run in another order than the
-composition's, hence the performance contract.
+composition's, hence the performance contract. Where the units are at least twice the chains, every chain is cut over
+the units it would leave idle and its pieces are merged by a second op. That is a decode step's case: Qwen3.5 lays a
+key/value head's query heads, one row each, as the first rows of one tile row (`ONLINE_STEP_KEYS` positions or more,
+under `WeightOptions::online_attention`), so the keys are read once for all of them.
 
 **Bounded scores** (`attention_bounded`). Where `|q k scale|` is at most 60 (queries and keys normalised, say) no
 maximum is needed: blocks add up in any order. There is no running maximum, so it splits freely over units. **The
