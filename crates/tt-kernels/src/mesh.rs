@@ -41,6 +41,7 @@ use crate::session::Session;
 mod diagnose;
 mod error;
 mod exchange;
+mod in_turns;
 mod lane;
 pub mod meter;
 mod proof;
@@ -53,6 +54,7 @@ mod workers;
 pub use error::{MeshError, Result};
 use exchange::Fold;
 pub use exchange::Move;
+pub use in_turns::InTurns;
 use lane::{dir, Lane};
 pub use meter::{E1Rings, ExchangeRecord, ExchangeSpans, MeteredReplay, Stages};
 pub use proof::{probe_link_proof, LinkProof, ProofFault, LINK_PROOF_BOUND, LINK_PROOF_BYTES};
@@ -68,13 +70,14 @@ use workers::{fan, Worker};
 pub const BELL: u32 = 6;
 /// The credit word a neighbour's transfers are counted in, on that neighbour's unit.
 pub const ARRIVED: u32 = 7;
-const _: () = assert!(BELL > crate::tile_op::reuse::FREED_B[1]);
-const _: () = assert!(ARRIVED > crate::tile_op::reuse::FREED_B[1]);
+const _: () = assert!(BELL as usize > crate::tile_op::reuse::FREED_B[1].index());
+const _: () = assert!(ARRIVED as usize > crate::tile_op::reuse::FREED_B[1].index());
 const _: () =
     assert!(BELL < tensix_isa::dm::CREDIT_WORDS && ARRIVED < tensix_isa::dm::CREDIT_WORDS);
 
 struct Card<T: Transport> {
-    session: Session<T>,
+    /// The mesh's, and that of an engine it is shared with ([`Mesh::share_card`]).
+    session: InTurns<Session<T>>,
     window: Window,
     /// The cards it has lanes to and from, at most two, in the order of the lanes. Neighbour `p`'s
     /// [`BELL`] and [`ARRIVED`] are unit `p`'s.
@@ -103,12 +106,12 @@ pub struct Mesh<T: Transport> {
     fold: Option<Fold>,
     /// The next [`MeshTrace`] number.
     next_trace: u64,
-    /// Why the senders stopped, after a streamed replay failed
+    /// Why the senders stopped, after a replay or an exchange failed
     /// ([`MeshError::Stopped`]): `None` while they are usable.
     stopped: Option<String>,
     /// The threads that run the cards' parts of [`Mesh::each_card`] past card
-    /// 0's, one a card, started on its first use on silicon and kept for the
-    /// mesh's life: a thread spawned a call cost ~0.07-0.1 ms (run `1795972743`).
+    /// 0's, one a card, started with the mesh (none on a simulator) and kept
+    /// for its life: a thread spawned a call cost ~0.07-0.1 ms (run `1795972743`).
     workers: Vec<Worker>,
     /// The last [`Mesh::on_every`]: when each card's part returned and whether it issued, for a
     /// failure's report ([`Mesh::diagnose`]). Host clock reads only; nothing on the cards.
@@ -179,12 +182,21 @@ impl<T: Transport> Mesh<T> {
     /// `lanes`: from, to and the link, the lower-numbered card at its `a` end, no Ethernet tile on
     /// two.
     fn start(
-        sessions: Vec<Session<T>>,
+        mut sessions: Vec<Session<T>>,
         lanes: &[(usize, usize, Link)],
         e1_image: &[u8],
         niu: tensix_isa::noc::niu::Niu,
     ) -> Result<Self> {
         let n = sessions.len();
+        // None on a simulator, which is not reentrant ([`Mesh::each_card`]).
+        let simulated = (sessions.iter_mut()).any(|s| s.device().transport().is_simulated());
+        let threads = if simulated { 1..1 } else { 1..n };
+        let workers = threads
+            .map(|c| {
+                Worker::spawn(c)
+                    .map_err(|e| MeshError::Refused(format!("no thread for card {c}'s work: {e}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let cards = sessions.into_iter().enumerate().map(|(c, mut session)| {
             let window = session
                 .device()
@@ -213,7 +225,7 @@ impl<T: Transport> Mesh<T> {
             }
             words.truncate(peers.len());
             Ok(Card {
-                session,
+                session: InTurns::new(session),
                 window,
                 peers,
                 words,
@@ -227,7 +239,7 @@ impl<T: Transport> Mesh<T> {
             fold: None,
             next_trace: 0,
             stopped: None,
-            workers: Vec::new(),
+            workers,
             last_issue: vec![None; n],
             proofs: Vec::new(),
         };
@@ -292,6 +304,17 @@ impl<T: Transport> Mesh<T> {
     pub fn card(&mut self, i: usize) -> &mut Session<T> {
         &mut self.cards[i].session
     }
+
+    /// Card `i`'s session, for an engine that also runs on that card alone.
+    ///
+    /// # Safety
+    ///
+    /// [`InTurns::share`]'s, every method of the mesh borrowing every card's session: none runs, and
+    /// nothing one gave is still borrowed, while the engine borrows its own.
+    pub unsafe fn share_card(&self, i: usize) -> InTurns<Session<T>> {
+        // SAFETY: this function's caller keeps the turns.
+        unsafe { self.cards[i].session.share() }
+    }
 }
 
 impl<T: Transport> Mesh<T>
@@ -299,7 +322,7 @@ where
     Session<T>: Send,
 {
     /// `f` on every card's session at once, card 0's on this thread and each
-    /// other's on a thread of the mesh's own (started once, kept), where the
+    /// other's on a thread of the mesh's own (started with it, kept), where the
     /// transports allow it (silicon: each device its own file); one
     /// after the other, card 0 first, on a simulator (ttsim is one
     /// process-wide library and is not reentrant). Each card's result, in
@@ -307,18 +330,11 @@ where
     /// For the host's per-card work around a replay that need not wait for
     /// another card: its start, a trace's inputs written, its outputs read.
     pub fn each_card<R: Send>(&mut self, f: impl Fn(usize, &mut Session<T>) -> R + Sync) -> Vec<R> {
-        let simulated = self
-            .cards
-            .iter_mut()
-            .any(|c| c.session.device().transport().is_simulated());
-        let sessions = self.cards.iter_mut().map(|c| &mut c.session);
-        if simulated {
+        let sessions = self.cards.iter_mut().map(|c| &mut *c.session);
+        if self.workers.is_empty() {
             return sessions.enumerate().map(|(c, s)| f(c, s)).collect();
         }
         let mut sessions: Vec<_> = sessions.collect();
-        for c in self.workers.len() + 1..sessions.len() {
-            self.workers.push(Worker::spawn(c));
-        }
         fan(&self.workers, &mut sessions, &f)
     }
 

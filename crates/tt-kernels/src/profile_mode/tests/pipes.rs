@@ -1,8 +1,10 @@
 //! A streamed pair's batches, NC's records and the logs spliced into the stamps.
 
 use super::*;
+use tensix_isa::dm::words;
 
 use tensix_isa::dm::op;
+use tensix_isa::dm::trace_mode::TraceFlags;
 use tensix_isa::mailbox::trace as ev;
 use tt_device::trace::TraceEvent;
 
@@ -18,7 +20,12 @@ fn cb(
     t0: u64,
     t1: u64,
 ) -> [TraceEvent; 2] {
-    let w = [op::CB, stream.word(), action.word(), 2, 0, 0, 0, 0];
+    let w = words::Buffer {
+        stream,
+        action,
+        capacity: 2,
+    }
+    .encode();
     let d = tensix_isa::dm::entry_detail(&w);
     [e(ev::ENTRY_BEGIN, d, t0), e(ev::ENTRY_END, d, t1)]
 }
@@ -27,9 +34,19 @@ fn cb(
 fn credit_entry(o: u32, word: u32, t0: u64, t1: u64) -> [TraceEvent; 2] {
     let at = tensix_isa::dm::credit_word(word);
     let w = if o == op::WAIT_CREDIT {
-        [o, at, 1, 0, 0, 0, 0, 0]
+        words::WaitCredit {
+            addr: at,
+            target: 1,
+        }
+        .encode()
     } else {
-        [o, 1, 2, at, 1, 0, 0, 0]
+        words::Credit {
+            x: 1,
+            y: 2,
+            addr: at,
+            value: 1,
+        }
+        .encode()
     };
     let d = tensix_isa::dm::entry_detail(&w);
     [e(ev::ENTRY_BEGIN, d, t0), e(ev::ENTRY_END, d, t1)]
@@ -623,7 +640,7 @@ fn the_pipeline_detail_adds_a_base_to_each_wait() {
         },
     );
     assert_eq!(
-        pipeline.trace_mode() & tensix_isa::dm::trace_mode::MODE,
+        pipeline.trace_word().mode(),
         tensix_isa::dm::trace_mode::OPS
     );
     for o in [op::KERNEL, op::KERNEL_WAIT] {
@@ -636,9 +653,9 @@ fn the_pipeline_detail_adds_a_base_to_each_wait() {
     for o in [op::WAIT_CREDIT, op::CREDIT] {
         assert_eq!((ops.stamps(o), pipeline.stamps(o)), (0, 3));
     }
-    let m = tensix_isa::dm::trace_mode::CREDITS | tensix_isa::dm::trace_mode::NC_LOG;
-    assert_eq!(pipeline.trace_mode() & m, m);
-    assert_eq!(ops.trace_mode() & m, 0);
+    let m = TraceFlags::CREDITS | TraceFlags::NC_LOG;
+    assert!(pipeline.trace_word().contains(m));
+    assert!(!ops.trace_word().flags().intersects(m));
 }
 
 #[test]

@@ -8,69 +8,38 @@
 // Signatures mirror Burn's traits, including explicit Future bounds.
 #![allow(clippy::too_many_arguments, clippy::manual_async_fn, unused_variables)]
 
-#[allow(unused_imports)]
 use burn_backend::ops::AttentionModuleOptions;
-#[allow(unused_imports)]
 use burn_backend::ops::ConvOptions;
-#[allow(unused_imports)]
 use burn_backend::ops::ConvTransposeOptions;
-#[allow(unused_imports)]
 use burn_backend::ops::DeformConv2dBackward;
-#[allow(unused_imports)]
 use burn_backend::ops::DeformConvOptions;
-#[allow(unused_imports)]
 use burn_backend::ops::GridSampleOptions;
-#[allow(unused_imports)]
 use burn_backend::ops::InterpolateOptions;
-#[allow(unused_imports)]
 use burn_backend::ops::MaxPool2dBackward;
-#[allow(unused_imports)]
 use burn_backend::ops::MaxPool2dWithIndices;
-#[allow(unused_imports)]
 use burn_backend::ops::TransactionPrimitive;
-#[allow(unused_imports)]
 use burn_backend::ops::TransactionPrimitiveData;
-#[allow(unused_imports)]
 use burn_backend::ops::UnfoldOptions;
 use burn_backend::ops::{
     ActivationOps, BoolTensorOps, FloatTensorOps, IntTensorOps, ModuleOps, QTensorOps,
     TransactionOps,
 };
-#[allow(unused_imports)]
 use burn_backend::quantization::QuantScheme;
-#[allow(unused_imports)]
 use burn_backend::quantization::QuantizationParametersPrimitive;
-#[allow(unused_imports)]
 use burn_backend::tensor::BoolTensor;
-#[allow(unused_imports)]
 use burn_backend::tensor::Device;
-#[allow(unused_imports)]
 use burn_backend::tensor::FloatTensor;
-#[allow(unused_imports)]
-use burn_backend::tensor::IndexingUpdateOp;
-#[allow(unused_imports)]
 use burn_backend::tensor::IntTensor;
-#[allow(unused_imports)]
 use burn_backend::tensor::QuantizedTensor;
-#[allow(unused_imports)]
 use burn_backend::BoolDType;
-#[allow(unused_imports)]
 use burn_backend::Distribution;
-#[allow(unused_imports)]
 use burn_backend::ExecutionError;
-#[allow(unused_imports)]
 use burn_backend::FloatDType;
-#[allow(unused_imports)]
 use burn_backend::IntDType;
-#[allow(unused_imports)]
 use burn_backend::Scalar;
-#[allow(unused_imports)]
 use burn_backend::Shape;
-#[allow(unused_imports)]
 use burn_backend::Slice;
-#[allow(unused_imports)]
 use burn_backend::TensorData;
-#[allow(unused_imports)]
 use core::future::Future;
 
 use crate::TtBackend;
@@ -4305,8 +4274,8 @@ impl ModuleOps<TtBackend> for TtBackend {
             "rfft",
             [
                 format!("signal={}", crate::unsupported::context(&signal)),
-                format!("dim={:?}", dim),
-                format!("n={:?}", n),
+                format!("dim={dim:?}"),
+                format!("n={n:?}"),
             ]
             .join("; "),
         )
@@ -4323,8 +4292,8 @@ impl ModuleOps<TtBackend> for TtBackend {
             [
                 format!("spectrum_re={}", crate::unsupported::context(&spectrum_re)),
                 format!("spectrum_im={}", crate::unsupported::context(&spectrum_im)),
-                format!("dim={:?}", dim),
-                format!("n={:?}", n),
+                format!("dim={dim:?}"),
+                format!("n={n:?}"),
             ]
             .join("; "),
         )
@@ -4717,7 +4686,7 @@ impl QTensorOps<TtBackend> for TtBackend {
             "quantize",
             [
                 format!("tensor={}", crate::unsupported::context(&tensor)),
-                format!("scheme={:?}", scheme),
+                format!("scheme={scheme:?}"),
                 format!("qparams={}", crate::unsupported::context(&qparams)),
             ]
             .join("; "),
@@ -4729,7 +4698,7 @@ impl QTensorOps<TtBackend> for TtBackend {
             "dequantize",
             [
                 format!("tensor={}", crate::unsupported::context(&tensor)),
-                format!("dtype={:?}", dtype),
+                format!("dtype={dtype:?}"),
             ]
             .join("; "),
         )
@@ -4751,7 +4720,7 @@ impl QTensorOps<TtBackend> for TtBackend {
             "q_reshape",
             [
                 format!("tensor={}", crate::unsupported::context(&tensor)),
-                format!("shape={:?}", shape),
+                format!("shape={shape:?}"),
             ]
             .join("; "),
         )
@@ -4770,7 +4739,7 @@ impl QTensorOps<TtBackend> for TtBackend {
             "q_expand",
             [
                 format!("tensor={}", crate::unsupported::context(&tensor)),
-                format!("shape={:?}", shape),
+                format!("shape={shape:?}"),
             ]
             .join("; "),
         )
@@ -4785,8 +4754,8 @@ impl QTensorOps<TtBackend> for TtBackend {
             "q_swap_dims",
             [
                 format!("tensor={}", crate::unsupported::context(&tensor)),
-                format!("dim1={:?}", dim1),
-                format!("dim2={:?}", dim2),
+                format!("dim1={dim1:?}"),
+                format!("dim2={dim2:?}"),
             ]
             .join("; "),
         )
@@ -4797,7 +4766,7 @@ impl QTensorOps<TtBackend> for TtBackend {
             "q_permute",
             [
                 format!("tensor={}", crate::unsupported::context(&tensor)),
-                format!("axes={:?}", axes),
+                format!("axes={axes:?}"),
             ]
             .join("; "),
         )
@@ -4808,7 +4777,7 @@ impl QTensorOps<TtBackend> for TtBackend {
             "q_flip",
             [
                 format!("tensor={}", crate::unsupported::context(&tensor)),
-                format!("axes={:?}", axes),
+                format!("axes={axes:?}"),
             ]
             .join("; "),
         )
@@ -4823,7 +4792,7 @@ impl QTensorOps<TtBackend> for TtBackend {
             "q_select",
             [
                 format!("tensor={}", crate::unsupported::context(&tensor)),
-                format!("dim={:?}", dim),
+                format!("dim={dim:?}"),
                 format!("indices={}", crate::unsupported::context(&indices)),
             ]
             .join("; "),
@@ -4835,7 +4804,7 @@ impl QTensorOps<TtBackend> for TtBackend {
             "q_slice",
             [
                 format!("tensor={}", crate::unsupported::context(&tensor)),
-                format!("slices={:?}", slices),
+                format!("slices={slices:?}"),
             ]
             .join("; "),
         )

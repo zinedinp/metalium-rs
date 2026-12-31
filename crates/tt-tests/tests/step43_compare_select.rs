@@ -13,6 +13,7 @@ use burn::tensor::{activation, Bool, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::{kind_sfpu::*, reference_op, Broadcast};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Pad};
 use tt_tests::backend::GATE_TILE;
 use tt_ttsim::fork_scope;
@@ -123,7 +124,7 @@ fn bool_bits(t: Tensor<Flex, 2, Bool>) -> Vec<u32> {
 /// The device's bits against Flex's: the same, or for an op that multiplies
 /// a NaN by class and a denormal flushed to its sign's zero.
 fn assert_flex(got: &[u32], want: &[u32], products: bool, what: &str) {
-    assert_flex_or(got, want, want, products, what)
+    assert_flex_or(got, want, want, products, what);
 }
 
 /// [`assert_flex`] for an op that may multiply: its lanes whose input `x` is
@@ -134,7 +135,7 @@ fn assert_flex(got: &[u32], want: &[u32], products: bool, what: &str) {
 /// the raw `x` and computes on the flushed one. Elsewhere Flex's answer, or its
 /// answer on flushed operands (`flushed`) where an intermediate is a denormal.
 fn assert_flex_or(got: &[u32], want: &[u32], flushed: &[u32], products: bool, what: &str) {
-    assert_flex_on(got, want, flushed, products, None, what)
+    assert_flex_on(got, want, flushed, products, None, what);
 }
 
 fn assert_flex_on(
@@ -214,7 +215,7 @@ fn run<T: tt_device::Transport>(
     got
 }
 
-fn op(kind: u32, scalar: f32, scalar2: f32) -> Eltwise {
+fn op(kind: SfpuOp, scalar: f32, scalar2: f32) -> Eltwise {
     Eltwise {
         kind,
         scalar,
@@ -300,8 +301,8 @@ fn the_unary_ops_are_flex_s() {
                 );
             }
             for ns in [0.01f32, -2.0] {
-                let w = bits(activation::leaky_relu(fa.clone(), ns as f64));
-                let z = bits(activation::leaky_relu(fz.clone(), ns as f64));
+                let w = bits(activation::leaky_relu(fa.clone(), f64::from(ns)));
+                let z = bits(activation::leaky_relu(fz.clone(), f64::from(ns)));
                 case(
                     op(LEAKY_RELU, ns, 0.0),
                     w,
@@ -311,7 +312,7 @@ fn the_unary_ops_are_flex_s() {
                 );
             }
             let w = bits(activation::hard_sigmoid(fa.clone(), 0.2, 0.5));
-            let z = bits(activation::hard_sigmoid(fz.clone(), 0.2, 0.5));
+            let z = bits(activation::hard_sigmoid(fz, 0.2, 0.5));
             case(
                 op(HARD_SIGMOID, 0.2, 0.5),
                 w,
@@ -335,7 +336,7 @@ fn the_unary_ops_are_flex_s() {
             );
             for v in [0.5f32, -0.0, 0.0, f32::NAN, f32::from_bits(1)] {
                 let f = &fa;
-                let cases: [(u32, Vec<u32>); 6] = [
+                let cases: [(SfpuOp, Vec<u32>); 6] = [
                     (EQ_S, bool_bits(f.clone().equal_elem(v))),
                     (NE_S, bool_bits(f.clone().not_equal_elem(v))),
                     (GT_S, bool_bits(f.clone().greater_elem(v))),
@@ -393,7 +394,7 @@ fn comparisons_and_masks_are_flex_s_with_broadcasts() {
             let (fa, fb) = (flex(&av, r, c), flex(&bv, r, c));
             let (frow, fcol) = (flex(&rowv, 1, c), flex(&colv, r, 1));
             type Cmp = fn(Tensor<Flex, 2>, Tensor<Flex, 2>) -> Tensor<Flex, 2, Bool>;
-            let cmps: [(u32, Cmp); 6] = [
+            let cmps: [(SfpuOp, Cmp); 6] = [
                 (EQ, |x, y| x.equal(y)),
                 (NE, |x, y| x.not_equal(y)),
                 (GT, |x, y| x.greater(y)),
@@ -470,7 +471,7 @@ fn comparisons_and_masks_are_flex_s_with_broadcasts() {
                 c,
                 &what,
             );
-            let want = bits(fa.clone().mask_where(flex_mask(&mv, r, c), flex(&vv, r, c)));
+            let want = bits(fa.mask_where(flex_mask(&mv, r, c), flex(&vv, r, c)));
             assert_flex(&got, &want, false, &what);
         }
     });

@@ -41,7 +41,7 @@ use crate::l1::{Buf, Plan, Requirements};
 use crate::runtime::{word_bytes, RoleImages, SemaphoreInit};
 use std::ops::Range;
 use std::time::{Duration, Instant};
-use tensix_isa::backend::{self, Before};
+use tensix_isa::backend::{self, Before, Gpr};
 use tensix_isa::isa::Instruction;
 use tensix_isa::mailbox::guard::{self, Guard, PollMode};
 use tensix_isa::mailbox::role::Mailbox;
@@ -55,55 +55,27 @@ use tt_device::tlb::WindowKind;
 use tt_device::{Device, Transport, TransportError};
 
 /// Why a guarded run could not be built or did not finish.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum AtomicsError {
-    Transport(TransportError),
+    #[error("{0}")]
+    Transport(#[from] TransportError),
     /// The program or its guard was refused before anything ran.
+    #[error("refused: {0}")]
     Refused(String),
     /// A bad atomic operand.
-    Operand(AtomicError),
+    #[error("{0}")]
+    Operand(#[from] AtomicError),
     /// The setup run (semaphore initialisation) did not finish.
+    #[error("setup run: {0}")]
     Setup(WaitError),
     /// A role panicked.
-    Panicked {
-        thread: usize,
-        code: u32,
-    },
+    #[error("role {thread} panicked with code {code:#x}")]
+    Panicked { thread: usize, code: u32 },
     /// The host's own budget expired waiting for `what`. The cores are left
     /// running; call [`Launch::abort`].
-    HostTimeout {
-        what: String,
-    },
+    #[error("host timed out waiting for {what}")]
+    HostTimeout { what: String },
 }
-
-impl From<TransportError> for AtomicsError {
-    fn from(e: TransportError) -> Self {
-        AtomicsError::Transport(e)
-    }
-}
-
-impl From<AtomicError> for AtomicsError {
-    fn from(e: AtomicError) -> Self {
-        AtomicsError::Operand(e)
-    }
-}
-
-impl std::fmt::Display for AtomicsError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            AtomicsError::Transport(e) => write!(f, "{e}"),
-            AtomicsError::Refused(why) => write!(f, "refused: {why}"),
-            AtomicsError::Operand(e) => write!(f, "{e}"),
-            AtomicsError::Setup(e) => write!(f, "setup run: {e}"),
-            AtomicsError::Panicked { thread, code } => {
-                write!(f, "role {thread} panicked with code {code:#x}")
-            }
-            AtomicsError::HostTimeout { what } => write!(f, "host timed out waiting for {what}"),
-        }
-    }
-}
-
-impl std::error::Error for AtomicsError {}
 
 /// Role-side polls per second of a guarded run on silicon.
 ///
@@ -260,9 +232,13 @@ impl GuardedProgram {
                 )));
             }
             let word = Guard::of(Mailbox::of(thread as u32)).complete_word();
-            words.extend(backend::set_gpr(reg_addr, (word / 16) as u32).expect("reserved GPR"));
-            words.extend(backend::set_gpr(reg_off, 0).expect("reserved GPR"));
-            words.extend(backend::set_gpr(reg_data, guard::COMPLETE_TOKEN).expect("reserved GPR"));
+            for (reg, value) in [
+                (reg_addr, (word / 16) as u32),
+                (reg_off, 0),
+                (reg_data, guard::COMPLETE_TOKEN),
+            ] {
+                words.extend(backend::set_gpr(gpr(reg), value));
+            }
             words.push(
                 scalar::store_indirect_l1(
                     TransferWidth::Word,
@@ -315,7 +291,7 @@ impl GuardedProgram {
         Guard::of(Mailbox::of(self.thread as u32)).arm_writes(
             self.spec.deadline_polls,
             self.spec.grace_polls,
-            self.complete.index() as u32,
+            u32::from(self.complete.index()),
             self.spec.mode,
         )
     }
@@ -515,7 +491,7 @@ pub fn start<T: Transport, N: NocId>(
         |s| s == status::DONE,
     )?;
     if let Err(e) = done {
-        for (core, _, _) in images.iter() {
+        for (core, _, _) in images {
             dev.set_core_reset(&w, tile, *core, true)?;
         }
         return Err(AtomicsError::Setup(e));
@@ -719,7 +695,7 @@ impl<N: NocId> Launch<N> {
                 });
             }
             dev.tick(CYCLES_PER_POLL);
-            waited += CYCLES_PER_POLL as u64;
+            waited += u64::from(CYCLES_PER_POLL);
         }
     }
 
@@ -792,18 +768,23 @@ pub fn block(req: &mut Requirements, name: &'static str, live: Range<u32>) -> Bu
 
 /// The checked [`Region16`] where `plan` put `buf`.
 pub fn region(plan: &Plan, buf: Buf) -> Result<Region16, AtomicError> {
-    Region16::new(plan.addr(buf))
+    Region16::new(plan.addr(buf).into())
+}
+
+/// The GPR an atomic names as `reg`.
+fn gpr(reg: u32) -> Gpr {
+    Gpr::new(reg).expect("a thread has 64 GPRs")
 }
 
 /// The prologue that points `addr_reg` at `region`: a whole-GPR write, so no
 /// earlier value survives.
 pub fn point_at(addr_reg: u32, region: Region16) -> [Instruction; 2] {
-    backend::set_gpr(addr_reg, region.gpr_value()).expect("GPR checked by the caller's operand")
+    backend::set_gpr(gpr(addr_reg), region.gpr_value())
 }
 
 /// A `Before::EVERYTHING` wait on the Scalar Unit: C0.
 pub fn drain() -> Instruction {
-    backend::wait_for_scalar(Before::EVERYTHING).expect("named bits")
+    backend::wait_for_scalar(Before::EVERYTHING)
 }
 
 #[cfg(test)]
@@ -873,7 +854,7 @@ mod tests {
             .unwrap()
             .1;
         assert_eq!(mode, PollMode::L1Word as u32);
-        let reserved = backend::set_gpr(guard::RESERVED_GPRS[1], 1).unwrap();
+        let reserved = backend::set_gpr(gpr(guard::RESERVED_GPRS[1]), 1);
         assert!(GuardedProgram::new(2, &reserved, l1, done()).is_err());
         // The semaphore designs have no such reservation.
         assert!(GuardedProgram::new(2, &reserved, spec(), done()).is_ok());

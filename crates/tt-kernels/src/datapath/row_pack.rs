@@ -1,12 +1,14 @@
 //! Rows out of `Dst`: face order from a tileized block, and untilize.
 
 use super::dst_tile::{pack_out_code, TILE_DATUMS, TILE_DST_ROWS};
-use super::pack::{pack_config, set_adc_x_pack, DST_ROW_BYTES};
+use super::pack::{pack_config, pacr, set_adc_x_pack, DST_ROW_BYTES};
 use super::{config_program, state_id};
-use tensix_isa::backend::{ConfigWords, ThreadConfigEntry};
+use crate::emit;
+use tensix_isa::adc::{self, Coordinates, Targets, ZwCoordinates};
+use tensix_isa::backend::ConfigWords;
 use tensix_isa::cfg::generated::{global, pack0, thcon, thread};
 use tensix_isa::isa::generated::encode;
-use tensix_isa::isa::Instruction;
+use tensix_isa::isa::{Bits, Instruction};
 use tensix_isa::tile::L1Format;
 
 // ---- rows out of `Dst`: face order from a tileized block, and untilize (row layout) ----
@@ -145,21 +147,14 @@ fn pack_addr_mod(entry: usize, m: PackAddrMod) -> Instruction {
             ADDR_MOD_PACK_SEC3_ZdstIncr,
         ],
     ][entry];
-    ThreadConfigEntry::zeroed(ysrc_incr.addr32())
-        .set(ysrc_incr, m.ysrc_incr)
-        .unwrap()
-        .set(ysrc_clear, u16::from(m.ysrc_clear))
-        .unwrap()
-        .set(zsrc_incr, u16::from(m.zsrc_incr))
-        .unwrap()
-        .set(zsrc_clear, u16::from(m.zsrc_clear))
-        .unwrap()
-        .set(ydst_incr, m.ydst_incr)
-        .unwrap()
-        .set(zdst_incr, u16::from(m.zdst_incr))
-        .unwrap()
-        .encode()
-        .unwrap()
+    emit::thread_entry(&[
+        (ysrc_incr, m.ysrc_incr),
+        (ysrc_clear, u16::from(m.ysrc_clear)),
+        (zsrc_incr, u16::from(m.zsrc_incr)),
+        (zsrc_clear, u16::from(m.zsrc_clear)),
+        (ydst_incr, m.ydst_incr),
+        (zdst_incr, u16::from(m.zdst_incr)),
+    ])
 }
 
 /// Both packer ADC channels' X range for whole 16-datum rows, and Y, Z and W of both
@@ -167,31 +162,18 @@ fn pack_addr_mod(entry: usize, m: PackAddrMod) -> Instruction {
 fn pack_adcs_from_zero() -> [Instruction; 3] {
     [
         set_adc_x_pack(0, 15),
-        encode::Setadcxy::ZERO.pk(1).y0(1).y1(1).encode().unwrap(),
-        encode::Setadczw::ZERO
-            .pk(1)
-            .z0(1)
-            .w0(1)
-            .z1(1)
-            .w1(1)
-            .encode()
-            .unwrap(),
+        adc::zero(Targets::PACKERS, Coordinates::ROWS),
+        adc::zero_zw(Targets::PACKERS, ZwCoordinates::ALL),
     ]
 }
 
 /// A packer program around `body`: the previous pack drained, `words` written, the write
 /// landed before `body`'s first `PACR` ([`pack_tile_from_dst`]'s shape).
 pub fn pack_with_config(words: &ConfigWords, body: &[Instruction]) -> Vec<Instruction> {
-    use tensix_isa::backend::{self, Before};
-    let mut p = vec![backend::wait_for_packer(Before::CONFIG).unwrap()];
+    use tensix_isa::backend::Before;
+    let mut p = vec![emit::wait_for_packer(Before::CONFIG)];
     p.extend(config_program(words));
-    p.push(
-        backend::stallwait(
-            backend::block::PACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
-    );
+    p.push(emit::wait_for_config(Before::PACKER));
     p.extend_from_slice(body);
     p
 }
@@ -252,17 +234,13 @@ pub fn pack_face_order_config_as(
         u64::from(tiles - 1) * u64::from(tile_stride_bytes) + u64::from(bytes),
     )?;
     pack_config(words, l1_dest);
-    words
-        .set(thcon::THCON_SEC0_REG1_Out_data_format, pack_out_code(out))
-        .unwrap()
-        .set(global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, dst_row)
-        .unwrap()
-        .set(pack0::PCK0_ADDR_CTRL_ZW_REG_0_Zstride, 32 * DST_ROW_BYTES)
-        .unwrap()
-        .set(pack0::PCK0_ADDR_CTRL_XY_REG_1_Ystride, tile_stride_bytes)
-        .unwrap()
-        .set(pack0::PACK_COUNTERS_SEC0_pack_reads_per_xy_plane, 2)
-        .unwrap();
+    emit::built(words.set_all(&[
+        (thcon::THCON_SEC0_REG1_Out_data_format, pack_out_code(out)),
+        (global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, dst_row),
+        (pack0::PCK0_ADDR_CTRL_ZW_REG_0_Zstride, 32 * DST_ROW_BYTES),
+        (pack0::PCK0_ADDR_CTRL_XY_REG_1_Ystride, tile_stride_bytes),
+        (pack0::PACK_COUNTERS_SEC0_pack_reads_per_xy_plane, 2),
+    ]));
     Ok(())
 }
 
@@ -310,22 +288,19 @@ pub fn pack_face_order_body(tiles: u32) -> Vec<Instruction> {
     p.extend(pack_adcs_from_zero());
     for _ in 0..tiles {
         for face in 0..4u32 {
-            let mask = if face % 2 == 0 { 0b0101 } else { 0b1010 };
+            let mask = if face % 2 == 0 {
+                Bits::of::<0b0101>()
+            } else {
+                Bits::of::<0b1010>()
+            };
             for group in 0..8u32 {
                 let addr_mod = match (group, face) {
-                    (0..=6, _) => 0,
-                    (_, 0 | 2) => 1,
-                    (_, 1) => 2,
-                    _ => 3,
+                    (0..=6, _) => Bits::ZERO,
+                    (_, 0 | 2) => Bits::ONE,
+                    (_, 1) => Bits::of::<2>(),
+                    _ => Bits::of::<3>(),
                 };
-                p.push(
-                    encode::Pacr::ZERO
-                        .read_intf_sel(mask)
-                        .addr_mod(addr_mod)
-                        .last(u32::from(face == 3 && group == 7))
-                        .encode()
-                        .unwrap(),
-                );
+                p.push(pacr(mask, addr_mod, face == 3 && group == 7));
             }
         }
     }
@@ -381,19 +356,14 @@ pub fn pack_rows_untilized_config(
         31 * u64::from(row_pitch_bytes) + u64::from(TILE_ROW_BYTES * tiles),
     )?;
     pack_config(words, l1_first_row);
-    words
-        .set(global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, dst_row)
-        .unwrap()
-        .set(pack0::PCK0_ADDR_CTRL_XY_REG_0_Ystride, 4 * DST_ROW_BYTES)
-        .unwrap()
-        .set(pack0::PCK0_ADDR_CTRL_ZW_REG_0_Zstride, 16 * DST_ROW_BYTES)
-        .unwrap()
-        .set(pack0::PCK0_ADDR_CTRL_XY_REG_1_Ystride, row_pitch_bytes)
-        .unwrap()
-        .set(pack0::PCK0_ADDR_CTRL_ZW_REG_1_Zstride, TILE_ROW_BYTES)
-        .unwrap()
-        .set(pack0::PACK_COUNTERS_SEC0_pack_reads_per_xy_plane, 1)
-        .unwrap();
+    emit::built(words.set_all(&[
+        (global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, dst_row),
+        (pack0::PCK0_ADDR_CTRL_XY_REG_0_Ystride, 4 * DST_ROW_BYTES),
+        (pack0::PCK0_ADDR_CTRL_ZW_REG_0_Zstride, 16 * DST_ROW_BYTES),
+        (pack0::PCK0_ADDR_CTRL_XY_REG_1_Ystride, row_pitch_bytes),
+        (pack0::PCK0_ADDR_CTRL_ZW_REG_1_Zstride, TILE_ROW_BYTES),
+        (pack0::PACK_COUNTERS_SEC0_pack_reads_per_xy_plane, 1),
+    ]));
     Ok(())
 }
 
@@ -415,7 +385,7 @@ pub fn pack_rows_untilized_config(
 /// `SETADCXY` sets output Y back to row 0 and `SETADCZW` output Z to the tile's index.
 /// Input Y carries on (tile `k` starts at `Dst` row `64 k`).
 pub fn pack_rows_untilized_body(tiles: u32) -> Vec<Instruction> {
-    use tensix_isa::backend::{self, Before};
+    use tensix_isa::backend::Before;
     assert!(
         (1..=PACK_CHUNK_MAX_TILES).contains(&tiles),
         "1..=8 tiles a chunk"
@@ -447,48 +417,29 @@ pub fn pack_rows_untilized_body(tiles: u32) -> Vec<Instruction> {
     p.extend(pack_adcs_from_zero());
     for tile in 0..tiles {
         if tile > 0 {
-            p.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
-            p.push(
-                encode::Setadcxy::ZERO
-                    .pk(1)
-                    .y1(1)
-                    .y1_val(0)
-                    .encode()
-                    .unwrap(),
-            );
-            p.push(
-                encode::Setadczw::ZERO
-                    .pk(1)
-                    .z1(1)
-                    .z1_val(tile)
-                    .encode()
-                    .unwrap(),
-            );
+            p.push(emit::wait_for_packer(Before::EVERYTHING));
+            p.push(adc::zero(
+                Targets::PACKERS,
+                Coordinates {
+                    y1: true,
+                    ..Coordinates::NONE
+                },
+            ));
+            p.push(emit::built(
+                encode::Setadczw::ZERO.pk(1).z1(1).z1_val(tile).encode(),
+            ));
         }
         for r in 0..32u32 {
-            let mask = 1 << (r % 4);
+            let mask = Bits::low(1 << (r % 4));
             let addr_mod = if r % 16 == 15 {
-                3
+                Bits::of::<3>()
             } else if r % 4 == 3 {
-                2
+                Bits::of::<2>()
             } else {
-                1
+                Bits::ONE
             };
-            p.push(
-                encode::Pacr::ZERO
-                    .read_intf_sel(mask)
-                    .addr_mod(0)
-                    .encode()
-                    .unwrap(),
-            );
-            p.push(
-                encode::Pacr::ZERO
-                    .read_intf_sel(mask)
-                    .addr_mod(addr_mod)
-                    .last(1)
-                    .encode()
-                    .unwrap(),
-            );
+            p.push(pacr(mask, Bits::ZERO, false));
+            p.push(pacr(mask, addr_mod, true));
         }
     }
     p

@@ -272,10 +272,12 @@ fn with_op<T: tt_device::Transport, R>(
             q,
             &segments,
             &chains,
-            [D, lb, DV],
+            &tt_kernels::attention::OnlineHeads {
+                dims: [D, lb, DV],
+                scale: 1.0,
+                fidelity: Fidelity::HiFi2,
+            },
             [HEADS * crate::T, DV],
-            1.0,
-            Fidelity::HiFi2,
             BUDGET,
         )
         .unwrap()
@@ -297,7 +299,7 @@ fn credits<T: tt_device::Transport>(s: &mut Session<T>) -> Vec<u32> {
         .iter()
         .flat_map(|&t| (0..tensix_isa::dm::CREDIT_WORDS).map(move |i| (t, i)))
         .map(|(t, i)| {
-            d.read32(&w, t, tensix_isa::dm::credit_word(i) as u64)
+            d.read32(&w, t, u64::from(tensix_isa::dm::credit_word(i)))
                 .unwrap()
         })
         .collect();
@@ -557,7 +559,7 @@ type Card<'a> = Session<tt_ttsim::LibTtsim<'a>>;
 type Card = Session<tt_kmd::Kmd>;
 
 #[cfg(not(feature = "silicon"))]
-fn on(units: usize, check: impl FnOnce(&mut Card)) {
+fn on(units: usize, check: impl FnOnce(&mut Card<'_>)) {
     if let Err(e) = fork_scope(|| {
         let mut sim = tt_ttsim::Simulator::open().unwrap();
         let dev = tt_device::Device::open(sim.transport()).unwrap();
@@ -752,7 +754,7 @@ fn a_model_s_attention_is_one_op_within_the_products_fidelity() {
                 check("its composition", &read(composed));
             }
             // Rows that are not whole tiles compose, and say so.
-            let short = q.clone().narrow(2, 0, 20);
+            let short = q.narrow(2, 0, 20);
             let k = host(vec![0.0; 32 * D * KV], [32, KV * D], DType::F32).unsqueeze::<3>();
             let segment = burn_tt::BoundedKeys {
                 k: by_head(k.clone(), KV),

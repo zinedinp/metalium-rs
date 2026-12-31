@@ -1,4 +1,4 @@
-//! A grouped product (`Session::matmul_grouped`, `tensor::matmul_grouped`;
+//! A grouped product (`Session::matmul_grouped`, `tensor::GroupedProduct`;
 //! `docs/guide/mixture-of-experts.md`): `A`'s tile rows are pages of
 //! tokens, and page `p` is multiplied by the block of a weight that row `p` of an id tensor names on
 //! the card, a mixture-of-experts layer's experts streamed once a page rather than once a token.
@@ -17,7 +17,7 @@ use tensix_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
-use tt_kernels::tensor::{DramTensor, Elem, Routed};
+use tt_kernels::tensor::{DramTensor, Elem, Grouped, Routed};
 use tt_tests::kept::runs_again;
 use tt_ttsim::fork_scope;
 
@@ -166,8 +166,19 @@ fn check_shape(mode: Routed, format: TileFormat, pid: &[u32], [block, k, n]: [us
         let wt = stored(s, &w, [wr, wc], format);
         let ids = s.upload_bits(&pid, pages, 1, Elem::I32).unwrap();
         let got = runs_again(s, "a grouped product", |s| {
-            s.matmul_grouped(&at, &wt, &ids, block, mode, Fidelity::HiFi4, Elem::F32)
-                .unwrap()
+            s.matmul_grouped(
+                &Grouped {
+                    a: &at,
+                    b: &wt,
+                    pid: &ids,
+                    block,
+                    mode,
+                    skip: None,
+                },
+                Fidelity::HiFi4,
+                Elem::F32,
+            )
+            .unwrap()
         });
         let got = s.download(&got).unwrap();
         let want = oracle(s, &a, acols, &w, [wr, wc], &pid, block, mode, format);
@@ -204,7 +215,18 @@ fn check_shape(mode: Routed, format: TileFormat, pid: &[u32], [block, k, n]: [us
                 Elem::I32,
             )
             .unwrap();
-        let refused = s.matmul_grouped(&at, &wt, &bad, block, mode, Fidelity::HiFi4, Elem::F32);
+        let refused = s.matmul_grouped(
+            &Grouped {
+                a: &at,
+                b: &wt,
+                pid: &bad,
+                block,
+                mode,
+                skip: None,
+            },
+            Fidelity::HiFi4,
+            Elem::F32,
+        );
         let refused = refused.and_then(|c| s.download(&c).map(|_| ()));
         assert!(
             refused.is_err(),
@@ -235,7 +257,7 @@ fn grouped_rows_bfp8() {
 
 /// More pages than the session's 8 units (a unit's pages one after another, each but its first
 /// page's first block waiting for the page before), and several blocks a page (its `A` held
-/// across them, `record::GATHER_A_RESIDENT`): the layout Inkling 2 Mini's chunks take.
+/// across them, `record::GatherFlags::A_RESIDENT`): the layout Inkling 2 Mini's chunks take.
 const MANY: [u32; 12] = [3, 0, 0, 1, 2, 2, 2, 3, 1, 0, 3, 3];
 
 #[test]

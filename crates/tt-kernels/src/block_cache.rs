@@ -18,13 +18,17 @@
 //! All of it moves data and computes nothing: bit for bit.
 
 use tensix_isa::backend::{self, Before, ConfigWords};
-use tensix_isa::dm::{op, record, TILE_DATA, TILE_SLOT};
-use tensix_isa::isa::generated::encode;
-use tensix_isa::isa::Instruction;
+use tensix_isa::dm::record::{ScatterRowsFlags, ScatterRowsWord, SelectRowsFlags, SelectRowsWord};
+use tensix_isa::dm::{record, words, TILE_SLOT};
+use tensix_isa::isa::generated::typed;
+use tensix_isa::isa::{Bits, Instruction};
+use tensix_isa::l1::{SLOT_BYTES, SLOT_DATA};
 use tensix_isa::sync::{self, Unit};
 use tensix_isa::tile::L1Format;
 
 use crate::datapath as dp;
+use crate::emit;
+use crate::job::{read_part, read_tile, slot, write_part};
 use crate::matmul;
 use crate::memo::KeptPrograms;
 use crate::sfpu::kernel as sk;
@@ -45,7 +49,7 @@ fn shape_error(what: impl std::fmt::Display) -> TensorError {
 }
 
 /// `(bytes a value, bytes a slot's values)` of a cache of `kv`.
-pub(crate) fn sizes(kv: Elem) -> Result<(usize, u64)> {
+pub(crate) fn sizes(kv: Elem) -> Result<(usize, u32)> {
     match kv {
         Elem::BF16 => Ok((2, 2048)),
         Elem::F32 => Ok((4, 4096)),
@@ -58,27 +62,26 @@ pub(crate) fn sizes(kv: Elem) -> Result<(usize, u64)> {
 pub(crate) fn read_blocks(
     cache: &DramTensor,
     h: usize,
-    idx: u64,
+    idx: u32,
     count: usize,
-    to: u64,
+    to: u32,
 ) -> [[u32; 8]; 3] {
-    let half = if cache.elem == Elem::BF16 {
-        record::SELECT_ROWS_BF16
-    } else {
-        0
-    };
+    let mut word = SelectRowsWord::dense(0);
+    if cache.elem == Elem::BF16 {
+        word = word.with(SelectRowsFlags::BF16);
+    }
     let r = cache.tensor_ref().encode();
     [
-        [
-            record::SELECT_ROWS,
-            idx as u32,
-            count as u32,
-            cache.grid()[0] as u32,
-            h as u32,
-            32,
-            to as u32,
-            record::SELECT_ROWS_DENSE | half,
-        ],
+        record::SelectRows {
+            idx_at: idx,
+            count: count as u32,
+            bound: cache.grid()[0] as u32,
+            j0: h as u32,
+            cols: 32,
+            stage_at: to,
+            word,
+        }
+        .encode(),
         r[0],
         r[1],
     ]
@@ -88,8 +91,8 @@ pub(crate) fn read_blocks(
 /// apart, its slot's index)`, packed as tiles of `kv` at `out + index b_slot`, as one step. The
 /// slots must be consecutive. BF16 goes through `SrcA` and `MOVA2D` into 32-bit `Dst`, which widens
 /// every pattern exactly, F32 by `UnpackToDst`: data movement only, bit for bit either way.
-pub(crate) fn tile_step(blocks: &[u64], pitch: u32, out: u64, kv: Elem) -> Result<Step> {
-    static KEPT: KeptPrograms<(Vec<u64>, u32, u64, Elem), Step> =
+pub(crate) fn tile_step(blocks: &[u32], pitch: u32, out: u32, kv: Elem) -> Result<Step> {
+    static KEPT: KeptPrograms<(Vec<u32>, u32, u32, Elem), Step> =
         KeptPrograms::new("block tileize steps");
     KEPT.get_or_try_build((blocks.to_vec(), pitch, out, kv), (), |keep, k, ()| {
         let (blocks, pitch, out, kv) = k;
@@ -100,9 +103,9 @@ pub(crate) fn tile_step(blocks: &[u64], pitch: u32, out: u64, kv: Elem) -> Resul
 
 /// [`tile_step`]'s programs, and what its semaphores start as.
 fn tile_roles(
-    blocks: &[u64],
+    blocks: &[u32],
     pitch: u32,
-    out: u64,
+    out: u32,
     kv: Elem,
 ) -> Result<([Vec<Instruction>; 3], Vec<crate::runtime::SemaphoreInit>)> {
     /// Tiles `Dst` holds at a time: half of it, the other half being packed.
@@ -114,9 +117,9 @@ fn tile_roles(
     let (format, slot) = match kv {
         Elem::BF16 => (
             L1Format::Bf16,
-            tensix_isa::format::TileFormat::BF16.slot_bytes(),
+            tensix_isa::format::TileFormat::BF16.l1_slot(),
         ),
-        _ => (L1Format::Fp32, TILE_SLOT),
+        _ => (L1Format::Fp32, SLOT_BYTES),
     };
     let bf16 = format == L1Format::Bf16;
     let into = if bf16 {
@@ -133,13 +136,12 @@ fn tile_roles(
     };
     unpack.extend(dp::clear_unpacker0_adcs());
     let mut words = ConfigWords::new();
-    dp::unpack_tileize_block_config(&mut words, format, into, blocks[0], pitch).map_err(refused)?;
+    dp::unpack_tileize_block_config(&mut words, format, into, blocks[0].into(), pitch)
+        .map_err(refused)?;
     use tensix_isa::cfg::generated::alu;
-    words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
+    emit::built(words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1));
     if bf16 {
-        words
-            .set(alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 1)
-            .unwrap();
+        emit::built(words.set(alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 1));
     }
     unpack.extend(dp::config_program(&words));
     let mut math = if bf16 {
@@ -162,27 +164,24 @@ fn tile_roles(
         for (i, &first) in group.iter().enumerate() {
             let to = row + i as u32 * dp::TILE_DST_ROWS;
             if bf16 {
-                unpack.extend(dp::unpack_tileize_block_to_srca(first, true).map_err(refused)?);
-                let (_, mut loaded) = banks
-                    .unpack_a(encode::UnpacrRegular::ZERO.multi_context_mode(1))
-                    .unwrap();
+                unpack
+                    .extend(dp::unpack_tileize_block_to_srca(first.into(), true).map_err(refused)?);
+                let (_, mut loaded) = banks.unpack_a(dp::UNPACK);
                 for r in 0..8 {
-                    let (i, next) = loaded
-                        .mova2d(
-                            encode::Mova2D::ZERO
-                                .move8_rows(1)
-                                .src_row(8 * r)
-                                .dst_row(to + 8 * r),
-                        )
-                        .unwrap();
+                    let (i, next) = loaded.mova2d(typed::Mova2D {
+                        move8_rows: Bits::ONE,
+                        src_row: emit::src_row(8 * r),
+                        dst_row: emit::dst_row(to + 8 * r),
+                        ..typed::Mova2D::ZERO
+                    });
                     math.push(i);
                     loaded = next;
                 }
-                let (i, next) = loaded.release_a().unwrap();
+                let (i, next) = loaded.release_a();
                 math.push(i);
                 banks = next;
             } else {
-                unpack.extend(dp::unpack_tileize_block_to_dst(first, to).map_err(refused)?);
+                unpack.extend(dp::unpack_tileize_block_to_dst(first.into(), to).map_err(refused)?);
             }
         }
         if bf16 {
@@ -194,10 +193,10 @@ fn tile_roles(
         let mut words = ConfigWords::new();
         dp::pack_face_order_config_as(
             &mut words,
-            out + (g * GROUP) as u64 * slot + TILE_DATA,
+            (out + (g * GROUP) as u32 * slot + SLOT_DATA).into(),
             row,
             group.len() as u32,
-            slot as u32,
+            slot,
             format,
         )
         .map_err(|e| shape_error(format!("a face-order pack: {e:?}")))?;
@@ -208,15 +207,15 @@ fn tile_roles(
         pack.extend(sync::post_after(Unit::Packer, sems.free));
     }
     debug_assert!(groups > 0);
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     // Left as a plain tile unpack configures it: no later program inherits the tileize.
     let mut plain = ConfigWords::new();
     dp::tile_unpack_config(&mut plain, blocks[0]);
     unpack.extend(dp::config_program(&plain));
     if bf16 {
-        math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+        math.push(backend::wait_for_matrix(Before::EVERYTHING));
     }
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     // The place added, taken back: every semaphore as it was found.
     pack.extend(sync::take(sems.free, Before::PACKER));
     Ok(([unpack, math, pack], layout.init))
@@ -265,44 +264,24 @@ pub fn write_blocks(
         )));
     }
     let (datum, _) = sizes(cache.elem)?;
-    let (dt, pitch, line) = (d / 32, (d * datum) as u64, (16 * datum) as u64);
+    let (dt, pitch, line) = (d / 32, (d * datum) as u32, (16 * datum) as u32);
     let mut req = crate::l1::Requirements::new(1);
     let idx = req.scratch("block write positions", 2 * TILE_SLOT, 64, 0..1);
     let tiles = req.scratch("block write tiles", 2 * dt as u64 * TILE_SLOT, 64, 0..1);
     let run = 32 * pitch + 64;
-    let rows = req.scratch("block write rows", 2 * run, 64, 0..1);
+    let rows = req.scratch("block write rows", 2 * u64::from(run), 64, 0..1);
     let plan = req.plan(crate::l1::arena()).map_err(shape_error)?;
     let [idx, tiles, rows] = [idx, tiles, rows].map(|b| plan.addr(b));
-    let ports = tensix_isa::dram::PORTS as u32;
-    let read = |range: tensix_isa::dram::DramRange, skip: u64, len: u64, to: u64, port: usize| {
-        [
-            op::READ,
-            range.channel().index() as u32,
-            port as u32 % ports,
-            (range.offset() + skip) as u32,
-            (to + skip) as u32,
-            len as u32,
-            0,
-            0,
-        ]
-    };
-    let flags = record::scatter_rows_dense(block as u32)
-        | if cache.elem == Elem::BF16 {
-            record::SCATTER_ROWS_BF16
-        } else {
-            0
-        }
-        | if column {
-            record::SCATTER_ROWS_COLUMN
-        } else {
-            0
-        };
+    let mut flags = ScatterRowsFlags::empty();
+    flags.set(ScatterRowsFlags::BF16, cache.elem == Elem::BF16);
+    flags.set(ScatterRowsFlags::COLUMN, column);
+    let word = ScatterRowsWord::dense(block as u32).with(flags);
     let to = cache.tensor_ref().encode();
     let batch = |b: usize, h: usize| {
         let count = 32.min(t - 32 * b);
-        let slot = (b % 2) as u64;
-        let (at, tiles) = (idx + slot * TILE_SLOT, tiles + slot * dt as u64 * TILE_SLOT);
-        let stage = rows + slot * run + TILE_DATA;
+        let half = b % 2;
+        let (at, tiles) = (slot(idx, half), slot(tiles, half * dt));
+        let stage = rows + half as u32 * run + SLOT_DATA;
         let index = if column {
             positions.tile(b, 0)
         } else {
@@ -310,21 +289,15 @@ pub fn write_blocks(
         };
         // Sixteen or fewer lie in face 0 alone.
         let mut gather = vec![match (count, column) {
-            (1..=16, true) => read(index, TILE_DATA, count as u64 * 64, at, 0),
-            (1..=16, false) => read(index, TILE_DATA, 64, at, 0),
-            _ => read(index, 0, index.len(), at, 0),
+            (1..=16, true) => read_part(index, SLOT_DATA..SLOT_DATA + count as u32 * 64, 0, at),
+            (1..=16, false) => read_part(index, SLOT_DATA..SLOT_DATA + 64, 0, at),
+            _ => read_tile(index, at, 0),
         }];
         let [r0, c0] = [heads[h][0] + 32 * b, heads[h][1]];
         let first = r0 % 32;
         for c in 0..dt {
             let range = values.tile(r0 / 32, c0 / 32 + c);
-            gather.push(read(
-                range,
-                0,
-                range.len(),
-                tiles + c as u64 * TILE_SLOT,
-                c + 1,
-            ));
+            gather.push(read_tile(range, slot(tiles, c), c + 1));
         }
         // Each face's lines of the rows, laid along them.
         for c in 0..dt {
@@ -336,41 +309,47 @@ pub fn write_blocks(
                     continue;
                 }
                 for side in 0..2 {
-                    let face = (from / 16 * 2 + side) as u64;
-                    let src = tiles
-                        + c as u64 * TILE_SLOT
-                        + TILE_DATA
-                        + (face * 16 + from as u64 % 16) * line;
+                    let face = (from / 16 * 2 + side) as u32;
+                    let src = slot(tiles, c) + SLOT_DATA + (face * 16 + from as u32 % 16) * line;
                     let dst =
-                        stage + (from - first) as u64 * pitch + (c as u64 * 2 + side as u64) * line;
+                        stage + (from - first) as u32 * pitch + (c as u32 * 2 + side as u32) * line;
                     let reps = (end - from) as u32;
-                    let (reps, strides) = match reps {
-                        1 => (0, 0),
-                        n => (n, op::copy_rep_strides(line as u16, pitch as u16)),
+                    let (reps, steps) = match reps {
+                        1 => (0, words::RepSteps::NONE),
+                        n => (
+                            n,
+                            words::RepSteps {
+                                src: line as u16,
+                                dst: pitch as u16,
+                            },
+                        ),
                     };
-                    gather.push([
-                        op::COPY_WORDS,
-                        src as u32,
-                        dst as u32,
-                        line as u32 / 4,
-                        4,
-                        4,
-                        reps,
-                        strides,
-                    ]);
+                    gather.push(
+                        words::L1Copy {
+                            op: words::CopyOp::Words,
+                            src,
+                            dst,
+                            count: line / 4,
+                            src_stride: 4,
+                            dst_stride: 4,
+                            reps,
+                            steps,
+                        }
+                        .encode(),
+                    );
                 }
             }
         }
-        let write = [
-            record::SCATTER_ROWS,
-            at as u32,
-            count as u32,
-            (blocks * block) as u32,
-            h as u32,
-            1,
-            stage as u32,
-            flags,
-        ];
+        let write = record::ScatterRows {
+            idx_at: at,
+            count: count as u32,
+            bound: (blocks * block) as u32,
+            j0: h as u32,
+            cols: 1,
+            stage_at: stage,
+            word,
+        }
+        .encode();
         TransferBatch {
             read: gather,
             write: vec![write, to[0], to[1]],
@@ -417,26 +396,30 @@ pub fn take_blocks(
     let (datum, slot_values) = sizes(cache.elem)?;
     let (dt, pitch, a_row) = (d / 32, d * datum, 32 / block);
     let mut req = crate::l1::Requirements::new(1);
-    let raw_bytes = 32 * pitch as u64 + 64;
+    let raw_bytes = 32 * pitch as u32 + 64;
     let slot = if datum == 2 {
-        tensix_isa::format::TileFormat::BF16.slot_bytes()
+        tensix_isa::format::TileFormat::BF16.l1_slot()
     } else {
-        TILE_SLOT
+        SLOT_BYTES
     };
     let idx = req.scratch("block take ids", 2 * 2048 + 64, 64, 0..1);
-    let raw = req.scratch("block take rows", 2 * raw_bytes, 64, 0..1);
-    let tiles = req.scratch("block take tiles", 2 * dt as u64 * slot, 64, 0..1);
+    let raw = req.scratch("block take rows", 2 * u64::from(raw_bytes), 64, 0..1);
+    let tiles = req.scratch(
+        "block take tiles",
+        2 * dt as u64 * u64::from(slot),
+        64,
+        0..1,
+    );
     let plan = req.plan(crate::l1::arena()).map_err(shape_error)?;
     let [idx, raw, tiles] = [idx, raw, tiles].map(|b| plan.addr(b));
-    let ports = tensix_isa::dram::PORTS as u32;
-    let kernels: Vec<Step> = (0..2u64)
+    let kernels: Vec<Step> = (0..2u32)
         .map(|half| {
-            let first = raw + half * raw_bytes + TILE_DATA;
-            let from: Vec<u64> = (0..dt).map(|c| first + (c * 32 * datum) as u64).collect();
+            let first = raw + half * raw_bytes + SLOT_DATA;
+            let from: Vec<u32> = (0..dt).map(|c| first + (c * 32 * datum) as u32).collect();
             let step = tile_step(
                 &from,
                 pitch as u32,
-                tiles + half * dt as u64 * slot,
+                tiles + half * dt as u32 * slot,
                 cache.elem,
             )?;
             Ok(step.in_half(half as u8))
@@ -449,47 +432,30 @@ pub fn take_blocks(
         .map(|run| {
             run.enumerate()
                 .flat_map(|(at, item)| {
-                    let (h, i, half) = (item / rows, item % rows, (at % 2) as u64);
+                    let (h, i, half) = (item / rows, item % rows, (at % 2) as u32);
                     let (c, w) = (i * a_row / 32, i * a_row % 32);
                     let from = ids.tile(0, c);
                     let idx = idx + half * 2048;
                     // The face rows its ids lie in.
                     let mut gather: Vec<[u32; 8]> = (w / 16..=(w + a_row - 1) / 16)
                         .map(|f| {
-                            let skip = TILE_DATA + f as u64 * 1024;
-                            [
-                                op::READ,
-                                from.channel().index() as u32,
-                                f as u32 % ports,
-                                (from.offset() + skip) as u32,
-                                (idx + skip) as u32,
-                                64,
-                                0,
-                                0,
-                            ]
+                            let skip = SLOT_DATA + f as u32 * 1024;
+                            read_part(from, skip..skip + 64, f, idx)
                         })
                         .collect();
-                    let first = idx + (w / 16 * 1024 + w % 16 * 4) as u64;
+                    let first = idx + (w / 16 * 1024 + w % 16 * 4) as u32;
                     gather.extend(read_blocks(
                         cache,
                         h,
                         first,
                         a_row,
-                        raw + half * raw_bytes + TILE_DATA,
+                        raw + half * raw_bytes + SLOT_DATA,
                     ));
                     let scatter = (0..dt)
                         .map(|c| {
                             let to = out.tile(h * rows + i, c);
-                            [
-                                op::WRITE,
-                                to.channel().index() as u32,
-                                c as u32 % ports,
-                                (to.offset() + TILE_DATA) as u32,
-                                (tiles + (half * dt as u64 + c as u64) * slot + TILE_DATA) as u32,
-                                slot_values as u32,
-                                0,
-                                0,
-                            ]
+                            let from = tiles + (half * dt as u32 + c as u32) * slot;
+                            write_part(from, to, SLOT_DATA..SLOT_DATA + slot_values, c)
                         })
                         .collect();
                     [

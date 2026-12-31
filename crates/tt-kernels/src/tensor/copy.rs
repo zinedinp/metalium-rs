@@ -1,6 +1,6 @@
 //! Copies of whole tensors and of blocks.
 
-use tensix_isa::dm::{record, TILE_SLOT};
+use tensix_isa::dm::{record, record::ReadRunFlags};
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
@@ -46,21 +46,26 @@ pub fn copy(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result<Work>
                 depth: 1,
                 batches: vec![TransferBatch {
                     read: vec![
-                        [
-                            record::READ_RUN,
+                        record::ReadRun {
                             first,
                             count,
-                            stage as u32,
-                            0,
-                            ct as u32,
-                            0,
-                            0,
-                        ],
+                            at: stage as u32,
+                            flags: record::ReadRunFlags::empty(),
+                            ct: ct as u32,
+                            rt: 0,
+                        }
+                        .encode(),
                         rs.encode()[0],
                         rs.encode()[1],
                     ],
                     write: vec![
-                        [record::WRITE_RUN, first, count, stage as u32, 0, 0, 0, 0],
+                        record::WriteRun {
+                            first,
+                            count,
+                            at: stage as u32,
+                            ct: 0,
+                        }
+                        .encode(),
                         ro.encode()[0],
                         ro.encode()[1],
                     ],
@@ -192,22 +197,27 @@ pub fn copy_all_into(
             let (src, dst) = pairs[stretch.pair];
             let tile = (stretch.first + at.start - starts[*i]) as u32;
             let count = at.len() as u32;
-            let slot = (stage + (at.start - first) as u64 * TILE_SLOT) as u32;
+            let slot = crate::job::slot(stage, at.start - first);
             let [from, to] = match stretch.edge {
-                true => [record::FILL_PAD, record::PAD_WRITE]
+                true => [record::PadOp::Fill, record::PadOp::Write]
                     .map(|op| edge_tiles(op, src, 0.0, tile, count, slot)),
                 false => [
-                    [
-                        record::READ_RUN,
-                        tile,
+                    record::ReadRun {
+                        first: tile,
                         count,
-                        slot,
-                        0,
-                        src.grid()[1] as u32,
-                        0,
-                        0,
-                    ],
-                    [record::WRITE_RUN, tile, count, slot, 0, 0, 0, 0],
+                        at: slot,
+                        flags: record::ReadRunFlags::empty(),
+                        ct: src.grid()[1] as u32,
+                        rt: 0,
+                    }
+                    .encode(),
+                    record::WriteRun {
+                        first: tile,
+                        count,
+                        at: slot,
+                        ct: 0,
+                    }
+                    .encode(),
                 ],
             };
             let (rs, ro) = (src.tensor_ref().encode(), dst.tensor_ref().encode());
@@ -335,9 +345,9 @@ pub fn copy_blocks_with(
     for (rs, ro, [r, c], transposed) in refs {
         let ct = c.div_ceil(32);
         let flags = if transposed {
-            record::READ_RUN_TRANSPOSED
+            ReadRunFlags::TRANSPOSED
         } else {
-            0
+            ReadRunFlags::empty()
         };
         for run in runs(r.div_ceil(32) * ct, per, group) {
             let (first, count) = (run.start as u32, run.len() as u32);
@@ -346,30 +356,26 @@ pub fn copy_blocks_with(
                 depth: 1,
                 batches: vec![TransferBatch {
                     read: vec![
-                        [
-                            record::READ_RUN,
+                        record::ReadRun {
                             first,
                             count,
-                            stage as u32,
+                            at: stage as u32,
                             flags,
-                            ct as u32,
-                            0,
-                            0,
-                        ],
+                            ct: ct as u32,
+                            rt: 0,
+                        }
+                        .encode(),
                         rs.encode()[0],
                         rs.encode()[1],
                     ],
                     write: vec![
-                        [
-                            record::WRITE_RUN,
+                        record::WriteRun {
                             first,
                             count,
-                            stage as u32,
-                            0,
-                            ct as u32,
-                            0,
-                            0,
-                        ],
+                            at: stage as u32,
+                            ct: ct as u32,
+                        }
+                        .encode(),
                         ro.encode()[0],
                         ro.encode()[1],
                     ],

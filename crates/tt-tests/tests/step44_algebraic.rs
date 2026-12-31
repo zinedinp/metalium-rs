@@ -19,6 +19,7 @@ use tt_kernels::session::{PowExponent, Session, TileChoice};
 use tt_kernels::sfpu::ops::{
     kind_sfpu::*, pow_bound, pow_reference, reference_op, Broadcast, LOG1P_BOUND, RSQRT_BOUND,
 };
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise};
 use tt_tests::backend::GATE_TILE;
 use tt_ttsim::fork_scope;
@@ -119,7 +120,7 @@ fn close(got: f32, want: f32, rel: f64, what: &str) {
             "{what}: sign of {got:e}"
         );
     } else {
-        let r = (got as f64 - want as f64).abs() / want.abs() as f64;
+        let r = (f64::from(got) - f64::from(want)).abs() / f64::from(want.abs());
         assert!(r <= rel + 1.2e-7, "{what}: {got:e} vs Flex {want:e}: {r:e}");
     }
 }
@@ -135,7 +136,7 @@ fn same(got: &[f32], model: &[f32], what: &str) {
     }
 }
 
-fn unary<T: tt_device::Transport>(s: &mut Session<T>, kind: u32, a: &DramTensor) -> Vec<f32> {
+fn unary<T: tt_device::Transport>(s: &mut Session<T>, kind: SfpuOp, a: &DramTensor) -> Vec<f32> {
     let op = Eltwise {
         kind,
         scalar: 0.0,
@@ -172,7 +173,7 @@ fn sqrt_rsqrt_and_log1p_are_their_programs_within_their_bounds() {
                     RSQRT_BOUND + 1.2e-7,
                     "rsqrt",
                 ),
-                (LOG1P, host(fa.clone().log1p()), LOG1P_BOUND, "log1p"),
+                (LOG1P, host(fa.log1p()), LOG1P_BOUND, "log1p"),
             ] {
                 let got = unary(s, kind, &a);
                 let model = reference_op(kind, [0.0; 2], none, &[&av], r, c);
@@ -238,11 +239,11 @@ fn pow_is_its_program_within_its_bound() {
                 let what = format!("pow({:e}, {:e}) [{r}, {c}]", xv[i], yv[i]);
                 // Within the bound of the range's ends either side may round
                 // over (`ops::tests::transcendental` holds those lanes).
-                let w = want[i] as f64;
+                let w = f64::from(want[i]);
                 let b2 = 1.0 + 2.0 * pow_bound(xv[i], yv[i]);
                 if w.is_finite()
-                    && (w.abs() * b2 > f32::MAX as f64
-                        || (w != 0.0 && w.abs() < f32::MIN_POSITIVE as f64 * b2))
+                    && (w.abs() * b2 > f64::from(f32::MAX)
+                        || (w != 0.0 && w.abs() < f64::from(f32::MIN_POSITIVE) * b2))
                 {
                     assert!(!model[i].is_nan(), "{what}: NaN at the range's end");
                     continue;

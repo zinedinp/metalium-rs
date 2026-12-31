@@ -11,10 +11,10 @@
 #![no_std]
 #![no_main]
 
-use tt_firmware::{fail, finish, l1_read32, l1_write32, publish, spin};
 use tensix_isa::mailbox::panic_code;
 use tensix_isa::perf::{self, probe};
 use tensix_isa::tensix::timestamper::WALL_CLOCK_L;
+use tt_firmware::{fail, finish, l1_read32, l1_write32, publish, spin};
 
 /// # Safety
 ///

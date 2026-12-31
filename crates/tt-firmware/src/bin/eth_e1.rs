@@ -8,10 +8,10 @@
 #![no_std]
 #![no_main]
 
-use tt_firmware::{cycles, l1_read32, l1_write32, mailbox_word, noc, publish};
 use tensix_isa::eth::{mover, mover::event, mover::queue, mover::ring};
 use tensix_isa::mailbox::offset;
 use tensix_isa::noc::niu::{Niu, TxnId};
+use tt_firmware::{cycles, l1_read32, l1_write32, mailbox_word, noc, publish};
 
 #[path = "eth_e1/link.rs"]
 mod link;
@@ -95,7 +95,7 @@ fn stamp(tracing: bool, event: u32, seq: u32) {
 fn record(event: u32, seq: u32) {
     let n = rd(mover::TRACE_COUNT);
     if n < mover::TRACE_EVENTS {
-        let at = mover::TRACE_RING + n as u64 * mover::TRACE_RECORD_BYTES;
+        let at = mover::TRACE_RING + u64::from(n) * mover::TRACE_RECORD_BYTES;
         wr(at, event);
         wr(at + 4, seq);
         wr(at + 8, cycles());

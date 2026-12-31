@@ -1,89 +1,19 @@
 //! Queueing an op: which units its jobs start on, the barrier they wait for, and each unit's segments in turn.
 
+use std::collections::VecDeque;
+use tensix_isa::dm::record;
+use tensix_isa::dm::words;
+
 use tt_device::Transport;
 
-use super::probes::PROBE_BUSY_TOPS;
+use super::linking::LinkedGroups;
 use super::program_bytes::op_programs_take;
 use super::segments::{lead_with, streaming_segments, Segment};
 use super::submit::shape_of;
 use super::{linked_groups, HostStage, QueuedList, Session};
+use crate::job::records;
 use crate::tensor::{self, Step, TensorError};
 use crate::trace::{self, TraceError};
-
-/// Where unit `u`'s `BUSY_PREFETCH` list `block` moves to in `capture`: `last`, the unit's stream
-/// length after the last weight-streaming product (the product's plan checked that every op on
-/// the unit since planned `DATA` below the ring the list reads into), or, with an older own
-/// anchor `own` ([`PrefetchAnchor::Own`]), the earliest op boundary from `own` on after which
-/// every op on the unit did too: an op whose layout is unknown or reaches the ring keeps the list
-/// after it.
-///
-/// [`PrefetchAnchor::Own`]: super::PrefetchAnchor::Own
-fn busy_start(
-    capture: &trace::Capture,
-    u: usize,
-    block: &std::ops::Range<usize>,
-    own: usize,
-    last: usize,
-) -> usize {
-    if own >= last {
-        return last;
-    }
-    if PROBE_BUSY_TOPS.load(std::sync::atomic::Ordering::Relaxed) {
-        return own;
-    }
-    // The ring's first slot, from the list's own `GATHER` records.
-    let Some(b_at) = capture.units[u].stream[block.clone()]
-        .iter()
-        .filter(|e| e[0] == tensix_isa::dm::record::GATHER)
-        .map(|e| u64::from(e[3]))
-        .min()
-    else {
-        return last;
-    };
-    capture
-        .ops
-        .iter()
-        .filter(|op| {
-            let r = &op.entries[u];
-            r.start < r.end && r.start >= own && r.end <= last
-        })
-        .filter(|op| op.l1_top == 0 || op.l1_top > b_at)
-        .map(|op| op.entries[u].end)
-        .fold(own, usize::max)
-}
-
-/// Where unit `u`'s list read ahead, `list` (its entries), bound for `to` in its stream, goes under
-/// [`Session::set_read_ahead_early`]: to just before the unit's arrival at the barrier of the op
-/// that ends at `to`, if that is the entry before `to` and no other unit of that op touches the L1
-/// the list's reads land in (`barriers::landing`, `barriers::others_touch_l1`); otherwise `to`.
-fn early_start(
-    capture: &trace::Capture,
-    u: usize,
-    list: &[[u32; 8]],
-    to: usize,
-    coords: &[(u8, u8)],
-) -> usize {
-    let stream = &capture.units[u].stream;
-    // An arrival, not a wait for a barrier the unit sat out.
-    let arrival = |e: &[u32; 8]| e[0] == tensix_isa::dm::op::BARRIER && e[4] == 0;
-    let Some(at) = to.checked_sub(1).filter(|&at| arrival(&stream[at])) else {
-        return to;
-    };
-    let Some(k) = capture
-        .ops
-        .iter()
-        .position(|op| op.entries[u].start < to && op.entries[u].end == to)
-    else {
-        return to;
-    };
-    let Some(ring) = crate::barriers::landing(list) else {
-        return to;
-    };
-    if crate::barriers::others_touch_l1(capture, k, u, ring.clone(), coords) {
-        return to;
-    }
-    at
-}
 
 impl<T: Transport> Session<T> {
     /// The unit an op's jobs are dealt from (`docs/guide/traced-execution.md`): its queue `q` runs on
@@ -106,7 +36,7 @@ impl<T: Transport> Session<T> {
         desc: &crate::graph::OpDesc,
         units: usize,
     ) -> usize {
-        if !self.spread_capture {
+        if !self.settings.spread_capture {
             return 0;
         }
         let n = self.units.len();
@@ -131,7 +61,7 @@ impl<T: Transport> Session<T> {
         .any(|k| name.contains(k))
             || desc.agent.is_some()
             || !desc.parts.is_empty()
-            || self.pin_first
+            || self.next_op.pin_first
             || linked_groups(jobs, spread).is_ok_and(|l| l.is_some());
         if fixed {
             use std::hash::{Hash, Hasher};
@@ -141,10 +71,10 @@ impl<T: Transport> Session<T> {
             for job in jobs {
                 job.len().hash(&mut h);
             }
-            self.deal_seed = Some(h.finish());
+            self.next_op.deal_seed = Some(h.finish());
             return 0;
         }
-        let (Some(seed), w) = (self.deal_seed, c.weight_units) else {
+        let (Some(seed), w) = (self.next_op.deal_seed, c.weight_units) else {
             return 0;
         };
         // Units past the last product's are where the next one's weights stream.
@@ -193,13 +123,13 @@ impl<T: Transport> Session<T> {
             }
             let planned = crate::l1::take_planned();
             let (cost, mut programs) = op_programs_take();
-            if self.profiler.is_none() {
+            if self.profiling.mode.is_none() {
                 programs = Vec::new();
             }
             c.ops.push(trace::OpRecord {
                 what,
-                label: self.op_label,
-                section: self.op_section,
+                label: self.next_op.label,
+                section: self.next_op.section,
                 sections_crossed: 0,
                 entries: c
                     .units
@@ -212,21 +142,16 @@ impl<T: Transport> Session<T> {
                 stamps_over: [0; crate::profile_mode::DETAILS],
                 bytes: Default::default(),
                 unit_bytes: Vec::new(),
-                ahead: std::mem::take(&mut self.prefetch_lists),
-                ahead_waits: std::mem::take(&mut self.prefetch_waits),
+                ahead: self.read_ahead.take_lists(),
+                ahead_waits: self.read_ahead.take_waits(),
                 l1_top: planned.top,
                 l1_need: planned.need,
-                shape: std::mem::take(&mut self.pending_shape),
-                allocs: std::mem::take(&mut self.pending_allocs),
+                shape: std::mem::take(&mut self.next_op.shape),
+                allocs: std::mem::take(&mut self.next_op.allocs),
                 writes_unread: Vec::new(),
                 products: std::mem::take(&mut desc.products),
                 desc: std::sync::Arc::new(desc),
-                cost: trace::OpCost {
-                    flops: std::mem::take(&mut self.pending_flops),
-                    flop_phases: std::mem::take(&mut self.pending_flop_phases),
-                    sfpu_flops: std::mem::take(&mut self.pending_sfpu_flops),
-                    ..cost
-                },
+                cost: self.next_op.take_flops(cost),
                 programs,
                 distinct: [0; 2],
                 reuse: Default::default(),
@@ -234,37 +159,21 @@ impl<T: Transport> Session<T> {
                 made_by: Vec::new(),
             });
             if c.planned {
-                crate::graph::op_queued(c.ops.len());
+                crate::plan_context::op_queued(c.ops.len());
             }
-            // A unit's `BUSY_PREFETCH` list, queued with the product, moves back in its stream
-            // to just after the last weight-streaming product, or as far towards its own anchor
-            // as the ops between leave its ring alone ([`busy_start`]): a replay reads that `B`
-            // under the ops between.
-            if let Some((lens, own)) = &self.busy_anchor {
-                let coords: Vec<(u8, u8)> = if self.read_ahead_early {
-                    self.units
-                        .iter()
-                        .map(|u| (u.tile.x(), u.tile.y()))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                for (u, block) in std::mem::take(&mut self.busy_moves) {
-                    let len = block.len();
-                    let mut to = busy_start(c, u, &block, own[u], lens[u]);
-                    if self.read_ahead_early {
-                        to = early_start(c, u, &c.units[u].stream[block.clone()], to, &coords);
-                    }
-                    c.move_block(u, block, to);
-                    let op = c.ops.last_mut().expect("the op just recorded");
-                    op.ahead.push((u, to..to + len));
+            let coords: Vec<(u8, u8)> = match self.settings.read_ahead_early {
+                true if self.read_ahead.is_busy() => {
+                    (self.units.iter().map(|u| (u.tile.x(), u.tile.y()))).collect()
                 }
-            }
+                _ => Vec::new(),
+            };
+            let early = self.settings.read_ahead_early.then_some(&coords[..]);
+            self.read_ahead.move_busy(c, early);
         }
         result
     }
 
-    /// [`tensor::probe_contiguous_b`]: each unit's weight streams (`GATHER_STREAM`, `B` only) as
+    /// [`tensor::probe_contiguous_b`]: each unit's weight streams (`GatherFlags::STREAM`, `B` only) as
     /// plain reads of `entry` bytes from a scratch region of their size, contiguous in channel
     /// `u % 8` (the chip's channels in order), allocated the first time the unit's record is seen
     /// and outside any capture's log and pool (never freed). A read ahead is left as it is.
@@ -290,23 +199,20 @@ impl<T: Transport> Session<T> {
                     continue;
                 }
                 let mut out = Vec::with_capacity(entries.len());
-                let mut i = 0;
-                while i < entries.len() {
-                    let head = entries[i];
-                    let len = (tensix_isa::dm::record::len(head[0])).max(1);
-                    let moved = match head[0] == tensix_isa::dm::record::GATHER {
-                        true => tensor::contiguous_b_bytes(&head)?,
-                        false => None,
+                for record in records(entries) {
+                    let head = record[0];
+                    let gather = record::Gather::of(&head);
+                    let moved = match gather.filter(|g| g.op == record::GatherOp::Gather) {
+                        Some(g) => tensor::contiguous_b_bytes(&g)?,
+                        None => None,
                     };
                     let Some((bytes, b_at)) = moved else {
-                        out.extend_from_slice(&entries[i..i + len]);
-                        i += len;
+                        out.extend_from_slice(record);
                         continue;
                     };
                     let mut key_head = head;
-                    key_head[2] = 0;
-                    key_head[3] = 0;
-                    let key = (u, key_head, [entries[i + 3], entries[i + 4]]);
+                    record::Gather::edit(&mut key_head, |g| (g.a_at, g.b_at) = (0, 0));
+                    let key = (u, key_head, [record[3], record[4]]);
                     let region = match dram.contiguous_b.get(&key) {
                         Some(&r) => r,
                         None => {
@@ -317,12 +223,11 @@ impl<T: Transport> Session<T> {
                                 .extents()
                                 .next()
                                 .expect("a placement on one channel");
-                            dram.contiguous_b.insert(key, (channel as u32, off));
-                            (channel as u32, off)
+                            dram.contiguous_b.insert(key, (u32::from(channel), off));
+                            (u32::from(channel), off)
                         }
                     };
                     out.extend(tensor::contiguous_b_reads(b_at, bytes, region, entry)?);
-                    i += len;
                 }
                 *entries = out;
             }
@@ -338,69 +243,33 @@ impl<T: Transport> Session<T> {
         budget: u64,
         what: &mut &'static str,
     ) -> Result<(), TensorError> {
-        let n = self.units.len();
         // The units the jobs were built for: the first `units` of the session's.
-        let spread = units.clamp(1, n);
-        // One queue a unit the op can run on, not one a unit of the session: on many
-        // tiles the empty ones were most of the host's time laying an op out (a
-        // 120-tile session at a spread of 2: 7 us an op against 1.6 on 2 tiles).
+        let spread = units.clamp(1, self.units.len());
         // An op whose units hand each other data by credits (`tile_op::reuse`) is cut into
         // segments at the same chunks on every unit, a hole one placeholder a segment
         // ([`linked_groups`]).
         let mut linked = linked_groups(&jobs, spread)?;
         let lens: Vec<usize> = jobs.iter().map(Vec::len).collect();
-        // Queue `q` is unit `q`: the op's queues are units `first..first + width`
-        // ([`Session::deal_start`]), the ones before it empty. Dealt from past unit 0, an op of
-        // fewer jobs than units spans only its jobs' (each job is still on queue `j % spread`).
-        let width = spread.min(jobs.len().max(1));
-        let first = if linked.is_some() || first + width > n {
-            0
-        } else {
-            first
-        };
-        let width = if first > 0 { width } else { spread };
-        let mut queues: Vec<Vec<Step>> = vec![Vec::new(); first + width];
-        for (j, job) in jobs.into_iter().enumerate() {
-            queues[first + j % width].extend(job);
-        }
+        let first = if linked.is_some() { 0 } else { first };
+        let mut queues = deal(jobs, spread, first, self.units.len());
         // Units that hand each other data by credits wait for each other themselves.
-        if cfg!(debug_assertions) && linked.is_none() && width > 1 {
-            let coords: Vec<_> = (self.units.iter().map(|u| (u.tile.x(), u.tile.y()))).collect();
-            if let Some((r, w, ch, at)) = crate::barriers::read_before_written(&queues, &coords) {
-                panic!(
-                    "an op's unit {r} reads what its unit {w} writes (channel {ch}, {at:#x}), and \
-                     nothing orders them: put both in one job, or submit two ops"
-                );
-            }
+        if cfg!(debug_assertions) && linked.is_none() {
+            self.assert_units_apart(&queues);
         }
-        let dealt = queues.len();
         if self.capture.is_some() {
-            self.pending_shape = shape_of(&queues);
-            self.pending_allocs = self.dram.as_ref().map_or(0, |d| d.alloc.logged().len());
+            self.next_op.shape = shape_of(&queues);
+            self.next_op.allocs = self.dram.as_ref().map_or(0, |d| d.alloc.logged().len());
             self.apply_plan(&mut queues);
+            let c = self.capture_mut()?;
             // A planned capture whose plan stopped queues nothing more: what the plan put in L1
             // for the ops before is not in GDDR, where the next ops would read it. It is refused.
-            if self
-                .capture
-                .as_ref()
-                .is_some_and(|c| c.planned && c.plan_mismatch.is_some())
-            {
+            if c.planned && c.plan_mismatch.is_some() {
                 return Ok(());
             }
             // A linked op's groups are cut again from what the plan rewrote, step for step (its
             // lists may have grown); cut from the jobs as queued, they dropped the rewrite.
-            if linked.is_some() && self.capture.as_ref().is_some_and(|c| c.applied.is_some()) {
-                let mut taken = vec![0; spread];
-                let rewritten: Vec<tensor::Job> = lens
-                    .iter()
-                    .enumerate()
-                    .map(|(j, &len)| {
-                        let (u, at) = (j % spread, taken[j % spread]);
-                        taken[u] += len;
-                        queues[u][at..at + len].to_vec()
-                    })
-                    .collect();
-                linked = linked_groups(&rewritten, spread)?;
+            if linked.is_some() && c.applied.is_some() {
+                linked = linked_groups(&jobs_of(&queues, &lens), spread)?;
             }
         }
         // A development probe (`docs/guide/matmul.md`): weight streams read from a
@@ -408,90 +277,13 @@ impl<T: Transport> Session<T> {
         if let (Some(entry), None) = (tensor::probing_contiguous_b(), linked.as_ref()) {
             self.probe_contiguous_b(&mut queues, entry)?;
         }
-        // The units that arrive at this op's barrier: the ones it runs on, in a capture
-        // too, whose trace then records how many arrived (`Capture::barriers`) for its
-        // replay to count. Nothing below loops over the session's other units: on many
-        // tiles that was a host cost every op paid.
-        let capturing = self.capture.is_some();
-        let mut arriving: Vec<usize> = (0..queues.len())
-            .filter(|&u| !queues[u].is_empty())
-            .collect();
-        // A released barrier is released by unit 0 once it arrives: it arrives at every one,
-        // with a list of its own where the op did not run on it.
-        if self.releasing()
-            && n > 1
-            && !self.unbarriered
-            && arriving.first().is_some_and(|&u| u != 0)
-        {
-            arriving.insert(0, 0);
-        }
-        // What each unit the op runs on must wait for first: the latest barrier
-        // before this op, if it sat out the ops up to it. Taken before this op's
-        // barrier is counted, since that target includes the unit's own arrival,
-        // which it would wait for in vain. It rides at the front of the unit's first
-        // list for the op ([`lead_with`]), not in a list of its own.
-        let mut behind: Vec<Option<u32>> = vec![None; queues.len()];
-        if n > 1 {
-            // Unit 0 holds the barrier counter, which its mover's start resets: started even for
-            // an op dealt past it ([`Session::deal_start`]).
-            self.ensure_unit(0)?;
-            for &u in &arriving {
-                self.ensure_unit(u)?;
-            }
-            for (u, b) in behind.iter_mut().enumerate() {
-                if !queues[u].is_empty() && self.units[u].barrier_seen != self.barriers {
-                    *b = Some(self.barriers);
-                }
-            }
-        }
-        // In a capture, what the trace's stream of each unit the op runs on must wait for: the
-        // latest captured barrier, if the unit sat out ops since it last accounted for one. This
-        // is the trace's own count, not `behind`: the capture's run may have synced since (the
-        // profile mode syncs after every op), which catches every unit up on the card but puts
-        // no wait in a replay's stream.
-        let trace_behind: Vec<Option<u32>> = match &self.capture {
-            Some(c) if n > 1 => (0..queues.len())
-                .map(|u| {
-                    (!queues[u].is_empty() && c.units[u].barriers_accounted != c.barrier_ops)
-                        .then(|| self.barriers.wrapping_sub(c.barriers_base))
-                })
-                .collect(),
-            _ => vec![None; queues.len()],
-        };
-        let mut trace_behind = trace_behind;
-        // In rounds: every unit's first list, then every unit's second, and
-        // so on. A unit whose share is more than its ring holds makes the
-        // host wait for room; enqueued unit by unit, that wait came before
-        // the other units had anything to do, and they ran one after another
-        // (a pipelined 1024^3 matmul on 8 tiles: 9 ms in the call, against
-        // 0.4).
+        let (arriving, mut waits) = self.waits_before(&queues)?;
         let start = self.mark();
         // Every unit's cache has the same bounds (`limit_program_cache`).
         let cache = self.units[0].programs.region().len();
         let is_linked = linked.is_some();
-        let mut per_unit: Vec<std::collections::VecDeque<Option<Segment>>> = match linked {
-            Some(groups) => groups
-                .into_iter()
-                .map(|unit| {
-                    let mut q = std::collections::VecDeque::new();
-                    for group in unit {
-                        match group {
-                            None => q.push_back(None),
-                            Some(steps) => {
-                                let segments = streaming_segments(steps, cache)?;
-                                if segments.len() != 1 {
-                                    return Err(TensorError::Shape(format!(
-                                        "a linked op's chunk group made {} segments, not one",
-                                        segments.len()
-                                    )));
-                                }
-                                q.extend(segments.into_iter().map(Some));
-                            }
-                        }
-                    }
-                    Ok(q)
-                })
-                .collect::<Result<_, TensorError>>()?,
+        let mut lists = match linked {
+            Some(groups) => linked_segments(groups, cache)?,
             // On this thread: scoped threads lost at every size measured, up to 4x, and on a decode
             // step's small uploads cost 0.4 ms an op (`failed-approaches.md`, segment threads).
             None => queues
@@ -506,8 +298,12 @@ impl<T: Transport> Session<T> {
         self.stage(HostStage::Segments, start);
         if is_linked {
             let start = self.mark();
-            self.place_linked(&per_unit)?;
+            self.place_linked(&lists)?;
             self.stage(HostStage::Place, start);
+        }
+        let barrier = self.next_barrier(arriving.len() as u32);
+        if self.capture.is_some() && self.read_ahead.is_prefetching() {
+            self.queue_prefetches(&mut lists, budget)?;
         }
         // With more than one unit, a barrier on each unit this op ran on, after
         // its share, since the next op may read what any of them wrote; a unit
@@ -516,150 +312,222 @@ impl<T: Transport> Session<T> {
         // list where there is room -- a list of its own was a second enqueue a
         // unit an op, half the host's time on many tiles (checklist 9.17) --
         // except while capturing, whose streams take it as an entry of its own.
-        let arrivals = arriving.len() as u32;
-        let barrier = (n > 1 && !self.unbarriered && arrivals > 0).then(|| {
-            self.barriers = self.barriers.wrapping_add(arrivals);
-            let target = self.barriers;
-            let c = self.units[0].tile;
-            [
-                tensix_isa::dm::op::BARRIER,
-                target,
-                c.x() as u32,
-                c.y() as u32,
-                0,
-                0,
-                self.releasing() as u32,
-                0,
-            ]
-        });
         let fold = barrier.filter(|_| self.capture.is_none());
-        let mut folded = vec![false; dealt];
-        // A prefetching product's `PREFETCH` lists (`tile_op::matmul::Plan::push_prefetched_jobs`): in
-        // a capture each goes into its unit's stream ahead of the unit's catch-up wait, behind a
-        // wait for its anchor -- the last weight-streaming product, or the last the unit took
-        // part in ([`PrefetchAnchor`]) -- alone, so the unit reads its `B` while the ops since
-        // that product run. The unit ran nothing since it (the session took only such units),
-        // so nothing between touches the slots it reads into.
-        if capturing && !self.prefetch_anchor.is_empty() {
-            for (u, q) in per_unit.iter_mut().enumerate() {
-                if q.front()
-                    .is_some_and(|seg| seg.as_ref().is_some_and(|s| s.what == tensor::PREFETCH))
-                {
-                    let seg = q.pop_front().flatten().expect("a front segment");
-                    let anchor = self.prefetch_anchor[u].expect("a prefetching unit's anchor");
-                    let wait = self.barrier_wait(anchor);
-                    let c = self.capture.as_mut().unwrap();
-                    // Relative already, as every captured target is.
-                    self.prefetch_waits.push((u, anchor));
-                    c.units[u].stream.push(wait);
-                    let at = c.units[u].stream.len();
-                    self.enqueue_segment(u, &seg, budget)?;
-                    let end = self.capture.as_ref().unwrap().units[u].stream.len();
-                    self.prefetch_lists.push((u, at..end));
+        let mut folded = vec![false; lists.len()];
+        // Lists queued so far.
+        let mut queued = 0usize;
+        // In rounds: every unit's first list, then every unit's second, and
+        // so on. A unit whose share is more than its ring holds makes the
+        // host wait for room; enqueued unit by unit, that wait came before
+        // the other units had anything to do, and they ran one after another
+        // (a pipelined 1024^3 matmul on 8 tiles: 9 ms in the call, against
+        // 0.4).
+        while lists.iter().any(|q| !q.is_empty()) {
+            for (u, q) in lists.iter_mut().enumerate() {
+                let Some(Some(mut seg)) = q.pop_front() else {
+                    continue;
+                };
+                if what.is_empty() && seg.what != tensor::BUSY_PREFETCH {
+                    *what = seg.what;
                 }
-            }
-        }
-        // Lists of a linked op queued so far (`place_linked`).
-        let mut linked_queued = 0usize;
-        while per_unit.iter().any(|q| !q.is_empty()) {
-            for (u, q) in per_unit.iter_mut().enumerate() {
-                if let Some(Some(mut seg)) = q.pop_front() {
-                    if what.is_empty() && seg.what != tensor::BUSY_PREFETCH {
-                        *what = seg.what;
-                    }
-                    if let Some(rel) = trace_behind[u].take() {
-                        // The trace's stream waits for the barrier, relative to the capture's
-                        // first as every captured target is, standing for the barriers the unit
-                        // sat out (which the profile mode's window counts as it counts
-                        // arrivals).
-                        let mut wait = self.barrier_wait(rel);
-                        let c = self.capture.as_mut().unwrap();
-                        wait[tensix_isa::dm::BARRIER_STANDS_FOR] =
-                            c.barrier_ops - c.units[u].barriers_accounted;
-                        c.units[u].barriers_accounted = c.barrier_ops;
-                        c.units[u].stream.push(wait);
-                    }
-                    if let Some(target) = behind[u].take() {
-                        if capturing {
-                            // The capture's own run waits now, in a list of its own the trace
-                            // does not hold.
-                            let start = self.mark();
-                            self.catch_up_to(u, target)?;
-                            self.stage(HostStage::Barrier, start);
-                        } else if lead_with(&mut seg, self.barrier_wait(target)) {
-                            self.units[u].barrier_seen = target;
-                        } else {
-                            // A list already as long as a list may be: the wait goes
-                            // ahead of it as a list of its own.
-                            let start = self.mark();
-                            self.catch_up_to(u, target)?;
-                            self.stage(HostStage::Barrier, start);
+                self.wait_first(u, &mut seg, std::mem::take(&mut waits[u]))?;
+                if let Some(entry) = fold {
+                    if q.iter().all(Option::is_none)
+                        && seg.entries.len() < tensix_isa::dm::LIST_MAX as usize
+                    {
+                        if seg.streaming {
+                            words::Pair::edit(&mut seg.entries[0], |p| p.barriers = 1);
                         }
+                        seg.entries.push(entry.encode());
+                        folded[u] = true;
                     }
-                    if let Some(entry) = fold {
-                        if q.iter().all(Option::is_none)
-                            && seg.entries.len() < tensix_isa::dm::LIST_MAX as usize
-                        {
-                            if seg.streaming {
-                                seg.entries[0][4] = 1;
-                            }
-                            seg.entries.push(entry);
-                            folded[u] = true;
-                        }
+                }
+                let at = self.captured(u);
+                if let Err(e) = self.enqueue_segment(u, &seg, budget) {
+                    if is_linked && queued > 0 {
+                        // Its partners' lists, queued, wait on this unit's credits: the run
+                        // stalls until its sync times out. `place_linked` reserves every
+                        // list's programs so that this cannot come from the program cache;
+                        // named here so that whatever else does is not an anonymous timeout.
+                        eprintln!(
+                            "session: a linked op ({}) refused on unit {u} after {queued} of \
+                             its lists were queued, which wait on its credits: {e}",
+                            *what
+                        );
                     }
-                    let busy = capturing
-                        && self.busy_anchor.is_some()
-                        && seg.what == tensor::BUSY_PREFETCH;
-                    let at = self.capture.as_ref().map_or(0, |c| c.units[u].stream.len());
-                    if let Err(e) = self.enqueue_segment(u, &seg, budget) {
-                        if is_linked && linked_queued > 0 {
-                            // Its partners' lists, queued, wait on this unit's credits: the run
-                            // stalls until its sync times out. `place_linked` reserves every
-                            // list's programs so that this cannot come from the program cache;
-                            // named here so that whatever else does is not an anonymous timeout.
-                            eprintln!(
-                                "session: a linked op ({}) refused on unit {u} after {linked_queued} of \
-                                 its lists were queued, which wait on its credits: {e}",
-                                *what
-                            );
-                        }
-                        return Err(e);
-                    }
-                    linked_queued += 1;
-                    if busy {
-                        let end = self.capture.as_ref().map_or(0, |c| c.units[u].stream.len());
-                        self.busy_moves.push((u, at..end));
-                    }
+                    return Err(e);
+                }
+                queued += 1;
+                if self.capture.is_some()
+                    && self.read_ahead.is_busy()
+                    && seg.what == tensor::BUSY_PREFETCH
+                {
+                    self.read_ahead.note_busy(u, at..self.captured(u));
                 }
             }
         }
         if let Some(entry) = barrier {
             let start = self.mark();
-            if let Some(c) = self.capture.as_mut() {
-                // Relative to the capture's first: a replay adds its own. Only the
-                // units the op ran on arrive; one that sat it out waits before its
-                // next op (above) and at the trace's end (`end_trace`).
-                let rel = entry[1].wrapping_sub(c.barriers_base);
-                c.barriers += arrivals;
-                c.barrier_ops += 1;
-                for &u in &arriving {
-                    c.units[u].barriers_accounted = c.barrier_ops;
-                    c.units[u]
-                        .stream
-                        .push([entry[0], rel, entry[2], entry[3], 0, 0, entry[6], 0]);
-                }
+            self.queue_barrier(entry, &arriving, &folded)?;
+            self.stage(HostStage::Barrier, start);
+        }
+        Ok(())
+    }
+
+    /// The entries the capture holds for unit `u` so far; none outside one.
+    fn captured(&self, u: usize) -> usize {
+        self.capture.as_ref().map_or(0, |c| c.units[u].stream.len())
+    }
+
+    /// Panic if a unit of the op reads what another of its units writes, which nothing orders.
+    fn assert_units_apart(&self, queues: &[Vec<Step>]) {
+        let coords: Vec<_> = (self.units.iter().map(|u| (u.tile.x(), u.tile.y()))).collect();
+        if let Some((r, w, ch, at)) = crate::barriers::read_before_written(queues, &coords) {
+            panic!(
+                "an op's unit {r} reads what its unit {w} writes (channel {ch}, {at:#x}), and \
+                 nothing orders them: put both in one job, or submit two ops"
+            );
+        }
+    }
+
+    /// The units that arrive at this op's barrier, all of them started, and what each unit of
+    /// `queues` waits for before its first list.
+    ///
+    /// The ones the op runs on arrive, in a capture too, whose trace then records how many did
+    /// (`Capture::barriers`) for its replay to count. Nothing here loops over the session's other
+    /// units: on many tiles that was a host cost every op paid.
+    fn waits_before(
+        &mut self,
+        queues: &[Vec<Step>],
+    ) -> Result<(Vec<usize>, Vec<Waits>), TensorError> {
+        let mut arriving: Vec<usize> = (0..queues.len())
+            .filter(|&u| !queues[u].is_empty())
+            .collect();
+        let mut waits = vec![Waits::default(); queues.len()];
+        if self.units.len() < 2 {
+            return Ok((arriving, waits));
+        }
+        // A released barrier is released by unit 0 once it arrives: it arrives at every one,
+        // with a list of its own where the op did not run on it.
+        if self.releasing()
+            && !self.next_op.unbarriered
+            && arriving.first().is_some_and(|&u| u != 0)
+        {
+            arriving.insert(0, 0);
+        }
+        // Unit 0 holds the barrier counter, which its mover's start resets: started even for
+        // an op dealt past it ([`Session::deal_start`]).
+        self.ensure_unit(0)?;
+        for &u in &arriving {
+            self.ensure_unit(u)?;
+        }
+        let arrivals = self.barriers.arrivals;
+        for (u, waits) in waits.iter_mut().enumerate() {
+            if queues[u].is_empty() {
+                continue;
             }
-            for &u in arriving
-                .iter()
-                .filter(|&&u| !folded.get(u).copied().unwrap_or(false))
-            {
-                let Session { dev, units, .. } = self;
+            waits.run = (self.units[u].barrier_seen != arrivals).then_some(arrivals);
+            waits.trace = self.capture.as_ref().and_then(|c| {
+                (c.units[u].barriers_accounted != c.barrier_ops)
+                    .then(|| arrivals.wrapping_sub(c.barriers_base))
+            });
+        }
+        Ok((arriving, waits))
+    }
+
+    /// The barrier of the op being queued, at which `arrivals` units arrive; none where one unit is all
+    /// there is, or the op takes none.
+    fn next_barrier(&mut self, arrivals: u32) -> Option<words::Barrier> {
+        if self.units.len() < 2 || self.next_op.unbarriered || arrivals == 0 {
+            return None;
+        }
+        self.barriers.arrivals = self.barriers.arrivals.wrapping_add(arrivals);
+        Some(words::Barrier {
+            wait_only: 0,
+            ..self.barrier_wait(self.barriers.arrivals)
+        })
+    }
+
+    /// Queue a prefetching product's `PREFETCH` lists (`tile_op::matmul::Plan::push_prefetched_jobs`)
+    /// in a capture: each goes into its unit's stream ahead of the unit's catch-up wait, behind a
+    /// wait for its anchor -- the last weight-streaming product, or the last the unit took
+    /// part in ([`PrefetchAnchor`]) -- alone, so the unit reads its `B` while the ops since
+    /// that product run. The unit ran nothing since it (the session took only such units),
+    /// so nothing between touches the slots it reads into.
+    fn queue_prefetches(&mut self, lists: &mut [Lists], budget: u64) -> Result<(), TensorError> {
+        for (u, q) in lists.iter_mut().enumerate() {
+            let first = q.front().and_then(Option::as_ref);
+            if first.is_none_or(|seg| seg.what != tensor::PREFETCH) {
+                continue;
+            }
+            let Some(seg) = q.pop_front().flatten() else {
+                continue;
+            };
+            let anchor = self.read_ahead.anchor(u);
+            let wait = self.barrier_wait(anchor).encode();
+            self.capture_mut()?.units[u].stream.push(wait);
+            let at = self.captured(u);
+            self.enqueue_segment(u, &seg, budget)?;
+            self.read_ahead.note_list(u, at..self.captured(u), anchor);
+        }
+        Ok(())
+    }
+
+    /// Have unit `u`'s first list of an op, `seg`, wait for the barriers it sat out.
+    fn wait_first(&mut self, u: usize, seg: &mut Segment, waits: Waits) -> Result<(), TensorError> {
+        if let Some(rel) = waits.trace {
+            // The trace's stream waits for the barrier, relative to the capture's
+            // first as every captured target is, standing for the barriers the unit
+            // sat out (which the profile mode's window counts as it counts
+            // arrivals).
+            let mut wait = self.barrier_wait(rel);
+            let c = self.capture_mut()?;
+            wait.stands_for = c.barrier_ops - c.units[u].barriers_accounted;
+            c.units[u].barriers_accounted = c.barrier_ops;
+            c.units[u].stream.push(wait.encode());
+        }
+        let Some(target) = waits.run else {
+            return Ok(());
+        };
+        if self.capture.is_none() && lead_with(seg, self.barrier_wait(target).encode()) {
+            self.units[u].barrier_seen = target;
+            return Ok(());
+        }
+        // The capture's own run waits now, in a list of its own the trace does not hold; so does a
+        // list already as long as a list may be.
+        let start = self.mark();
+        self.catch_up_to(u, target)?;
+        self.stage(HostStage::Barrier, start);
+        Ok(())
+    }
+
+    /// Queue the op's `barrier` on the units `arriving` at it whose last list it is not `folded`
+    /// into, and record it in the capture.
+    fn queue_barrier(
+        &mut self,
+        barrier: words::Barrier,
+        arriving: &[usize],
+        folded: &[bool],
+    ) -> Result<(), TensorError> {
+        if let Some(c) = self.capture.as_mut() {
+            // Relative to the capture's first: a replay adds its own. Only the
+            // units the op ran on arrive; one that sat it out waits before its
+            // next op ([`Session::wait_first`]) and at the trace's end (`end_trace`).
+            let mut kept = barrier;
+            kept.target = barrier.target.wrapping_sub(c.barriers_base);
+            c.barriers += arriving.len() as u32;
+            c.barrier_ops += 1;
+            for &u in arriving {
+                c.units[u].barriers_accounted = c.barrier_ops;
+                c.units[u].stream.push(kept.encode());
+            }
+        }
+        let Session { dev, units, .. } = self;
+        for &u in arriving {
+            if !folded.get(u).copied().unwrap_or(false) {
                 let unit = &mut units[u];
-                let (r, m) = (
-                    unit.resident.as_ref().unwrap(),
-                    unit.mover.as_mut().unwrap(),
-                );
-                let number = m.enqueue(dev, r.window(), &[entry])?;
+                let (r, m) = unit.started()?;
+                let number = m.enqueue(dev, r.window(), &[barrier.encode()])?;
                 unit.queued.push_back(QueuedList {
                     roles: false,
                     number,
@@ -667,11 +535,76 @@ impl<T: Transport> Session<T> {
                     what: "barrier",
                 });
             }
-            for &u in &arriving {
-                self.units[u].barrier_seen = entry[1];
-            }
-            self.stage(HostStage::Barrier, start);
+        }
+        for &u in arriving {
+            units[u].barrier_seen = barrier.target;
         }
         Ok(())
     }
+}
+
+/// A unit's lists of an op, in order; `None` where a linked op leaves it out of a round.
+type Lists = VecDeque<Option<Segment>>;
+
+/// The barriers a unit must wait for before its first list of an op: the latest before the op, where
+/// it sat out the ops up to it. Taken before the op's own barrier is counted, since that target
+/// includes the unit's own arrival, which it would wait for in vain.
+#[derive(Clone, Default)]
+struct Waits {
+    /// Its target on the card. It rides at the front of the list ([`lead_with`]), not in a list of its
+    /// own.
+    run: Option<u32>,
+    /// In a capture, what the trace's stream waits for, by the trace's own count: the capture's run may
+    /// have synced since (the profile mode syncs after every op), which catches every unit up on the
+    /// card but puts no wait in a replay's stream.
+    trace: Option<u32>,
+}
+
+/// `jobs` on a queue a unit: queue `u` is unit `u`'s, those before `first` ([`Session::deal_start`])
+/// empty. One queue a unit the op can run on, not one a unit of the session: on many
+/// tiles the empty ones were most of the host's time laying an op out (a
+/// 120-tile session at a spread of 2: 7 us an op against 1.6 on 2 tiles).
+fn deal(jobs: Vec<tensor::Job>, spread: usize, first: usize, session: usize) -> Vec<Vec<Step>> {
+    // Dealt from past unit 0, an op of fewer jobs than units spans only its jobs' (each job is
+    // still on queue `j % spread`).
+    let width = spread.min(jobs.len().max(1));
+    let (first, width) = match first > 0 && first + width <= session {
+        true => (first, width),
+        false => (0, spread),
+    };
+    let mut queues: Vec<Vec<Step>> = vec![Vec::new(); first + width];
+    for (j, job) in jobs.into_iter().enumerate() {
+        queues[first + j % width].extend(job);
+    }
+    queues
+}
+
+/// The jobs, of `lens` steps, that [`deal`] dealt over all of `queues`.
+fn jobs_of(queues: &[Vec<Step>], lens: &[usize]) -> Vec<tensor::Job> {
+    let mut taken = vec![0; queues.len()];
+    let jobs = lens.iter().enumerate().map(|(j, &len)| {
+        let u = j % queues.len();
+        let at = taken[u];
+        taken[u] += len;
+        queues[u][at..at + len].to_vec()
+    });
+    jobs.collect()
+}
+
+/// A linked op's groups as each unit's lists: a segment a group.
+fn linked_segments(groups: LinkedGroups, cache: u64) -> Result<Vec<Lists>, TensorError> {
+    let segment = |steps: Vec<Step>| {
+        let mut segments = streaming_segments(steps, cache)?;
+        match (segments.len(), segments.pop()) {
+            (1, Some(segment)) => Ok(segment),
+            (n, _) => Err(TensorError::Shape(format!(
+                "a linked op's chunk group made {n} segments, not one"
+            ))),
+        }
+    };
+    let unit = |groups: Vec<Option<Vec<Step>>>| {
+        let lists = groups.into_iter();
+        lists.map(|group| group.map(segment).transpose()).collect()
+    };
+    groups.into_iter().map(unit).collect()
 }

@@ -29,7 +29,7 @@ use tt_kernels::session::Session;
 #[derive(Default)]
 pub struct DramBuffers {
     elementwise: ElementwiseMode,
-    next: BufferId,
+    newest: BufferId,
     live: HashMap<BufferId, tt_kernels::tensor::DramTensor>,
     bf16: HashMap<BufferId, tt_kernels::bf16::Bf16Tensor>,
     last_trace: EngineTrace,
@@ -46,6 +46,8 @@ pub struct DramBuffers {
     /// Route tables' constants by shape (`Session::route_plan`): uploaded the first time
     /// a chunk of that shape routes, kept for the traces that read them.
     route_plans: HashMap<tt_kernels::route::RouteShape, tt_kernels::route::RoutePlan>,
+    /// The numbers that traces' ops read ([`DramBuffers::numbers`]).
+    numbers: HashMap<BufferId, tt_kernels::tensor::Numbers>,
 }
 
 impl DramBuffers {
@@ -64,9 +66,9 @@ impl DramBuffers {
         t: tt_kernels::bf16::Bf16Tensor,
     ) -> (BufferId, [usize; 2]) {
         let dims = [t.rows, t.cols];
-        self.next += 1;
-        self.bf16.insert(self.next, t);
-        (self.next, dims)
+        self.newest = self.newest.next();
+        self.bf16.insert(self.newest, t);
+        (self.newest, dims)
     }
 
     pub fn free<T: tt_device::Transport>(&mut self, s: &mut Session<T>, id: BufferId) {
@@ -77,6 +79,7 @@ impl DramBuffers {
         if let Some(t) = self.live.remove(&id) {
             let _ = s.free(t);
         }
+        self.numbers.remove(&id);
         if let Some(t) = self.bf16.remove(&id) {
             let _ = s.free_bf16(t);
         }
@@ -85,7 +88,7 @@ impl DramBuffers {
     /// The newest buffer's number: what is made from here on has a greater one
     /// ([`DramBuffers::free_since`]).
     pub(crate) fn newest(&self) -> BufferId {
-        self.next
+        self.newest
     }
 
     /// Free every buffer made after `newest` was the newest: what an op that failed had made.
@@ -94,7 +97,9 @@ impl DramBuffers {
         s: &mut Session<T>,
         newest: BufferId,
     ) {
-        for id in newest + 1..=self.next {
+        let mut id = newest;
+        while id < self.newest {
+            id = id.next();
             self.free(s, id);
         }
     }
@@ -112,9 +117,9 @@ impl DramBuffers {
 
     pub(crate) fn insert(&mut self, t: tt_kernels::tensor::DramTensor) -> (BufferId, [usize; 2]) {
         let dims = [t.rows, t.cols];
-        self.next += 1;
-        self.live.insert(self.next, t);
-        (self.next, dims)
+        self.newest = self.newest.next();
+        self.live.insert(self.newest, t);
+        (self.newest, dims)
     }
 
     /// How many are live.

@@ -17,11 +17,11 @@ use crate::profile::Event;
 #[cfg(doc)]
 use super::{attribute_replay, unit_times};
 
-/// The `READ_BYTES` marks a prefetch `GATHER` (`tensix_isa::dm::record::GATHER_PREFETCH`) stamps: when
+/// The `READ_BYTES` marks a prefetch `GATHER` (`tensix_isa::dm::record::GatherFlags::PREFETCH`) stamps: when
 /// it is queued and when its last read is issued, which may be under a later op.
 pub const PREFETCH_MARKS: u32 = 2;
 
-/// Parts of an op's span the card's read rate is told in ([`TraceSamples::reads`]).
+/// Parts of an op's span the card's read rate is told in ([`OpSamples::reads`]).
 pub const READ_BINS: usize = 8;
 
 /// One unit's GDDR reads in a replay ([`unit_reads`]), on its own clock.
@@ -211,7 +211,7 @@ pub fn card_reads(
 }
 
 impl ProfileReport {
-    /// A trace's GDDR reads card-wide over its replays ([`TraceSamples::reads`]): in all, how long
+    /// A trace's GDDR reads card-wide over its replays ([`OpSamples::reads`]): in all, how long
     /// the card read at what share of [`CARD_READ_GBPS`] (each op's span in [`READ_BINS`] parts),
     /// and by label, against what the label's ops read in their own spans.
     pub(super) fn reads_table(
@@ -379,11 +379,10 @@ impl ProfileReport {
             "\nTails (each op's eighths: GB/s of its own units, the units that ran a share of it, and \
              of units reading ahead for later ops; its own units still at work, a mean an op; and the \
              card's capacity at {CARD_READ_GBPS} GB/s left unused in the eighths after its first unit \
-             arrived): **{:.1} us unused in tails a replay**, an upper bound on what reading ahead \
+             arrived): **{slack:.1} us unused in tails a replay**, an upper bound on what reading ahead \
              from freed units could save.\n\n\
              | label | ops | tail slack us | own GB/s by eighth | ahead GB/s by eighth | \
-             own units at work by eighth |\n|---|--:|--:|---|---|---|",
-            slack
+             own units at work by eighth |\n|---|--:|--:|---|---|---|"
         );
         let mut labels: Vec<_> = labels.into_iter().collect();
         labels.sort_by(|a, b| b.1.slack.total_cmp(&a.1.slack));

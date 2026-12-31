@@ -1,5 +1,5 @@
 //! A matmul's transposed `B` transposed by the kernel's unpacker (`docs/guide/matmul.md`):
-//! `record::GATHER_B_UNPACK_TRANSPOSE` has the mover read each of `B`'s tiles as it lies, and
+//! `record::GatherFlags::B_UNPACK_TRANSPOSE` has the mover read each of `B`'s tiles as it lies, and
 //! unpacker 0 transposes it within each face (`Haloize_mode`) while the kernel unpacks `B`'s face
 //! `(k, fj)` from the slot's face `(fj, k)`. The mover's own transpose (`READ_TRANSPOSED`) moves
 //! a tile one datum at a time, ~10 us on silicon: a decode step's `q @ K^T` read the cache at
@@ -194,8 +194,7 @@ fn a_batched_product_with_b_transposed_is_the_movers_bit_for_bit() {
                     &kk,
                     &items,
                     [m, k, n],
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
                     BUDGET,
                 )
                 .unwrap();

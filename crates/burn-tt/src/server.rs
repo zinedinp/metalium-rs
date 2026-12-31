@@ -23,13 +23,17 @@ mod donation;
 pub mod engine;
 mod ids;
 mod mesh;
+pub(crate) mod note;
 mod query;
 mod queue;
 mod serve;
 
 pub use args::{
-    one_card_unused, BlockArg, BoundedSegment, GenericTraceRun, GroupedFilter, InputPayload,
-    OutputKind, OutputPayload, PowArg, RowGroup, SortedBuffers, TraceRun, Zeros,
+    one_card_unused, AttentionOperands, Batch, BlockArg, BoundedAttention, BoundedSegment,
+    DeltaJobs, Float, GenericTraceRun, GroupedFilter, GroupedMoe, GroupedProduct, HalfCast,
+    IndexShape, InputPayload, MatmulArg, NormBlocks, OnlineAttention, OutputKind, OutputPayload,
+    PartialsAttention, PartialsOperands, PowArg, Rounding, RoutedProduct, RowGroup, RowsAttention,
+    SortedBuffers, TraceRun, Update, Zeros,
 };
 pub use attachments::{attach, attach_together, AttachGuard};
 pub use buffers::{DramBuffers, EngineSnapshot};
@@ -42,7 +46,7 @@ pub use serve::Serve;
 pub use tt_kernels::tensor::Elem;
 
 pub(crate) use attachments::{
-    attach_under, attached_devices, attachment, detach, forget_failures, init,
+    attach_under, attached_devices, attachment, detach, ensure_attached, forget_failures, init,
 };
 pub(crate) use card::card_engine_with_elementwise;
 pub(crate) use client::*;
@@ -51,38 +55,17 @@ pub(crate) use donation::{
     scatter_rows_into, undonate, write_blocks_into, write_generation, write_row_runs_into,
     write_state_rows, written_in_place,
 };
+pub(crate) use ids::Ids;
 pub(crate) use ids::{name_buffer, resolved};
+pub use ids::{BufferId, BufferName, EngineTrace};
 pub(crate) use mesh::kmd_mesh_engine;
 pub(crate) use query::{
     attachable, cards, elementwise_mode, matmul_mode, numerics, on_a_mesh, supports_batched_layout,
     supports_dram, supports_exact_matmul,
 };
-pub(crate) use queue::{keep_past_capture, run, run_if_attached, try_run, try_sync};
+pub(crate) use queue::{ask, keep_past_capture, run, run_if_attached, try_run, try_sync, Reply};
 
 use crate::error::TtError;
-
-/// A tensor kept on the device: by the engine's own numbering inside an
-/// [`Engine`]; by a process-wide number, never reused, on the caller's side
-/// of the server (`server::Ids` translates).
-pub type BufferId = u64;
-
-/// A trace an engine holds, by the engine's own numbering. Not the trace's number in its session,
-/// which names its records ([`ReplayOps::trace_record_id`](engine::ReplayOps::trace_record_id)).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct EngineTrace(pub u64);
-
-impl EngineTrace {
-    /// The trace after this one.
-    pub(crate) fn next(self) -> Self {
-        Self(self.0 + 1)
-    }
-}
-
-impl std::fmt::Display for EngineTrace {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
 
 fn no_traces() -> TtError {
     TtError::unsupported("this engine does not capture traces")

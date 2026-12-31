@@ -1,12 +1,14 @@
 //! Exchanges: tensors moved between neighbours by one op on each card.
 
+use tensix_isa::dm::words;
 use tensix_isa::noc::{Noc0, NocCoord};
 use tt_device::Transport;
 
 use super::error::{on, MeshError, Result};
 use super::meter::ExchangeRecord;
 use super::transfers::{list_size, slot_bytes, transfers_many, PROBE_LIST_PIECES};
-use super::{pair, ring, Mesh, ARRIVED, BELL};
+use super::{pair, ring, Mesh, ARRIVED, BELL, STREAM_ABORT};
+use crate::channel::cancel;
 use crate::graph::OpDesc;
 use crate::link::{Entry, LinkError, RingShape, Signal};
 use crate::session::Session;
@@ -63,7 +65,7 @@ impl<T: Transport> Mesh<T> {
         Ok(())
     }
 
-    /// Refused once the senders stopped at a failed streamed replay
+    /// Refused once the senders stopped at a failed replay or exchange
     /// ([`MeshError::Stopped`]).
     pub fn usable(&self) -> Result<()> {
         match &self.stopped {
@@ -90,7 +92,7 @@ impl<T: Transport> Mesh<T> {
     /// write to a sent one before that. No op but the exchange's own runs on any card, unless a
     /// tensor lands on one whose padding an op takes to be zero, and its own is not known to be: its
     /// card makes it so first.
-    pub fn move_into(&mut self, moves: &[Move]) -> Result<()> {
+    pub fn move_into(&mut self, moves: &[Move<'_>]) -> Result<()> {
         if let Some(met) = self.met(moves)? {
             let sent: Vec<Vec<&DramTensor>> = met.iter().map(|ts| ts.iter().collect()).collect();
             let each = moves.iter().zip(&sent);
@@ -107,7 +109,7 @@ impl<T: Transport> Mesh<T> {
     }
 
     /// [`Mesh::move_into`], the padding sent as it is: into tensors no op has read.
-    fn send_across(&mut self, moves: &[Move]) -> Result<()> {
+    fn send_across(&mut self, moves: &[Move<'_>]) -> Result<()> {
         let mut lists: Vec<Vec<Entry>> = vec![Vec::new(); self.lanes.len()];
         let mut bytes = vec![0; self.lanes.len()];
         let mut tensors = vec![Vec::new(); self.lanes.len()];
@@ -192,7 +194,7 @@ impl<T: Transport> Mesh<T> {
 
     /// What to send in place of `moves`' tensors where some land on padding that an op takes to be
     /// zero and their own is not known to be ([`Session::meet`]): `None` where none does.
-    fn met(&mut self, moves: &[Move]) -> Result<Option<Vec<Vec<DramTensor>>>> {
+    fn met(&mut self, moves: &[Move<'_>]) -> Result<Option<Vec<Vec<DramTensor>>>> {
         let dirties =
             |t: &DramTensor, o: &DramTensor| o.keeps_zero_padding() && t.claimed_pad() != Pad::Zero;
         let mut all = moves.iter().flat_map(|m| m.sent.iter().zip(m.into));
@@ -462,7 +464,7 @@ impl<T: Transport> Mesh<T> {
         }
         self.hold(tensors);
         let mut parts: Vec<_> = descs.into_iter().zip(entries).map(Some).collect();
-        self.on_every(|m, c| {
+        self.on_every(lists, |m, c| {
             let (desc, entries) = parts[c].take().expect("each card's op once");
             m.ring_and_wait(c, "mesh exchange", entries, lists, desc)
         })
@@ -475,12 +477,17 @@ impl<T: Transport> Mesh<T> {
         }
     }
 
-    /// Run `f` for each card in turn, with any sync a card's session
-    /// would make at once (the profile mode, batching off) held until all
-    /// have issued: each card's part of an exchange waits for its
+    /// Run `f` for each card in turn, its part of an exchange of `lists`, with any sync a card's
+    /// session would make at once (the profile mode, batching off) held until all
+    /// have issued: each card's part waits for its
     /// neighbours' data, so a card that synced before they issued would wait
-    /// out its deadline (`Session::defer_sync`).
-    fn on_every(&mut self, mut f: impl FnMut(&mut Self, usize) -> Result<()>) -> Result<()> {
+    /// out its deadline (`Session::defer_sync`). Where a card does not issue, those that did are
+    /// let go ([`Mesh::part_from`]).
+    fn on_every(
+        &mut self,
+        lists: &[Vec<Entry>],
+        mut f: impl FnMut(&mut Self, usize) -> Result<()>,
+    ) -> Result<()> {
         for c in &mut self.cards {
             c.session.defer_sync(true);
         }
@@ -489,7 +496,8 @@ impl<T: Transport> Mesh<T> {
         for c in 0..self.len() {
             issued = f(self, c);
             self.last_issue[c] = Some((std::time::Instant::now(), issued.is_ok()));
-            if issued.is_err() {
+            if let Err(e) = &issued {
+                self.part_from(c, lists, e.to_string());
                 break;
             }
         }
@@ -503,6 +511,25 @@ impl<T: Transport> Mesh<T> {
             }
         }
         issued.and(finished)
+    }
+
+    /// Card `failed` did not issue its part of the exchange of `lists` (`why`), nor will those after
+    /// it: cancel ([`STREAM_ABORT`]) what each card before it waits for from them, so that its sync
+    /// says so rather than wait out its deadline. Where such a card sends to one of them or receives
+    /// from it, the counts of the two no longer agree, and the mesh stops ([`MeshError::Stopped`]).
+    fn part_from(&mut self, failed: usize, lists: &[Vec<Entry>], why: String) {
+        for (lane, list) in self.lanes.iter().zip(lists) {
+            let [from, to] = [lane.from, lane.to].map(|c| c < failed);
+            if list.is_empty() || from == to {
+                continue;
+            }
+            if to {
+                let card = &mut self.cards[lane.to];
+                let unit = card.words[card.side(lane.from)];
+                let _ = cancel(card.session.device(), &card.window, unit, STREAM_ABORT);
+            }
+            self.stopped = Some(format!("card {failed} did not issue its exchange: {why}"));
+        }
     }
 
     pub(super) fn load(&mut self, l: usize, list: &[Entry]) -> Result<()> {
@@ -585,7 +612,7 @@ impl<T: Transport> Mesh<T> {
         self.hold(f.tensors);
         let (what, lists) = ("mesh exchanges, folded", f.lists);
         let mut parts: Vec<_> = f.descs.into_iter().zip(f.entries).map(Some).collect();
-        self.on_every(|m, c| {
+        self.on_every(&lists, |m, c| {
             let (desc, entries) = parts[c].take().expect("each card's op once");
             let desc = desc.unwrap_or_else(|| OpDesc::new(what, [], []).moved_by("E1"));
             m.ring_and_wait(c, what, entries, &lists, desc)
@@ -616,21 +643,28 @@ impl<T: Transport> Mesh<T> {
     pub fn null_exchange(&mut self) -> Result<()> {
         for (c, card) in self.cards.iter_mut().enumerate() {
             // Each card's op waits only for its own word.
-            let (x, y) = (card.words[0].x() as u32, card.words[0].y() as u32);
+            let (x, y) = (u32::from(card.words[0].x()), u32::from(card.words[0].y()));
             let arrived = tensix_isa::dm::credit_word(ARRIVED);
             let entries = vec![
-                [tensix_isa::dm::op::CREDIT, x, y, arrived, 1, 0, 0, 0],
-                [tensix_isa::dm::op::WAIT_CREDIT, arrived, 1, 0, 0, 0, 0, 0],
-                [
-                    tensix_isa::dm::op::CREDIT,
+                words::Credit {
                     x,
                     y,
-                    arrived,
-                    1u32.wrapping_neg(),
-                    0,
-                    0,
-                    0,
-                ],
+                    addr: arrived,
+                    value: 1,
+                }
+                .encode(),
+                words::WaitCredit {
+                    addr: arrived,
+                    target: 1,
+                }
+                .encode(),
+                words::Credit {
+                    x,
+                    y,
+                    addr: arrived,
+                    value: 1u32.wrapping_neg(),
+                }
+                .encode(),
             ];
             let what = "mesh exchange, no transfer";
             let jobs = signal_jobs(what, vec![entries]);
@@ -650,7 +684,7 @@ impl<T: Transport> Mesh<T> {
 /// The jobs of a card's exchange op: `entries[p]` on its neighbour `p`'s unit; none where the card
 /// neither sends nor receives. A neighbour with nothing to do past the last with something has none.
 fn signal_jobs(what: &'static str, mut entries: Vec<Vec<[u32; 8]>>) -> Vec<Vec<Step>> {
-    while entries.last().is_some_and(|e| e.is_empty()) {
+    while entries.last().is_some_and(Vec::is_empty) {
         entries.pop();
     }
     let job = |entries: Vec<[u32; 8]>| match entries.is_empty() {
@@ -680,36 +714,40 @@ fn signal_op<T: Transport>(
 /// A card's entries for one exchange with a neighbour, whose words are at `words`: ring its sender
 /// by `k_out`, wait for `k_in` arrivals and take them back off the count.
 fn exchange_entries(words: NocCoord<Noc0>, k_out: u32, k_in: u32) -> Vec<[u32; 8]> {
-    let (x, y) = (words.x() as u32, words.y() as u32);
+    let (x, y) = (u32::from(words.x()), u32::from(words.y()));
     let (bell, arrived) = (
         tensix_isa::dm::credit_word(BELL),
         tensix_isa::dm::credit_word(ARRIVED),
     );
     let mut entries = Vec::new();
     if k_out > 0 {
-        entries.push([tensix_isa::dm::op::CREDIT, x, y, bell, k_out, 0, 0, 0]);
+        entries.push(
+            words::Credit {
+                x,
+                y,
+                addr: bell,
+                value: k_out,
+            }
+            .encode(),
+        );
     }
     if k_in > 0 {
-        entries.push([
-            tensix_isa::dm::op::WAIT_CREDIT,
-            arrived,
-            k_in,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ]);
-        entries.push([
-            tensix_isa::dm::op::CREDIT,
-            x,
-            y,
-            arrived,
-            k_in.wrapping_neg(),
-            0,
-            0,
-            0,
-        ]);
+        entries.push(
+            words::WaitCredit {
+                addr: arrived,
+                target: k_in,
+            }
+            .encode(),
+        );
+        entries.push(
+            words::Credit {
+                x,
+                y,
+                addr: arrived,
+                value: k_in.wrapping_neg(),
+            }
+            .encode(),
+        );
     }
     entries
 }

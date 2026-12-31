@@ -30,7 +30,7 @@ use tensix_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::{Session, TileChoice};
-use tt_kernels::tensor::{DramTensor, Elem, Layout, Routed, TensorError};
+use tt_kernels::tensor::{DramTensor, Elem, Layout, Routed, Routes, TensorError};
 use tt_kernels::trace::TraceError;
 use tt_ttsim::fork_scope;
 
@@ -162,10 +162,13 @@ fn layer<T: tt_device::Transport>(
                 .matmul_routed_many(
                     x,
                     &[gate, up],
-                    di,
-                    rk,
-                    block,
-                    Routed::Columns,
+                    &Routes {
+                        ids: di,
+                        row: rk[0],
+                        k: rk[1],
+                        block,
+                        mode: Routed::Columns,
+                    },
                     Fidelity::HiFi4,
                     Elem::F32,
                 )
@@ -178,10 +181,13 @@ fn layer<T: tt_device::Transport>(
                 s.matmul_routed(
                     x,
                     b,
-                    di,
-                    rk,
-                    block,
-                    Routed::Columns,
+                    &Routes {
+                        ids: di,
+                        row: rk[0],
+                        k: rk[1],
+                        block,
+                        mode: Routed::Columns,
+                    },
                     Fidelity::HiFi4,
                     Elem::F32,
                 )
@@ -195,10 +201,13 @@ fn layer<T: tt_device::Transport>(
         .matmul_routed(
             &h,
             down,
-            di,
-            rk,
-            block,
-            Routed::Rows,
+            &Routes {
+                ids: di,
+                row: rk[0],
+                k: rk[1],
+                block,
+                mode: Routed::Rows,
+            },
             Fidelity::HiFi4,
             Elem::F32,
         )
@@ -243,10 +252,13 @@ fn a_joined_op_s_parts_are_each_product_alone_bit_for_bit() {
                             .matmul_routed(
                                 &a,
                                 b,
-                                &di,
-                                [0, 3],
-                                block,
-                                mode,
+                                &Routes {
+                                    ids: &di,
+                                    row: 0,
+                                    k: 3,
+                                    block,
+                                    mode,
+                                },
                                 Fidelity::HiFi4,
                                 Elem::F32,
                             )
@@ -260,10 +272,13 @@ fn a_joined_op_s_parts_are_each_product_alone_bit_for_bit() {
                         .matmul_routed_many(
                             &a,
                             &[&b0, &b1],
-                            &di,
-                            [0, 3],
-                            block,
-                            mode,
+                            &Routes {
+                                ids: &di,
+                                row: 0,
+                                k: 3,
+                                block,
+                                mode,
+                            },
                             Fidelity::HiFi4,
                             Elem::F32,
                         )
@@ -478,10 +493,13 @@ fn a_joined_op_whose_parts_depend_is_refused_or_caught() {
             s.matmul_routed_many(
                 &x,
                 &[&gate, &up],
-                &di,
-                [0, 3],
-                block,
-                Routed::Columns,
+                &Routes {
+                    ids: &di,
+                    row: 0,
+                    k: 3,
+                    block,
+                    mode: Routed::Columns,
+                },
                 Fidelity::HiFi4,
                 Elem::F32,
             )
@@ -491,10 +509,13 @@ fn a_joined_op_whose_parts_depend_is_refused_or_caught() {
                 .matmul_routed(
                     &x,
                     &gate,
-                    &di,
-                    [0, 3],
-                    block,
-                    Routed::Columns,
+                    &Routes {
+                        ids: &di,
+                        row: 0,
+                        k: 3,
+                        block,
+                        mode: Routed::Columns,
+                    },
                     Fidelity::HiFi4,
                     Elem::F32,
                 )
@@ -554,10 +575,13 @@ fn a_joined_op_whose_parts_depend_is_refused_or_caught() {
                 .matmul_routed(
                     &x,
                     &up,
-                    &di,
-                    [0, 3],
-                    block,
-                    Routed::Columns,
+                    &Routes {
+                        ids: &di,
+                        row: 0,
+                        k: 3,
+                        block,
+                        mode: Routed::Columns,
+                    },
                     Fidelity::HiFi4,
                     Elem::F32,
                 )
@@ -609,7 +633,7 @@ struct Visit {
 }
 
 /// The model's MoE layer (`tt_models::inkling::moe_experts`: the routed form, the halves' layout)
-/// on `t` tokens, with `gate` and `up` joined or not (`tt_models::moe::probe_moe_joined`): run
+/// on `t` tokens, with `gate` and `up` joined or not (`tt_models::moe::probe::set_joined`): run
 /// eagerly, and captured as a decoder's step is (`burn_tt::SharedStateTraces`, planned for L1
 /// residency where the device plans).
 #[cfg(not(feature = "silicon"))]
@@ -623,13 +647,13 @@ fn moe_visit(
     use burn::tensor::{Int, Tensor, TensorData, TensorPrimitive};
     use tt_models::inkling::{moe_experts, Routing};
     type B = burn_tt::TtBackend;
-    tt_models::moe::probe_moe_joined(Some(joined));
+    tt_models::moe::probe::set_joined(joined);
     let x_host = tt_tests::tp::fractions(23, t * cfg.hidden);
     let w_host = tt_tests::tp::fractions(24, t * 2);
     let flat: Vec<i32> = CHOSEN[..t].iter().flatten().copied().collect();
     let float = |x: Tensor<B, 2>| match x.into_primitive() {
         TensorPrimitive::Float(p) => p,
-        _ => unreachable!("a float tensor"),
+        TensorPrimitive::QFloat(_) => unreachable!("a float tensor"),
     };
     let layer = |x: Tensor<B, 2>| {
         let routing = Routing {
@@ -639,7 +663,7 @@ fn moe_visit(
         };
         moe_experts(cfg, model.moe(0), None, x, &routing)
     };
-    let x = Tensor::<B, 2>::from_data(TensorData::new(x_host.clone(), [t, cfg.hidden]), d);
+    let x = Tensor::<B, 2>::from_data(TensorData::new(x_host, [t, cfg.hidden]), d);
     let (eager, report) =
         burn_tt::with_report(|| bits(&layer(x.clone()).into_data().to_vec::<f32>().unwrap()));
     let routed_calls = report.op("matmul_routed").map_or(0, |s| s.calls);
@@ -647,7 +671,7 @@ fn moe_visit(
     let mut set = burn_tt::SharedStateTraces::<usize>::new(vec![state.clone()]).unwrap();
     // The two forms' graphs differ: each its own residency plan.
     set.set_plan_scope(u64::from(joined));
-    let input = float(x.clone());
+    let input = float(x);
     let before = burn_tt::probe_captures(*d).unwrap();
     let out = set
         .capture(t, &[&input], || {
@@ -662,8 +686,12 @@ fn moe_visit(
     let captures = burn_tt::probe_captures(*d).unwrap() - before;
     let traced = bits(out[0].as_f32().unwrap());
     let ops = set.get(t).unwrap().ops().unwrap();
-    let entries = ops.iter().flat_map(|o| &o.entries).map(|r| r.len()).sum();
-    tt_models::moe::probe_moe_joined(None);
+    let entries = ops
+        .iter()
+        .flat_map(|o| &o.entries)
+        .map(ExactSizeIterator::len)
+        .sum();
+    tt_models::moe::probe::set_joined(true);
     Visit {
         eager,
         traced,
@@ -855,7 +883,7 @@ fn in_the_fusion_stream_the_joined_layer_is_the_unjoined_layer_bit_for_bit() {
         t: usize,
         joined: bool,
     ) -> Vec<u32> {
-        tt_models::moe::probe_moe_joined(Some(joined));
+        tt_models::moe::probe::set_joined(joined);
         let x = Tensor::<B, 2>::from_data(
             TensorData::new(tt_tests::tp::fractions(23, t * cfg.hidden), [t, cfg.hidden]),
             d,
@@ -871,7 +899,7 @@ fn in_the_fusion_stream_the_joined_layer_is_the_unjoined_layer_bit_for_bit() {
         };
         let y = moe_experts(cfg, model.moe(0), None, x, &routing);
         let out = bits(&y.into_data().to_vec::<f32>().unwrap());
-        tt_models::moe::probe_moe_joined(None);
+        tt_models::moe::probe::set_joined(true);
         out
     }
     let cfg = InklingConfig {

@@ -6,7 +6,7 @@ use crate::sfpu::kernel::{A_ROW, B_ROW, OUT_ROW};
 
 /// Distance in ulps between two finite floats of the same sign.
 fn ulps(a: f32, b: f32) -> u32 {
-    (a.to_bits() as i64 - b.to_bits() as i64).unsigned_abs() as u32
+    (i64::from(a.to_bits()) - i64::from(b.to_bits())).unsigned_abs() as u32
 }
 
 fn normals(seed: u32) -> Vec<u32> {
@@ -21,7 +21,7 @@ fn normals(seed: u32) -> Vec<u32> {
         .collect()
 }
 
-fn run(k: u32, s: f32, a: &[u32], b: &[u32]) -> Vec<u32> {
+fn run(k: SfpuOp, s: f32, a: &[u32], b: &[u32]) -> Vec<u32> {
     let (_, math) = program(k, s).unwrap();
     let mut v = Vector::new();
     v.put_tile(A_ROW as usize, a);

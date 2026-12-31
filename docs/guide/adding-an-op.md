@@ -48,8 +48,9 @@ If ttsim refuses an instruction the operation needs, the simulator line is waive
 | Piece | Where |
 |---|---|
 | Encoding, register, numeric port | the `tensix-isa` repository: `tensix-insn`, `tensix-regs`, `tensix-numerics` |
-| An element-wise SFPU operation | a number in `crates/tt-kernels/src/sfpu/ops/kind_sfpu.rs`, its `SfpuOp` in `sfpu/op_kind.rs`, its element types, accuracy, broadcast and row limit in `sfpu/ops/facts.rs`, its program in the module of `sfpu/ops/` for its family (`exact.rs`, `trig.rs`, ...) and its arm in `sfpu/ops/dispatch.rs`; it then runs through the shared element-wise builder |
+| An element-wise SFPU operation | its `SfpuOp` and its number in `crates/tt-kernels/src/sfpu/op_kind.rs`, its constant in `sfpu/ops/kind_sfpu.rs`, its element types, accuracy, broadcast and row limit in `sfpu/ops/facts.rs`, its program in the module of `sfpu/ops/` for its family (`exact.rs`, `trig.rs`, ...) and its arm in `sfpu/ops/dispatch.rs`; it then runs through the shared element-wise builder |
 | Another kernel | a module of `crates/tt-kernels/src/`: the role programs, the jobs (B's reads, T0/T1/T2, NC's writes), and a `Session` method |
+| A list's entries | the structs of `tensix_isa::dm::words` and, for a record's header, `tensix_isa::dm::record`, never words by number; a new entry gets its struct beside its op and an arm in `Entry::decode` |
 | L1 buffers and semaphores | declared through `tt_kernels::l1::Requirements`; fixed regions are `tensix_isa::l1` |
 | Padding rules | `impl OpPadding` beside the kernel; the trait and the common rules are in `crates/tt-kernels/src/tensor/padding.rs` |
 | The engine call | the `Engine` trait in `crates/burn-tt/src/server/engine.rs`, implemented by `CardEngine` in `server/card/engine.rs` over a `DramBuffers` method in `server/buffers/`; the function that queues it in `server/client/` |
@@ -88,6 +89,14 @@ pay for that on every call.
   on a hit and refuse programs other than the kept ones.
 - **A number the caller may change on every call** (a scale, an epsilon, a clip's bound) is a `Scalar`, a part of its
   own in the key and among the builder's arguments. Leave it out where the programs do not hold it.
+- **A number that changes from step to step** (a learning rate) stays out of the programs, and out of a trace: the op reads
+  a `tensor::Number`, which `Session::write_number` changes between replays. `Session::eltwise_with_number` does so for a
+  sum, a product and a quotient with a number, bit for bit the op with it built in (`step486_numbers_read`). A kind is
+  added in `SfpuOp::with_number_read` where an operation of two tensors computes the same bits, which
+  `sfpu/ops/tests/number.rs` checks for every kind named there. For Burn, a traced training step does it by itself
+  ([traced execution](traced-execution.md#training)): it writes every operation down with what it is given, so an
+  operation new to `server::Engine` needs its line in `crates/burn-tt/src/server/note/engine.rs`. Without one, a step that
+  uses it is refused by name.
 - **What varies by job stays out of the programs**: an address in GDDR belongs in B's and NC's lists.
 - **The op's gate says so**: `tt_tests::kept::runs_again` runs it twice and refuses programs built again for the second
   run, whatever the op (`session::rebuilt_programs` counts them where a program is encoded). An op of simple operands

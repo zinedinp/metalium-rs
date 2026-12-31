@@ -29,16 +29,9 @@ use messages::{check_recipients, hide, marked};
 use template::{raise_exception, strftime_now, strip_generation_tags, tojson};
 
 /// Why a model's text could not be read, or a request's text rendered.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("{0}")]
 pub struct TextError(pub String);
-
-impl std::fmt::Display for TextError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for TextError {}
 
 pub(crate) fn err(s: impl Into<String>) -> TextError {
     TextError(s.into())
@@ -111,6 +104,15 @@ fn token_string(v: Option<&Json>) -> Option<String> {
         Json::String(s) => Some(s.clone()),
         Json::Object(o) => o.get("content")?.as_str().map(str::to_owned),
         _ => None,
+    }
+}
+
+/// The token ids `v` names, one or an array of them. A number that no id can be names none.
+fn token_ids(v: &Json) -> Vec<u32> {
+    let id = |v: &Json| u32::try_from(v.as_u64()?).ok();
+    match v {
+        Json::Array(ids) => ids.iter().filter_map(id).collect(),
+        one => id(one).into_iter().collect(),
     }
 }
 
@@ -201,13 +203,7 @@ impl Text {
             stops.push(t);
         }
         if let Ok(g) = read_json(&dir.join("generation_config.json")) {
-            match g.get("eos_token_id") {
-                Some(Json::Number(n)) => stops.extend(n.as_u64().map(|n| n as u32)),
-                Some(Json::Array(a)) => {
-                    stops.extend(a.iter().filter_map(Json::as_u64).map(|n| n as u32))
-                }
-                _ => {}
-            }
+            stops.extend(g.get("eos_token_id").map(token_ids).unwrap_or_default());
         }
         let suggested = read_json(&dir.join("generation_config.json")).unwrap_or_default();
         let suggested = |key: &str| suggested[key].as_f64();
@@ -432,7 +428,8 @@ impl Text {
             .as_ref()
             .filter(|_| self.family == Family::ThinkLiteral)
         else {
-            let (messages, tools, hidden) = self.hide_controls(messages, tools)?;
+            let (mut messages, mut tools) = (messages.to_vec(), tools.to_vec());
+            let hidden = self.hide_controls(&mut messages, &mut tools)?;
             let declared = tools::normalized(&tools)?;
             let declared = (!declared.is_empty()).then(|| Json::from(declared));
             let messages = tools::with_objects(&messages)?;
@@ -465,32 +462,29 @@ impl Text {
         Ok(ids)
     }
 
-    /// `messages` and `tools` with each control token written in their text hidden from the tokenizer:
-    /// its `<` a character the request does not hold, which is given back, for
-    /// [`Self::encode_hidden`]. `None` where they write none, or the template sees to it itself.
+    /// Hide each control token written in the text of `messages` and `tools` from the tokenizer: its `<`
+    /// becomes a character the request does not hold, which is given back, for [`Self::encode_hidden`]. `None` where they write none, or the template sees to it itself.
     ///
     /// The `<think>` tags of an assistant's content are left: its template finds the reasoning by them in the reply of a
     /// client that keeps the two together.
-    #[allow(clippy::type_complexity)]
     fn hide_controls(
         &self,
-        messages: &[Json],
-        tools: &[Json],
-    ) -> Result<(Vec<Json>, Vec<Json>, Option<char>), TextError> {
-        let (mut messages, mut tools) = (messages.to_vec(), tools.to_vec());
+        messages: &mut [Json],
+        tools: &mut [Json],
+    ) -> Result<Option<char>, TextError> {
         if self.family == Family::Recipients {
-            return Ok((messages, tools, None));
+            return Ok(None);
         }
-        let held = [&messages, &tools].map(|j| Json::from(j.clone()).to_string());
+        let held = [&*messages, &*tools].map(|j| Json::from(j).to_string());
         let written = |t: &str| held.iter().any(|h| h.contains(t));
         let of: Vec<&str> = self.added.iter().map(|(t, _)| &t[..]).collect();
         let of: Vec<&str> = of.into_iter().filter(|t| written(t)).collect();
         if of.is_empty() {
-            return Ok((messages, tools, None));
+            return Ok(None);
         }
         let mark = ('\u{fdd0}'..='\u{fdef}').find(|&c| !written(&c.to_string()));
         let mark = mark.ok_or_else(|| err("a request that holds every one of U+FDD0 to U+FDEF"))?;
-        for m in &mut messages {
+        for m in messages {
             let own = m["role"] == "assistant" && self.family == Family::Think;
             for (key, v) in m.as_object_mut().into_iter().flatten() {
                 let think = |t: &&str| matches!(*t, "<think>" | "</think>");
@@ -500,7 +494,7 @@ impl Text {
             }
         }
         tools.iter_mut().for_each(|t| hide(t, &of, mark));
-        Ok((messages, tools, Some(mark)))
+        Ok(Some(mark))
     }
 
     /// The ids of a prompt whose text has [`Self::hide_controls`]' `mark`: its control tokens, and the
@@ -577,5 +571,18 @@ impl Text {
         self.tokenizer
             .decode(ids, true)
             .map_err(|e| err(format!("detokenizing: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_end_of_sequence_id_past_32_bits_is_no_other_token() {
+        assert_eq!(token_ids(&serde_json::json!(7)), [7]);
+        let ids = serde_json::json!([7, (1u64 << 32) + 5, -1, "9", 11]);
+        assert_eq!(token_ids(&ids), [7, 11]);
+        assert!(token_ids(&serde_json::json!((1u64 << 32) + 5)).is_empty());
     }
 }

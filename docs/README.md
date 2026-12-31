@@ -8,7 +8,7 @@
 | [`plans/`](plans/) | Open work only | A finished plan becomes a guide or README section and is deleted. |
 | [`proposals/`](proposals/) | Unscheduled ideas | Deleted once built or rejected. |
 
-Each crate has its own README, listed in the [root README](../README.md#layout). Each model has one beside its source,
+Each crate has its own README; [crates/README.md](../crates/README.md) says which to open for what. Each model has one beside its source,
 listed in [tt-models](../crates/tt-models/README.md), and its profiles go in a `benchmarks/` folder there.
 
 ## Guides
@@ -62,6 +62,7 @@ listed in [tt-models](../crates/tt-models/README.md), and its profiles go in a `
 | [0008](adr/0008-the-performance-contract-is-held-to-the-base-model-not-to-bits.md) | the performance contract is held to the base model, not to bits |
 | [0009](adr/0009-sparse-attention-gathers-its-chosen-keys.md) | sparse attention gathers its chosen keys |
 | [0010](adr/0010-a-tensor-holds-its-gddr-until-its-last-handle-drops.md) | a tensor holds its GDDR until its last handle drops |
+| [0011](adr/0011-tensix-isa-takes-bitflags-and-nothing-else.md) | `tensix-isa` takes `bitflags`, and nothing else |
 
 ## Plans and proposals
 

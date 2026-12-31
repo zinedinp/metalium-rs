@@ -241,17 +241,8 @@ fn product_as(
     fidelity: Fidelity,
     out: tt_kernels::tensor::Elem,
 ) -> DramTensor {
-    s.matmul_dram_as(
-        a,
-        false,
-        b,
-        false,
-        SrcRoute::Tf32FromFp32,
-        fidelity,
-        BUDGET,
-        out,
-    )
-    .unwrap_or_else(|e| panic!("{e}"))
+    s.matmul_dram_as(a, b, (SrcRoute::Tf32FromFp32, fidelity), BUDGET, out)
+        .unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// The output elements a check reads: every row up to 32, then a stride; columns a stride, and
@@ -292,12 +283,12 @@ fn accuracy(
 ) -> (f64, f64) {
     let dot = |x: &[f32], y: &[f32], i: usize, j: usize| -> f64 {
         (0..k)
-            .map(|q| x[i * k + q] as f64 * y[q * n + j] as f64)
+            .map(|q| f64::from(x[i * k + q]) * f64::from(y[q * n + j]))
             .sum()
     };
     let (mut got, mut src, mut dec) = (Vec::new(), Vec::new(), Vec::new());
     for (i, j) in samples(m, n) {
-        got.push(out[i * n + j] as f64);
+        got.push(f64::from(out[i * n + j]));
         src.push(dot(a, b, i, j));
         dec.push(dot(a_dec, b_dec, i, j));
     }
@@ -361,12 +352,11 @@ enum Skip {
 impl Skip {
     fn set(self) {
         tt_kernels::tensor::probe_skip_a_reads(self == Skip::A);
+        use tt_kernels::tile_op::multicast::probe_skip_sender_reads;
+        use tt_kernels::tile_op::reuse::Operand;
         let senders = self == Skip::Senders;
-        tt_kernels::tile_op::multicast::probe_skip_sender_reads(
-            0,
-            self == Skip::ASenders || senders,
-        );
-        tt_kernels::tile_op::multicast::probe_skip_sender_reads(1, senders);
+        probe_skip_sender_reads(Operand::A, self == Skip::ASenders || senders);
+        probe_skip_sender_reads(Operand::B, senders);
         tt_kernels::tensor::probe_skip_block_gathers(self == Skip::All);
     }
 }
@@ -482,7 +472,7 @@ fn decode_products() {
                     let (b, b_dec) = operand(&mut s, fb, true, &bv, k, n);
                     let mut outs = Vec::new();
                     let us = trace_slope_us(&mut s, DECODE_REPS, WARMUPS, SAMPLES, |s| {
-                        outs.push(product(s, &a, &b, fidelity))
+                        outs.push(product(s, &a, &b, fidelity));
                     });
                     let got = s.download(outs.last().unwrap()).unwrap();
                     check_exact(&what, &got, &a_dec, &b_dec, [m, k, n]);
@@ -511,7 +501,7 @@ fn decode_products() {
                         Skip::A.set();
                         let mut outs = Vec::new();
                         let us = trace_slope_us(&mut s, DECODE_REPS, WARMUPS, SAMPLES, |s| {
-                            outs.push(product(s, &a, &b, fidelity))
+                            outs.push(product(s, &a, &b, fidelity));
                         });
                         let (_, [read, read_a, _]) =
                             traced_reads(&mut s, |s| product(s, &a, &b, fidelity));
@@ -597,32 +587,38 @@ fn pipeline(s: &mut Card, what: &str, op: impl Fn(&mut Card) -> DramTensor) {
 }
 
 fn prefill_shapes() -> Vec<[usize; 3]> {
-    std::env::var("TT_CONTRACT_PREFILL").map_or(PREFILL_SHAPES.to_vec(), |v| {
-        v.split(';')
-            .map(|s| {
-                let d: Vec<usize> = s.split(',').map(|x| x.trim().parse().unwrap()).collect();
-                [d[0], d[1], d[2]]
-            })
-            .collect()
-    })
+    std::env::var("TT_CONTRACT_PREFILL").map_or_else(
+        |_| PREFILL_SHAPES.to_vec(),
+        |v| {
+            v.split(';')
+                .map(|s| {
+                    let d: Vec<usize> = s.split(',').map(|x| x.trim().parse().unwrap()).collect();
+                    [d[0], d[1], d[2]]
+                })
+                .collect()
+        },
+    )
 }
 
 /// `TT_CONTRACT_PREFILL_CONFIGS` (`a:b:fidelity,...`, e.g. `fp32:bfp8:hifi4,bf16:bfp8:hifi4`), or
 /// `PREFILL_CONFIGS`.
 fn prefill_configs() -> Vec<(TileFormat, TileFormat, Fidelity)> {
-    std::env::var("TT_CONTRACT_PREFILL_CONFIGS").map_or(PREFILL_CONFIGS.to_vec(), |v| {
-        v.split(',')
-            .map(|c| {
-                let p: Vec<&str> = c.trim().split(':').collect();
-                assert_eq!(
-                    p.len(),
-                    3,
-                    "TT_CONTRACT_PREFILL_CONFIGS: a:b:fidelity, not {c}"
-                );
-                (format_named(p[0]), format_named(p[1]), fidelity_named(p[2]))
-            })
-            .collect()
-    })
+    std::env::var("TT_CONTRACT_PREFILL_CONFIGS").map_or_else(
+        |_| PREFILL_CONFIGS.to_vec(),
+        |v| {
+            v.split(',')
+                .map(|c| {
+                    let p: Vec<&str> = c.trim().split(':').collect();
+                    assert_eq!(
+                        p.len(),
+                        3,
+                        "TT_CONTRACT_PREFILL_CONFIGS: a:b:fidelity, not {c}"
+                    );
+                    (format_named(p[0]), format_named(p[1]), fidelity_named(p[2]))
+                })
+                .collect()
+        },
+    )
 }
 
 fn prefill(skip_reload: bool) {
@@ -687,7 +683,7 @@ fn prefill(skip_reload: bool) {
                     skip.set();
                     let mut outs = Vec::new();
                     let us = trace_slope_us(&mut s, PREFILL_REPS, 1, SAMPLES, |s| {
-                        outs.push(product_as(s, &a, &b, fidelity, out))
+                        outs.push(product_as(s, &a, &b, fidelity, out));
                     });
                     let (units, [read, read_a, read_b]) =
                         traced_reads(&mut s, |s| product_as(s, &a, &b, fidelity, out));
@@ -906,11 +902,12 @@ fn copy_spans(
         v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
     };
     let spans: Vec<f64> = t
-        .samples
+        .by_op
         .iter()
-        .map(|reps| {
+        .map(|op| {
             median(
-                reps.iter()
+                op.times
+                    .iter()
                     .map(|r| r.span as f64 / report.ticks_per_us)
                     .collect(),
             )
@@ -1016,7 +1013,7 @@ fn prefill_map() {
                         c.block,
                         c.reuse,
                         block_units(&q, c.block)
-                    )
+                    );
                 };
                 println!(
                     "MAP {what} reach: {} blocks, {} timed ({copies} copies)",
@@ -1103,9 +1100,10 @@ fn prefill_map() {
                         Skip::None.set();
                         let slope =
                             slope.map_or_else(|e| format!("({e})"), |us| format!("{us:.1}"));
-                        let spans = spans.map_or("(no profile)".to_string(), |(f, l)| {
-                            format!("first {f:.1} later {l:.1}")
-                        });
+                        let spans = spans.map_or_else(
+                            || "(no profile)".to_string(),
+                            |(f, l)| format!("first {f:.1} later {l:.1}"),
+                        );
                         println!(
                             "MAP {what} {tag} {:?} {:?} {units}u {label}: slope {slope} us, \
                              {spans} us, A {read_a:.1} MB, B {read_b:.1} MB",

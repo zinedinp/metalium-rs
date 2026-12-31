@@ -2,6 +2,8 @@
 //!
 //! A comment here that names the module docs means [`super`]'s.
 
+use std::sync::atomic::Ordering::Relaxed;
+
 use tt_device::Transport;
 use tt_kernels::mesh::Begin;
 use tt_kernels::session::Session;
@@ -9,9 +11,10 @@ use tt_kernels::tensor::{DramTensor, Elem};
 
 use super::probes::{NO_EXCHANGES, PARKED, PARK_AT};
 use super::reserve::Gather;
-use super::{intern, Pending, Placed, TpEngine, BOTH, PICK};
+use super::{both, CardCols, Pending, Placed, TpEngine, BOTH, PICK};
 use crate::error::TtError;
 use crate::server::BufferId;
+use tt_kernels::trace::op_name;
 
 impl<T: Transport> TpEngine<T>
 where
@@ -29,7 +32,7 @@ where
     pub(super) fn gather_for(&mut self, id: BufferId, reader: &'static str) -> Result<(), TtError> {
         if let Some(Placed::Halves(h)) = self.placed.get(&id).cloned() {
             // A sum not yet made: made on both cards, the same bits, then replicated.
-            let mut ids = [BufferId::MAX; 2];
+            let mut ids = [BufferId::NONE; 2];
             for c in 0..2 {
                 let t = self.bufs[c].operand(h.ids[c])?;
                 let made = self.mesh.card(c).halves_sum_as(&t, h.at, h.n, h.out);
@@ -69,13 +72,16 @@ where
         let s1: Vec<&DramTensor> = sent1.iter().collect();
         let i0: Vec<&DramTensor> = into0.iter().collect();
         let i1: Vec<&DramTensor> = into1.iter().collect();
-        if PARK_AT.load(std::sync::atomic::Ordering::Relaxed) == self.exchanges + 1 {
+        if PARK_AT.load(Relaxed) == self.exchanges + 1 {
             self.mesh.park_receiver(1)?;
-            *PARKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+            *PARKED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(std::time::Instant::now());
         }
         // The exchange op labelled by what made the result, on both cards: the profile mode
         // times it apart from the op that read the result, and the meter names it.
-        let label = intern(match reader {
+        let label = op_name(&match reader {
             "" => format!("tp gather: {}", p.made),
             r => format!("tp gather: {}, read by {r}", p.made),
         });
@@ -85,11 +91,10 @@ where
         }
         // The pick's stays: its ids index the embedding on the next step (a stale one would
         // be refused there by its bound check).
-        let exchanged =
-            match NO_EXCHANGES.load(std::sync::atomic::Ordering::Relaxed) && p.made != PICK {
-                true => self.mesh.null_exchange(),
-                false => self.mesh.exchange_many_into([&s0, &s1], [&i0, &i1]),
-            };
+        let exchanged = match NO_EXCHANGES.on() && p.made != PICK {
+            true => self.mesh.null_exchange(),
+            false => self.mesh.exchange_many_into([&s0, &s1], [&i0, &i1]),
+        };
         for c in 0..2 {
             self.mesh.card(c).set_op_label(was[c]);
         }
@@ -129,8 +134,8 @@ where
             return Ok(false);
         }
         self.left_split = left;
-        self.next_capture += 1;
-        self.capturing = Some(self.next_capture);
+        self.last_capture = self.last_capture.next();
+        self.capturing = Some(self.last_capture);
         Ok(true)
     }
 
@@ -176,39 +181,28 @@ where
                 // either, and from the allocator's free space, never a capture's pool.
                 self.mesh.sync()?;
                 let tiles = n.max(self.step);
-                let mut chunk = Vec::new();
-                for c in 0..2 {
-                    let t = self
-                        .mesh
-                        .card(c)
-                        .empty_outside_pool(1, tiles * 32, elem)
-                        .map_err(|e| {
-                            TtError::Device(format!(
-                                "tensor parallelism: the gather reserve could not grow by {tiles} \
-                                 {elem:?} tiles ({} now, a destination free again two exchanges \
-                                 after it is freed): {e}",
-                                self.reserves[r].tiles()
-                            ))
-                        })?;
-                    chunk.push(t);
-                }
+                let chunk = both(|c| {
+                    let card = self.mesh.card(c);
+                    card.empty_outside_pool(1, tiles * 32, elem).map_err(|e| {
+                        TtError::Device(format!(
+                            "tensor parallelism: the gather reserve could not grow by {tiles} \
+                             {elem:?} tiles ({} now, a destination free again two exchanges \
+                             after it is freed): {e}",
+                            self.reserves[r].tiles()
+                        ))
+                    })
+                })?;
                 self.reserves[r].grow(tiles);
-                self.parents[r].push(chunk.try_into().map_err(|_| unreachable!()).unwrap());
+                self.parents[r].push(chunk);
                 self.reserves[r]
                     .take(n, now, capture)
                     .expect("a chunk of at least the run")
             }
         };
         let (chunk, at) = self.reserves[r].chunk_of(t0);
-        let mut views = Vec::new();
-        let mut ids = [0; 2];
-        for c in 0..2 {
-            let v = self.parents[r][chunk][c]
-                .run_view(at * 32, rows, cols)
-                .map_err(TtError::from)?;
-            ids[c] = self.bufs[c].insert_any(v.clone()).0;
-            views.push(v);
-        }
+        let parents = &self.parents[r][chunk];
+        let views = both(|c| parents[c].run_view(at * 32, rows, cols))?;
+        let ids = [0, 1].map(|c| self.bufs[c].insert_any(views[c].clone()).0);
         let id = self.name(Placed::Rep(ids));
         self.gathers.insert(
             id,
@@ -219,7 +213,21 @@ where
                 trace: capture,
             },
         );
-        Ok((id, views.try_into().map_err(|_| unreachable!()).unwrap()))
+        Ok((id, views))
+    }
+
+    /// Hold gather destination `id` as split: of card `c`'s only the columns `cols[c]` are the
+    /// result's yet, which `made` made.
+    pub(super) fn hold_split(
+        &mut self,
+        id: BufferId,
+        cols: CardCols,
+        made: &'static str,
+    ) -> Result<(), TtError> {
+        let ids = self.rep_ids(id)?;
+        let pending = Pending { ids, cols, made };
+        self.placed.insert(id, Placed::Pending(pending));
+        Ok(())
     }
 
     /// Both cards idle: every reserve run freed so far may be a destination again (outside a

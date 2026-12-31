@@ -1,10 +1,10 @@
 //! E1's NoC requests on this card, and the waits for them.
 
 use super::{fail, rd, wr, Nic, TXN, WAIT_POLLS};
-use tt_firmware::noc;
 use tensix_isa::eth::mover;
 use tensix_isa::eth::mover::queue;
 use tensix_isa::noc::niu::{Command, Endpoint, TxnId, MAX_REQUEST_BYTES};
+use tt_firmware::noc;
 
 /// Issue `cmd` under [`TXN`]; `refused` is the error code of a request the NIU's rules refuse.
 pub(super) fn issue(n: Nic, cmd: &Command, refused: u32) {

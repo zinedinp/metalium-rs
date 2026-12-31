@@ -42,15 +42,17 @@ mod math;
 mod products;
 mod reference;
 
-use tensix_isa::backend::{self, Before, ConfigWords};
+use tensix_isa::backend::{self, add_gprs, Before, ConfigWords, Gpr};
 use tensix_isa::dm::TILE_SLOT;
 use tensix_isa::isa::Instruction;
+use tensix_isa::l1::{SLOT_BYTES, SLOT_DATA};
 use tensix_isa::sync::{self, Semaphore, Unit};
 
 use crate::datapath::{
     clear_unpacker0_adcs, config_program, pack_tile_from_dst, state_id, thread_config,
     tile_unpack_config, unpack_tile_to_dst,
 };
+use crate::job::slot;
 use crate::l1::{PlanError, Requirements};
 use crate::runtime::SemaphoreInit;
 
@@ -61,7 +63,8 @@ use math::accumulate_with;
 use products::middle_counts;
 
 pub use chunks::{
-    chunk_requirements, chunk_roles, continuation_roles, plan_chunk_layout, ChunkLayout, ROW_CHUNK,
+    chunk_requirements, chunk_roles, continuation_roles, plan_chunk_layout, Chunk, ChunkLayout,
+    ROW_CHUNK,
 };
 pub(crate) use math::combine;
 pub(super) use math::probes;
@@ -73,7 +76,7 @@ pub use math::{
 };
 pub use products::{
     lane_runs, products_lanes_requirements, products_prior, products_requirements, roles_products,
-    roles_products_lanes, LaneRun, ProductsLayout,
+    roles_products_lanes, LaneRun, LanesChunk, ProductsLayout,
 };
 pub use reference::{reference, reference_split, split_depth};
 
@@ -173,8 +176,8 @@ pub struct ReduceSemaphores {
 pub struct Layout {
     pub outputs: usize,
     pub per: usize,
-    pub in_at: u64,
-    pub out_at: u64,
+    pub in_at: u32,
+    pub out_at: u32,
     pub sems: ReduceSemaphores,
     pub init: Vec<SemaphoreInit>,
 }
@@ -184,8 +187,8 @@ pub struct Layout {
 pub(crate) struct LayoutKey {
     outputs: usize,
     per: usize,
-    in_at: u64,
-    out_at: u64,
+    in_at: u32,
+    out_at: u32,
     sems: ReduceSemaphores,
 }
 
@@ -211,7 +214,7 @@ impl Layout {
 
     /// This layout with its slots `by` bytes on, its semaphores where they
     /// were: the second half of a double-buffered pair.
-    pub fn shifted(&self, by: u64) -> Layout {
+    pub fn shifted(&self, by: u32) -> Layout {
         Layout {
             in_at: self.in_at + by,
             out_at: self.out_at + by,
@@ -327,7 +330,7 @@ pub fn roles(
 ) -> [Vec<Instruction>; 3] {
     assert_eq!(inputs.len(), layout.per);
     roles_at(layout, inputs, finish, |k, n| {
-        layout.in_at + (k * layout.per + n) as u64 * TILE_SLOT
+        slot(layout.in_at, k * layout.per + n)
     })
 }
 
@@ -336,10 +339,9 @@ pub fn roles_at(
     layout: &Layout,
     inputs: &[Vec<Instruction>],
     finish: &[Instruction],
-    input: impl Fn(usize, usize) -> u64,
+    input: impl Fn(usize, usize) -> u32,
 ) -> [Vec<Instruction>; 3] {
     let s = layout.sems;
-    let slot = |base: u64, n: usize| base + n as u64 * TILE_SLOT;
     let mut unpack = thread_config();
     unpack.extend(clear_unpacker0_adcs());
     let mut words = ConfigWords::new();
@@ -365,13 +367,13 @@ pub fn roles_at(
 
         pack.extend(sync::take(s.computed, Before::PACKER));
         pack.extend(pack_tile_from_dst(
-            slot(layout.out_at, k) + tensix_isa::dm::TILE_DATA,
+            slot(layout.out_at, k) + SLOT_DATA,
             OUT_ROW,
         ));
         pack.extend(sync::post_after(Unit::Packer, s.packed));
     }
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     [unpack, math, pack]
 }
 
@@ -384,7 +386,7 @@ pub fn roles_code(
 ) -> ([Vec<Instruction>; 3], [Vec<crate::code::Loop>; 3]) {
     assert_eq!(inputs.len(), layout.per);
     roles_code_at(layout, inputs, finish, |k, n| {
-        layout.in_at + (k * layout.per + n) as u64 * TILE_SLOT
+        slot(layout.in_at, k * layout.per + n)
     })
 }
 
@@ -400,7 +402,7 @@ pub fn roles_code_at(
     layout: &Layout,
     inputs: &[Vec<Instruction>],
     finish: &[Instruction],
-    input: impl Fn(usize, usize) -> u64,
+    input: impl Fn(usize, usize) -> u32,
 ) -> ([Vec<Instruction>; 3], [Vec<crate::code::Loop>; 3]) {
     roles_looped(layout, inputs, finish, &input)
         .unwrap_or_else(|| (roles_at(layout, inputs, finish, input), Default::default()))
@@ -408,19 +410,19 @@ pub fn roles_code_at(
 
 /// GPRs [`roles_looped`] keeps its addresses in: clear of the ones
 /// `sfpu::kernel`'s notes name, as its own are.
-const FIRST_GPR: u32 = 32;
-const FIRST_STRIDE_GPR: u32 = 33;
-const MID_GPR: u32 = 34;
-const GAP_GPR: u32 = 35;
-const SLOT_GPR: u32 = 36;
-const OUT_GPR: u32 = 37;
-const PACK_SLOT_GPR: u32 = 39;
+const FIRST_GPR: Gpr = Gpr::R32;
+const FIRST_STRIDE_GPR: Gpr = Gpr::R33;
+const MID_GPR: Gpr = Gpr::R34;
+const GAP_GPR: Gpr = Gpr::R35;
+const SLOT_GPR: Gpr = Gpr::R36;
+const OUT_GPR: Gpr = Gpr::R37;
+const PACK_SLOT_GPR: Gpr = Gpr::R39;
 
 fn roles_looped(
     layout: &Layout,
     inputs: &[Vec<Instruction>],
     finish: &[Instruction],
-    input: &impl Fn(usize, usize) -> u64,
+    input: &impl Fn(usize, usize) -> u32,
 ) -> Option<crate::code::LoopedRoles> {
     use crate::code::Loop;
     use crate::datapath::{
@@ -428,7 +430,6 @@ fn roles_looped(
         TILE_DATUMS,
     };
     use tensix_isa::backend::set_gpr;
-    use tensix_isa::isa::generated::encode;
     let (outputs, per) = (layout.outputs, inputs.len());
     // A first input, then a middle (any number, one program) and a last when there are more:
     // with one or two inputs, only the outputs repeat (a reduction one or two tiles wide, a
@@ -438,12 +439,12 @@ fn roles_looped(
     }
     // Each output's inputs after its first are consecutive slots; its first, and its
     // middle's start, a fixed distance on from the last output's.
-    let aligned = |a: u64| a % 16 == 0;
+    let aligned = |a: u32| a % 16 == 0;
     let consecutive = (0..outputs).all(|k| {
-        (1..per - 1).all(|n| input(k, n + 1) == input(k, n) + TILE_SLOT)
+        (1..per - 1).all(|n| input(k, n + 1) == input(k, n) + SLOT_BYTES)
             && (0..per).all(|n| aligned(input(k, n)))
     });
-    let distance = |f: &dyn Fn(usize) -> u64| -> Option<u64> {
+    let distance = |f: &dyn Fn(usize) -> u32| -> Option<u32> {
         let d = f(1).checked_sub(f(0))?;
         (1..outputs.saturating_sub(1))
             .all(|k| f(k + 1).checked_sub(f(k)) == Some(d))
@@ -454,7 +455,7 @@ fn roles_looped(
             distance(&|k| input(k, 0))?,
             // From the last input read to the next output's first middle one, a slot back.
             if per > 1 {
-                distance(&|k| input(k, 1))?.checked_sub(per as u64 * TILE_SLOT - TILE_SLOT)?
+                distance(&|k| input(k, 1))?.checked_sub(per as u32 * SLOT_BYTES - SLOT_BYTES)?
             } else {
                 0
             },
@@ -465,10 +466,9 @@ fn roles_looped(
     if !consecutive {
         return None;
     }
-    let units = |a: u64| tile_base_units(a);
-    let slot = units(TILE_SLOT);
-    let set = |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(set_gpr(gpr, v).unwrap());
-    let add = |gpr: u32, by: u32| encode::adddmareg(gpr, by, gpr).unwrap();
+    let units = |a: u32| tile_base_units(a);
+    let slot = units(SLOT_BYTES);
+    let set = |p: &mut Vec<Instruction>, gpr: Gpr, v: u32| p.extend(set_gpr(gpr, v));
     let s = layout.sems;
 
     let mut unpack = thread_config();
@@ -486,7 +486,7 @@ fn roles_looped(
     }
     let mut unpack_loops = Vec::new();
     let output_block = unpack.len() as u32;
-    let read = |p: &mut Vec<Instruction>, gpr: u32, step: Option<u32>| {
+    let read = |p: &mut Vec<Instruction>, gpr: Gpr, step: Option<Gpr>| {
         p.extend(sync::take(s.consumed, Before::UNPACKER));
         p.extend(unpack_datums_to_dst_gpr(gpr, step, TILE_DATUMS, A_ROW));
         p.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
@@ -505,9 +505,9 @@ fn roles_looped(
         read(&mut unpack, MID_GPR, Some(SLOT_GPR));
     }
     // On to the next output: written, so stepped after.
-    unpack.push(add(FIRST_GPR, FIRST_STRIDE_GPR));
+    unpack.push(add_gprs(FIRST_GPR, FIRST_STRIDE_GPR, FIRST_GPR));
     if per > 1 {
-        unpack.push(add(MID_GPR, GAP_GPR));
+        unpack.push(add_gprs(MID_GPR, GAP_GPR, MID_GPR));
     }
     if outputs > 1 {
         unpack_loops.insert(
@@ -519,7 +519,7 @@ fn roles_looped(
             },
         );
     }
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
 
     let mut math = vec![state_id()];
     let mut math_loops = Vec::new();
@@ -563,7 +563,7 @@ fn roles_looped(
     set(
         &mut pack,
         OUT_GPR,
-        pack_dest_units(layout.out_at + tensix_isa::dm::TILE_DATA) - slot,
+        pack_dest_units(layout.out_at + SLOT_DATA) - slot,
     );
     let output_block = pack.len() as u32;
     pack.extend(sync::take(s.computed, Before::PACKER));
@@ -582,7 +582,7 @@ fn roles_looped(
     } else {
         Vec::new()
     };
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
 
     let code = [unpack, math, pack];
     let loops = [unpack_loops, math_loops, pack_loops];

@@ -2,8 +2,10 @@
 
 use super::linking::{admitted, execution_groups, Item};
 use crate::code::Programs;
+use crate::job::records;
 use crate::runtime;
 use crate::tensor::{Step, TensorError};
+use tensix_isa::dm::words;
 
 /// One mover list for one unit: list entries, the `KERNEL` entries among
 /// them (whose generation is filled in when the list is started), and the
@@ -77,14 +79,7 @@ pub(super) fn control_segments(steps: Vec<Step>) -> Vec<Segment> {
                 mop,
                 ..
             } => {
-                add_kernel(
-                    &mut cur,
-                    &mut out,
-                    programs,
-                    init,
-                    *mop,
-                    tensix_isa::dm::op::KERNEL,
-                );
+                add_kernel(&mut cur, &mut out, programs, init, *mop);
                 after_list = false;
             }
             Step::Transfer { .. } => {
@@ -109,7 +104,7 @@ pub(super) fn control_segments(steps: Vec<Step>) -> Vec<Segment> {
 /// what an earlier one wrote; at depth one the next reserve waits for that.
 pub(super) fn transfer_segments(steps: Vec<Step>) -> Vec<Segment> {
     use tensix_isa::dataflow::{Action, Release, Stream};
-    use tensix_isa::dm::{op, LIST_MAX};
+    use tensix_isa::dm::LIST_MAX;
     struct Packet {
         what: &'static str,
         depth: u16,
@@ -126,7 +121,8 @@ pub(super) fn transfer_segments(steps: Vec<Step>) -> Vec<Segment> {
         // The last batch's `Pop` frees nothing anyone waits for: the counters
         // restart with the next packet, and NC's list ends by waiting for its
         // writes (`run_entries`).
-        if p.writer.last().is_some_and(|e| e[2] == Action::Pop.word()) {
+        let last = p.writer.last().and_then(words::Buffer::of);
+        if last.is_some_and(|b| b.action == Action::Pop) {
             p.writer.pop();
         }
         let mut segment = Segment {
@@ -135,16 +131,15 @@ pub(super) fn transfer_segments(steps: Vec<Step>) -> Vec<Segment> {
             steps: p.steps,
             ..Default::default()
         };
-        segment.entries.push([
-            op::PAIR,
-            p.reader.len() as u32,
-            p.writer.len() as u32,
-            p.depth as u32,
-            0,
-            0,
-            0,
-            0,
-        ]);
+        segment.entries.push(
+            words::Pair {
+                reader: p.reader.len() as u32,
+                writer: p.writer.len() as u32,
+                capacity: u32::from(p.depth),
+                barriers: 0,
+            }
+            .encode(),
+        );
         segment.entries.extend(p.reader);
         segment.entries.extend(p.writer);
         out.push(segment);
@@ -193,22 +188,19 @@ pub(super) fn transfer_segments(steps: Vec<Step>) -> Vec<Segment> {
                 p.steps += 1;
                 counted = true;
                 if depth > 1 && p.sent > 0 {
-                    p.reader.push([
-                        op::RELEASED,
-                        p.sent,
-                        Release::Transferred.word(),
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ]);
+                    p.reader.push(
+                        words::Released {
+                            target: p.sent,
+                            which: Release::Transferred,
+                        }
+                        .encode(),
+                    );
                 }
             }
             // The counters start at zero with the packet, so the first `depth`
             // batches' reserves cannot wait: left out, each is 32 bytes less
             // through uncached PCIe writes on every tile.
-            if p.sent >= depth as u32 {
+            if p.sent >= u32::from(depth) {
                 p.reader.push(credit(Action::Reserve, depth));
             }
             p.reader.extend(batch.read);
@@ -232,10 +224,10 @@ pub(super) fn fill_generations(
 ) {
     let gens: Vec<u32> = generations.into_iter().collect();
     for (&at, &g) in seg.kernels.iter().zip(&gens) {
-        entries[at][1] = g;
+        words::Kernel::edit(&mut entries[at], |k| k.generation = g);
     }
     for &(at, k) in &seg.waits {
-        entries[at][1] = gens[k];
+        words::KernelWait::edit(&mut entries[at], |w| w.generation = gens[k]);
     }
 }
 
@@ -254,25 +246,11 @@ pub(super) fn capture_commands(
                 .map_err(|e| TensorError::Shape(format!("invalid LOOP record ({e})")))?;
             relative.push(entry);
             relative.extend_from_slice(block.deltas);
-            let body = block.body;
-            let mut k = 0;
-            while k < body.len() {
-                let mut be = body[k];
-                let bn = record::len(be[0]).max(1);
-                if matches!(be[0], op::KERNEL | op::LAUNCH | op::KERNEL_WAIT) {
-                    be[1] = be[1].wrapping_sub(base);
-                }
-                if matches!(be[0], op::KERNEL | op::LAUNCH) {
-                    for role in 0..3 {
-                        let address = be[2 + 2 * role] as u64;
-                        if address != 0 {
-                            retain(address);
-                        }
-                    }
-                }
+            for rec in records(block.body) {
+                let mut be = rec[0];
+                captured(&mut be, base, &mut retain);
                 relative.push(be);
-                relative.extend_from_slice(&body[k + 1..k + bn]);
-                k += bn;
+                relative.extend_from_slice(&rec[1..]);
             }
             index += block.span();
             continue;
@@ -283,22 +261,26 @@ pub(super) fn capture_commands(
                 "truncated captured command record".into(),
             ));
         }
-        if matches!(entry[0], op::KERNEL | op::LAUNCH | op::KERNEL_WAIT) {
-            entry[1] = entry[1].wrapping_sub(base);
-        }
-        if matches!(entry[0], op::KERNEL | op::LAUNCH) {
-            for role in 0..3 {
-                let address = entry[2 + 2 * role] as u64;
-                if address != 0 {
-                    retain(address);
-                }
-            }
-        }
+        captured(&mut entry, base, &mut retain);
         relative.push(entry);
         relative.extend_from_slice(&entries[index + 1..index + count]);
         index += count;
     }
     Ok(relative)
+}
+
+/// `entry` as a capture keeps it: a kernel's generation, or that of one it waits for, counted from `base`,
+/// and the address of each program it names given to `retain`.
+fn captured(entry: &mut [u32; 8], base: u32, retain: &mut impl FnMut(u64)) {
+    words::KernelWait::edit(entry, |w| w.generation = w.generation.wrapping_sub(base));
+    words::Kernel::edit(entry, |k| {
+        k.generation = k.generation.wrapping_sub(base);
+        for (address, _) in k.programs {
+            if address != 0 {
+                retain(address.into());
+            }
+        }
+    });
 }
 
 fn close_segment(cur: &mut Segment, out: &mut Vec<Segment>) {
@@ -315,7 +297,7 @@ fn close_segment(cur: &mut Segment, out: &mut Vec<Segment>) {
 /// keeps a region's slot reuse waiting for NC's release.
 fn l1_footprint(entries: &[[u32; 8]], gather: bool) -> Option<Vec<std::ops::Range<u64>>> {
     use tensix_isa::dm::{op, record, Entry, Transform, TILE_SLOT};
-    let slots = |at: u32, n: u64| at as u64..at as u64 + n * TILE_SLOT;
+    let slots = |at: u32, n: u64| u64::from(at)..u64::from(at) + n * TILE_SLOT;
     let mut ranges = Vec::new();
     let mut index = 0;
     while index < entries.len() {
@@ -326,34 +308,38 @@ fn l1_footprint(entries: &[[u32; 8]], gather: bool) -> Option<Vec<std::ops::Rang
         let count = record::len(head[0]);
         if count > 1 {
             entries.get(index..index + count)?;
-            match head[0] {
-                record::READ_RUN if gather => ranges.push(slots(head[3], head[2] as u64)),
-                record::WRITE_RUN if !gather => ranges.push(slots(head[3], head[2] as u64)),
-                record::GATHER if gather => {
-                    let kt = record::gather_kt(head[1]) as u64;
-                    // A resident `A` is not written: its slots hold what an earlier gather read.
-                    // A packed operand's tiles are slots of its format in L1
-                    // (`record::gather_a_format`, `record::gather_b_format`).
-                    if head[1] & record::GATHER_A_RESIDENT == 0 {
-                        let a = record::gather_a_tile_format(head[1])
-                            .map_or(TILE_SLOT, |f| f.slot_bytes());
-                        let at = head[2] as u64;
-                        ranges.push(at..at + head[5] as u64 * kt * a);
-                    }
-                    // A resident `B` likewise (`record::GATHER_B_RESIDENT`: copied there).
-                    if head[1] & record::GATHER_B_RESIDENT == 0 {
-                        let b = record::gather_b_tile_format(head[1])
-                            .map_or(TILE_SLOT, |f| f.slot_bytes());
-                        let at = head[3] as u64;
-                        ranges.push(at..at + kt * head[7] as u64 * b);
-                    }
+            if let (Some(run), true) = (record::ReadRun::of(&head), gather) {
+                ranges.push(slots(run.at, u64::from(run.count)));
+            } else if let (Some(run), false) = (record::WriteRun::of(&head), gather) {
+                ranges.push(slots(run.at, u64::from(run.count)));
+            } else if let (Some(g), true) = (record::Gather::of(&head), gather) {
+                if g.op != record::GatherOp::Gather {
+                    return None;
                 }
-                record::SCATTER if !gather => {
-                    let outputs = head[4] as u64 * head[6] as u64;
-                    let stride = (head[2] as u64).max(TILE_SLOT);
-                    ranges.push(head[1] as u64..head[1] as u64 + outputs * stride);
+                let (word, kt) = (g.word, u64::from(g.word.kt()));
+                // A resident `A` is not written: its slots hold what an earlier gather read.
+                // A packed operand's tiles are slots of its format in L1.
+                if !word.contains(record::GatherFlags::A_RESIDENT) {
+                    let a = word
+                        .a_format()
+                        .map_or(TILE_SLOT, tensix_isa::format::TileFormat::slot_bytes);
+                    let at = u64::from(g.a_at);
+                    ranges.push(at..at + u64::from(g.rows) * kt * a);
                 }
-                _ => return None,
+                // A resident `B` likewise (`record::GatherFlags::B_RESIDENT`: copied there).
+                if !word.contains(record::GatherFlags::B_RESIDENT) {
+                    let b = word
+                        .b_format()
+                        .map_or(TILE_SLOT, tensix_isa::format::TileFormat::slot_bytes);
+                    let at = u64::from(g.b_at);
+                    ranges.push(at..at + kt * u64::from(g.cols) * b);
+                }
+            } else if let (Some(s), false) = (record::Scatter::of(&head), gather) {
+                let outputs = u64::from(s.rows) * u64::from(s.cols);
+                let stride = u64::from(s.stride).max(TILE_SLOT);
+                ranges.push(u64::from(s.out_at)..u64::from(s.out_at) + outputs * stride);
+            } else {
+                return None;
             }
         } else {
             match Entry::decode(u32::MAX, head).ok()? {
@@ -365,20 +351,20 @@ fn l1_footprint(entries: &[[u32; 8]], gather: bool) -> Option<Vec<std::ops::Rang
                     if transform != Transform::None {
                         len = len.max(TILE_SLOT);
                     }
-                    ranges.push(descriptor.l1 as u64..descriptor.l1 as u64 + len);
+                    ranges.push(u64::from(descriptor.l1)..u64::from(descriptor.l1) + len);
                 }
                 Entry::Fill { dst, .. } if gather => ranges.push(slots(dst, 1)),
                 // A copy from another tile lands where a read would (`tile_op::reuse`); a credit
                 // and its wait touch one word of the credit words or a channel's, no slot.
                 Entry::L1Read { to, len, .. } if gather => {
-                    ranges.push(to as u64..to as u64 + len as u64)
+                    ranges.push(u64::from(to)..u64::from(to) + u64::from(len));
                 }
                 Entry::Credit { .. } | Entry::WaitCredit { .. } => {}
                 // A stream's credit touches its counters, no slot; a multicast sender's writes
                 // read its own slots (`tile_op::multicast`).
                 Entry::Buffer { .. } => {}
                 Entry::L1Multicast { from, len, .. } if !gather => {
-                    ranges.push(from as u64..from as u64 + len as u64)
+                    ranges.push(u64::from(from)..u64::from(from) + u64::from(len));
                 }
                 _ => return None,
             }
@@ -397,10 +383,7 @@ fn l1_footprint(entries: &[[u32; 8]], gather: bool) -> Option<Vec<std::ops::Rang
 }
 
 /// Whether two sorted, merged footprints share a byte (unknown ones do).
-fn footprints_meet(
-    a: &Option<Vec<std::ops::Range<u64>>>,
-    b: &Option<Vec<std::ops::Range<u64>>>,
-) -> bool {
+fn footprints_meet(a: Option<&[std::ops::Range<u64>]>, b: Option<&[std::ops::Range<u64>]>) -> bool {
     let (Some(a), Some(b)) = (a, b) else {
         return true;
     };
@@ -418,6 +401,10 @@ fn footprints_meet(
     false
 }
 
+/// Put `entry`, a B entry, ahead of everything else `seg` runs: first in a packet's
+/// reader section (NC's writes wait on credits only the reader and the roles release, so
+/// they follow it too), or first in a plain list. `false`, and `seg` unchanged, if the
+/// list is already as long as a list may be.
 pub(super) fn lead_with(seg: &mut Segment, entry: [u32; 8]) -> bool {
     if seg.entries.len() >= tensix_isa::dm::LIST_MAX as usize {
         return false;
@@ -429,7 +416,7 @@ pub(super) fn lead_with(seg: &mut Segment, entry: [u32; 8]) -> bool {
     let at = usize::from(packet);
     seg.entries.insert(at, entry);
     if packet {
-        seg.entries[0][1] += 1;
+        words::Pair::edit(&mut seg.entries[0], |p| p.reader += 1);
     }
     for k in &mut seg.kernels {
         if *k >= at {
@@ -490,7 +477,11 @@ impl BatchTouch {
             })
         };
         Self {
-            gather: split(gather, first.or(gather.map(Vec::len)).unwrap_or(0), true),
+            gather: split(
+                gather,
+                first.or_else(|| gather.map(Vec::len)).unwrap_or(0),
+                true,
+            ),
             scatter: split(scatter, scatter.map_or(0, |s| ahead(s)), false),
             popped: first.map_or(0, |_| (reserved + 1).saturating_sub(reserve[3] as usize)),
             sent: sent
@@ -502,8 +493,8 @@ impl BatchTouch {
 
     /// Whether this batch's gather must wait until NC has finished with `earlier`.
     pub(super) fn waits_for(&self, earlier: &Self) -> bool {
-        let [before, after] = &self.gather;
-        let [ahead, results] = &earlier.scatter;
+        let [before, after] = self.gather.each_ref().map(Option::as_deref);
+        let [ahead, results] = earlier.scatter.each_ref().map(Option::as_deref);
         let guarded = earlier.sent <= self.popped;
         footprints_meet(before, results)
             || footprints_meet(after, results)
@@ -519,8 +510,8 @@ pub(super) fn streaming_segments(
     cache: u64,
 ) -> Result<Vec<Segment>, TensorError> {
     use crate::channel::Channel;
-    use tensix_isa::dataflow::{Action, Stream};
-    use tensix_isa::dm::op;
+    use tensix_isa::dataflow::{Action, Release, Stream};
+
     let mut result = Vec::new();
     // Consecutive standalone transfers share one control list (and one queue
     // commit), as `control_segments` lays them out; consecutive `Transfer`s
@@ -586,7 +577,7 @@ pub(super) fn streaming_segments(
             resident: true,
             ..Default::default()
         };
-        let mut reader = vec![[op::LAUNCH, 0, 0, 0, 0, 0, 0, 0]];
+        let mut reader = vec![placeholder(words::KernelOp::Launch)];
         let mut sections = Vec::with_capacity(blocks.len());
         let depth = capacity as usize;
         // Only a gather at least `depth` batches in reuses a slot, against a
@@ -628,10 +619,22 @@ pub(super) fn streaming_segments(
                 .find(|&k| touched[index].waits_for(&touched[k]))
                 .map_or(0, |k| k + 1);
             if released > 0 {
-                reader.push([op::RELEASED, released as u32, 0, 0, 0, 0, 0, 0]);
+                reader.push(
+                    words::Released {
+                        target: released as u32,
+                        which: Release::Written,
+                    }
+                    .encode(),
+                );
             }
             if reuse > released {
-                reader.push([op::RELEASED, reuse as u32, 1, 0, 0, 0, 0, 0]);
+                reader.push(
+                    words::Released {
+                        target: reuse as u32,
+                        which: Release::Packed,
+                    }
+                    .encode(),
+                );
             }
             reader.push(input.credit(Action::Reserve));
             reader.extend(block.gather.1);
@@ -644,7 +647,7 @@ pub(super) fn streaming_segments(
                     .scatter
                     .1
                     .into_iter()
-                    .filter(|e| *e != [op::WAIT, 0, 0, 0, 0, 0, 0, 0])
+                    .filter(|e| *e != words::Wait::MOVES.encode())
                     .collect(),
             );
             segment.steps += 3;
@@ -659,17 +662,16 @@ pub(super) fn streaming_segments(
         );
         segment.kernels.push(1);
         segment.waits.push((reader.len() + 1, 0));
-        reader.push([op::KERNEL_WAIT, 0, 0, 0, 0, 0, 0, 0]);
-        segment.entries.push([
-            op::PAIR,
-            reader.len() as u32,
-            writer.len() as u32,
-            capacity as u32,
-            0,
-            0,
-            0,
-            0,
-        ]);
+        reader.push(words::KernelWait { generation: 0 }.encode());
+        segment.entries.push(
+            words::Pair {
+                reader: reader.len() as u32,
+                writer: writer.len() as u32,
+                capacity: u32::from(capacity),
+                barriers: 0,
+            }
+            .encode(),
+        );
         segment.entries.extend(reader);
         segment.entries.extend(writer);
         result.push(segment);
@@ -702,18 +704,14 @@ fn add_list(
     entries: &[[u32; 8]],
     wait_before: bool,
 ) {
-    use tensix_isa::dm::op;
     if cur.what.is_empty() {
         cur.what = what;
     }
     if wait_before && !cur.entries.is_empty() {
-        push_entries(cur, out, &[[op::WAIT, 0, 0, 0, 0, 0, 0, 0]]);
+        push_entries(cur, out, &[words::Wait::MOVES.encode()]);
     }
-    let mut i = 0;
-    while i < entries.len() {
-        let n = tensix_isa::dm::record::len(entries[i][0]).min(entries.len() - i);
-        push_entries(cur, out, &entries[i..i + n]);
-        i += n;
+    for record in records(entries) {
+        push_entries(cur, out, record);
         if cur.what.is_empty() {
             // A list that spilled into a new segment.
             cur.what = what;
@@ -722,7 +720,18 @@ fn add_list(
     cur.steps += 1;
 }
 
-/// A kernel step as a `KERNEL` (or `LAUNCH`) placeholder in the current list,
+/// A kernel's entry before it has a generation ([`fill_generations`]) and its programs a place.
+fn placeholder(op: words::KernelOp) -> [u32; 8] {
+    let programs = [(0, 0); 3];
+    words::Kernel {
+        op,
+        generation: 0,
+        programs,
+    }
+    .encode()
+}
+
+/// A kernel step as a `KERNEL` placeholder in the current list,
 /// closing it first if the kernel cannot join: one whose semaphores start
 /// differently (a list's kernels share one setup), and -- since the fixed
 /// slots hold one kernel at a time -- one whose programs differ from the
@@ -734,7 +743,6 @@ fn add_kernel(
     programs: Programs,
     init: Vec<runtime::SemaphoreInit>,
     mop: [Option<tensix_isa::frontend::mop::MopConfig>; 3],
-    op_code: u32,
 ) {
     use tensix_isa::dm::LIST_MAX;
     let roles = programs.roles();
@@ -778,6 +786,6 @@ fn add_kernel(
     }
     cur.init = init;
     cur.kernels.push(cur.entries.len());
-    cur.entries.push([op_code, 0, 0, 0, 0, 0, 0, 0]);
+    cur.entries.push(placeholder(words::KernelOp::Run));
     cur.steps += 1;
 }

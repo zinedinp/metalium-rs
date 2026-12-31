@@ -24,9 +24,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use tensix_isa::dm::{record, TILE_SLOT};
+use tensix_isa::dm::TILE_SLOT;
+use tensix_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
 use crate::code::{Code, Programs};
+use crate::job::{read_run, slot, write_run};
 use crate::l1::{Placed, Requirements};
 use crate::memo::KeptPrograms;
 use crate::sfpu::kernel::{
@@ -40,7 +42,7 @@ pub const GROUP: usize = 16;
 /// Tiles of a stream whose groups one tile of coefficients holds.
 const TILES_A_COEFFICIENT_TILE: usize = GROUP;
 /// A row of an F32 tile's face in L1.
-const ROW_BYTES: u64 = 64;
+const ROW_BYTES: u32 = 64;
 /// The fewest tiles a job takes, which a looped program needs (`sfpu::kernel::roles_staged`), and the
 /// most.
 const JOB_TILES: [usize; 2] = [2, 8];
@@ -312,23 +314,23 @@ impl Plan {
 
     /// Slot `n` of `x`'s run, of the fixed coefficients' of `tap` and of the result's: the first the
     /// one before the tiles.
-    fn rows(&self, n: usize) -> u64 {
-        self.l1.addr("filter rows") + ROW_BYTES + n as u64 * TILE_SLOT
+    fn rows(&self, n: usize) -> u32 {
+        self.l1.addr("filter rows") + slot(ROW_BYTES, n)
     }
-    fn fixed(&self, tap: usize, n: usize) -> u64 {
-        self.l1.addr(["filter fixed", "filter next fixed"][tap]) + n as u64 * TILE_SLOT
+    fn fixed(&self, tap: usize, n: usize) -> u32 {
+        self.l1.addr(["filter fixed", "filter next fixed"][tap]) + n as u32 * SLOT_BYTES
     }
-    fn result(&self, n: usize) -> u64 {
-        self.l1.addr("filter result") + n as u64 * TILE_SLOT
+    fn result(&self, n: usize) -> u32 {
+        slot(self.l1.addr("filter result"), n)
     }
 
     fn layout(
         &self,
         tiles: usize,
-        a_at: u64,
-        b_at: u64,
-        c_at: Option<u64>,
-        out_at: u64,
+        a_at: u32,
+        b_at: u32,
+        c_at: Option<u32>,
+        out_at: u32,
     ) -> sk::Layout {
         sk::Layout {
             tiles,
@@ -456,15 +458,8 @@ pub fn work(alloc: &mut DramAlloc, x: &Filter<'_>, units: usize) -> Result<Work>
     };
 
     let out = DramTensor::alloc_elem(alloc, rows, cols, elem)?;
-    let run = |t: &DramTensor, op: u32, at: usize, n: usize, slot: u64| {
-        let r = t.tensor_ref().encode();
-        let ct = if op == record::READ_RUN {
-            t.grid()[1] as u32
-        } else {
-            0
-        };
-        let head = [op, at as u32, n as u32, slot as u32, 0, ct, 0, 0];
-        [head, r[0], r[1]]
+    let read = |t: &DramTensor, at: usize, n: usize, slot: u32| {
+        read_run(&t.tensor_ref(), at..at + n, t.grid()[1], slot)
     };
     let init = plan.l1.semaphore_init();
     let mut jobs: Vec<Job> = Vec::with_capacity(rt * ct / n);
@@ -483,34 +478,22 @@ pub fn work(alloc: &mut DramAlloc, x: &Filter<'_>, units: usize) -> Result<Work>
                 let mut list = std::mem::take(&mut first);
                 let tile = x.taps[tap] / 32 + col / TILES_A_COEFFICIENT_TILE;
                 let tile = row * x.projected.grid()[1] + tile;
-                list.extend(run(
-                    x.projected,
-                    record::READ_RUN,
-                    tile,
-                    1,
-                    plan.fixed(tap, 0),
-                ));
-                list.extend(run(
-                    x.fixed[tap],
-                    record::READ_RUN,
-                    col,
-                    n,
-                    plan.fixed(tap, 1),
-                ));
+                list.extend(read(x.projected, tile, 1, plan.fixed(tap, 0)));
+                list.extend(read(x.fixed[tap], col, n, plan.fixed(tap, 1)));
                 if let Some(z) = x.add.filter(|_| tap == 0) {
-                    list.extend(run(z, record::READ_RUN, at, n, plan.result(1)));
+                    list.extend(read(z, at, n, plan.result(1)));
                 }
                 reads.push(list);
             }
-            let mut writes = run(&out, record::WRITE_RUN, at, n, plan.result(1)).to_vec();
+            let mut writes = write_run(plan.result(1), &out.tensor_ref(), at..at + n).to_vec();
             if let (Some(stack), Some(height)) = (x.stack, tensor::stack_height(rows)) {
-                let from = plan.result(1) + tensix_isa::dm::TILE_DATA;
+                let from = plan.result(1) + SLOT_DATA;
                 writes.extend(tensor::stack_writes(
                     stack,
                     height,
                     col..col + n,
                     from,
-                    TILE_SLOT,
+                    SLOT_BYTES,
                 ));
             }
             let kernels = &programs[&(live, col % TILES_A_COEFFICIENT_TILE)];
@@ -558,69 +541,90 @@ pub mod reference {
         t
     }
 
-    /// The filter of `parts` (`[rows, cols]` each) by the coefficients `projected` (rows of the width
-    /// given), whose taps' groups start at `taps`, and `fixed` (a row each), `add` added; rounded to
-    /// BF16 where `bf16`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn grouped_filter(
-        parts: &[&[f32]],
-        cols: usize,
-        (projected, width): (&[f32], usize),
-        taps: [usize; 2],
-        fixed: [&[f32]; 2],
-        add: Option<&[f32]>,
-        block: usize,
-        bf16: bool,
-    ) -> Vec<f32> {
-        let rows = parts[0].len() / cols;
-        let shape = Shape {
-            block: block as u32,
-            add: add.is_some(),
-            bf16,
-        };
-        let fixed = fixed.map(|f| f.repeat(32));
-        let mut out = vec![0f32; rows * cols];
-        for at in 0..rows.div_ceil(32) * (cols / 32) {
-            let (row, col) = (at / (cols / 32), at % (cols / 32));
-            let live = (rows - 32 * row).min(32) as u32;
-            let mut v = Vector::new();
-            let run = |v: &mut Vector, code: Code| {
-                v.run(&code.expand())
-                    .unwrap_or_else(|e| panic!("a filter's pass: {e}"));
+    /// [`super::Filter`] of tensors the host holds, row-major.
+    pub struct Filter<'a> {
+        /// `x`, or the two parts of it, rows of `cols` each.
+        pub parts: &'a [&'a [f32]],
+        pub cols: usize,
+        /// `k`, rows of `width`.
+        pub projected: &'a [f32],
+        pub width: usize,
+        /// The first column of each tap's groups.
+        pub taps: [usize; 2],
+        /// `f`, a row each.
+        pub fixed: [&'a [f32]; 2],
+        /// `z`.
+        pub add: Option<&'a [f32]>,
+        /// Rows of a block.
+        pub block: usize,
+        /// The result rounded to BF16.
+        pub bf16: bool,
+    }
+
+    impl Filter<'_> {
+        /// The result's rows.
+        pub fn run(&self) -> Vec<f32> {
+            let &Filter {
+                parts,
+                cols,
+                projected,
+                width,
+                taps,
+                fixed,
+                add,
+                block,
+                bf16,
+            } = self;
+            let rows = parts[0].len() / cols;
+            let shape = Shape {
+                block: block as u32,
+                add: add.is_some(),
+                bf16,
             };
-            let mut x = tile(parts[0], cols, row, col);
-            if let [_, b] = parts {
-                v.put_tile(A_ROW as usize, &x);
-                v.put_tile(B_ROW as usize, &tile(b, cols, row, col));
-                run(&mut v, sum_code(live));
-                x = v.tile(OUT_ROW as usize);
-            }
-            let mut acc = add.map(|z| tile(z, cols, row, col));
-            for tap in 0..2 {
-                let k = taps[tap] / 32 + col / TILES_A_COEFFICIENT_TILE;
-                v.put_tile(B_ROW as usize, &tile(projected, width, row, k));
-                run(&mut v, hold_code(live));
-                if tap == 1 {
-                    // A row down: a face's row of data on, the first what lies before the tile.
-                    x = [&[0x7fc0_beef_u32; GROUP], &x[..1024 - GROUP]].concat();
+            let fixed = fixed.map(|f| f.repeat(32));
+            let mut out = vec![0f32; rows * cols];
+            for at in 0..rows.div_ceil(32) * (cols / 32) {
+                let (row, col) = (at / (cols / 32), at % (cols / 32));
+                let live = (rows - 32 * row).min(32) as u32;
+                let mut v = Vector::new();
+                let run = |v: &mut Vector, code: Code| {
+                    v.run(&code.expand())
+                        .unwrap_or_else(|e| panic!("a filter's pass: {e}"));
+                };
+                let mut x = tile(parts[0], cols, row, col);
+                if let [_, b] = parts {
+                    v.put_tile(A_ROW as usize, &x);
+                    v.put_tile(B_ROW as usize, &tile(b, cols, row, col));
+                    run(&mut v, sum_code(live));
+                    x = v.tile(OUT_ROW as usize);
                 }
-                v.put_tile(A_ROW as usize, &x);
-                v.put_tile(B_ROW as usize, &tile(&fixed[tap], cols, 0, col));
-                if let Some(acc) = &acc {
-                    v.put_tile(C_ROW as usize, acc);
+                let mut acc = add.map(|z| tile(z, cols, row, col));
+                for tap in 0..2 {
+                    let k = taps[tap] / 32 + col / TILES_A_COEFFICIENT_TILE;
+                    v.put_tile(B_ROW as usize, &tile(projected, width, row, k));
+                    run(&mut v, hold_code(live));
+                    if tap == 1 {
+                        // A row down: a face's row of data on, the first what lies before the tile.
+                        x = [&[0x7fc0_beef_u32; GROUP], &x[..1024 - GROUP]].concat();
+                    }
+                    v.put_tile(A_ROW as usize, &x);
+                    v.put_tile(B_ROW as usize, &tile(&fixed[tap], cols, 0, col));
+                    if let Some(acc) = &acc {
+                        v.put_tile(C_ROW as usize, acc);
+                    }
+                    run(&mut v, pass_code(live, pass(shape, tap, col)));
+                    acc = Some(v.tile(OUT_ROW as usize));
                 }
-                run(&mut v, pass_code(live, pass(shape, tap, col)));
-                acc = Some(v.tile(OUT_ROW as usize));
-            }
-            let acc = acc.expect("two taps");
-            for r in 0..live as usize {
-                for c in 0..32 {
-                    let to = (32 * row + r) * cols + 32 * col + c;
-                    out[to] = f32::from_bits(acc[face_index(r, c)]);
+                let acc = acc.expect("two taps");
+                for r in 0..live as usize {
+                    for c in 0..32 {
+                        let to = (32 * row + r) * cols + 32 * col + c;
+                        out[to] = f32::from_bits(acc[face_index(r, c)]);
+                    }
                 }
             }
+            out
         }
-        out
     }
 }
 

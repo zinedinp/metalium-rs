@@ -3,18 +3,18 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use tensix_isa::dm::words;
 use tensix_isa::isa::Instruction;
-use tensix_isa::noc::{Noc0, NocCoord};
 use tt_device::{Device, Transport};
 
 use super::host_dma::with_words_le_bytes;
 use super::probes::PROBE_SKIP_STREAM_RESTORE;
 use super::program_bytes::{op_programs_charge, program_meter_charge};
 use super::segments::Segment;
-use super::{program_meter, Session};
+use super::unit::running;
+use super::{program_meter, Session, Unit};
 use crate::code::Programs;
 use crate::memo::MemoCache;
-use crate::program_cache::ProgramCache;
 use crate::runtime::RunError;
 use crate::tensor::TensorError;
 use crate::trace::{self, TraceError};
@@ -107,7 +107,9 @@ fn note_stored(hash: u64, id: u64, label: &'static str) {
     // Where the words are forgotten, a later copy of them is not counted: well past what a process of
     // any model stores.
     const WORDS_MOST: usize = 1 << 16;
-    let mut stored = STORED.lock().unwrap_or_else(|p| p.into_inner());
+    let mut stored = STORED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let stored = stored.get_or_insert_default();
     if stored.newest.len() >= WORDS_MOST {
         stored.newest.clear();
@@ -124,7 +126,9 @@ fn note_stored(hash: u64, id: u64, label: &'static str) {
 /// key holds something its programs do not depend on. Two ops that share a program, or one under two
 /// keys, add theirs once. Counted where a program is encoded, never where it is found.
 pub fn rebuilt_programs() -> Vec<(&'static str, u64)> {
-    let stored = STORED.lock().unwrap_or_else(|p| p.into_inner());
+    let stored = STORED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let rebuilt = stored.iter().flat_map(|s| &s.rebuilt);
     rebuilt.map(|(&op, &n)| (op, n)).collect()
 }
@@ -188,19 +192,21 @@ fn fused_form(code: &crate::code::Code) -> Option<Vec<u32>> {
 /// (`(0, 0)` for an empty one). Everything placed stays pinned until the list
 /// has finished. If fragmentation leaves no room beside what is pinned, the
 /// cache starts again from empty: ownership grouping keeps programs within
-/// the region, so they always fit a fresh one.
-#[allow(clippy::too_many_arguments)]
+/// the region, so they always fit a fresh one. With `fuse`, a program that has a fused form is
+/// placed as that; `label` names the op in the program meter and in a refusal.
 pub(super) fn place_programs<T: Transport>(
     dev: &mut Device<T>,
-    window: &tt_device::Window,
-    tile: NocCoord<Noc0>,
-    cache: &mut ProgramCache,
+    unit: &mut Unit,
     seg: &Segment,
-    in_flight: bool,
     fuse: bool,
     label: &'static str,
 ) -> Result<Vec<[(u32, u32); 3]>, PlaceError> {
     use crate::program_cache::{CacheError, Placed};
+    let in_flight = !unit.queued.is_empty();
+    let tile = unit.tile;
+    let roles = running(unit.resident.as_ref(), tile).map_err(PlaceError::Failed)?;
+    let window = roles.window();
+    let cache = &mut unit.programs;
     let use_map = seg.programs.len() > 8;
     for attempt in 0..2 {
         let mut placed: Vec<[(u32, u32); 3]> = Vec::with_capacity(seg.programs.len());
@@ -264,7 +270,7 @@ pub(super) fn place_programs<T: Transport>(
                     FUSED_PLACED.fetch_add(1, Ordering::Relaxed);
                     LAST_FUSED_AT.store(at, Ordering::Relaxed);
                 }
-                p[t] = (at as u32, len_word);
+                p[t] = (crate::l1::address(at), len_word);
             }
             if let Some(map) = seen_kernels.as_mut() {
                 map.insert(programs.id(), k);
@@ -314,7 +320,7 @@ pub(super) fn place_programs<T: Transport>(
                         )))
                     }
                 };
-                *script = (address as u32, length);
+                *script = (crate::l1::address(address), length);
             }
             if !full {
                 return Ok(vec![scripts]);
@@ -478,16 +484,17 @@ impl<T: Transport> Session<T> {
             if index == next {
                 out.stream_programs.push((at, words.clone(), hash));
             }
-            copies.push([
-                tensix_isa::dm::op::READ,
-                trace::PROGRAM_STORE,
-                0,
-                index,
-                at as u32,
-                4 * words.len() as u32,
-                0,
-                0,
-            ]);
+            copies.push(
+                words::Move {
+                    op: words::MoveOp::Read,
+                    channel: trace::PROGRAM_STORE,
+                    port: 0,
+                    offset: index,
+                    l1: crate::l1::address(at),
+                    len: 4 * words.len() as u32,
+                }
+                .encode(),
+            );
         }
         if copies.is_empty() || PROBE_SKIP_STREAM_RESTORE.load(Ordering::Relaxed) {
             return;
@@ -525,7 +532,7 @@ impl<T: Transport> Session<T> {
         for attempt in 0..3 {
             let Session { dev, units, .. } = self;
             let unit = &mut units[u];
-            let w = unit.resident.as_ref().unwrap().window();
+            let w = running(unit.resident.as_ref(), unit.tile)?.window();
             // Drained, a trace's programs may make room (a replay restores them).
             let at = match unit
                 .programs
@@ -575,46 +582,6 @@ impl<T: Transport> Session<T> {
             return Ok(at);
         }
         unreachable!("the last attempt returns")
-    }
-
-    /// Wait for everything queued, then evict from every unit's program cache all it holds, the
-    /// programs live traces hold too: each trace's replay puts its own back where it names them
-    /// (`ProgramCache::restore`). What a capture refused with [`TraceError::ProgramsScattered`]
-    /// is taken again after, so its programs pack from the cache's base. Refused while a capture
-    /// is open.
-    pub fn clear_unprotected_programs(&mut self) -> Result<(), TensorError> {
-        self.clear_programs_of((0..self.units.len()).collect())
-    }
-
-    /// [`Session::clear_unprotected_programs`] on the units alone that refused a capture as scattered
-    /// since the last one that was kept; whether there were any. The capture taken again then finds
-    /// on every other unit the programs it shares with live traces where they lie: cleared too, they
-    /// were packed elsewhere, and two traces replayed in turn put them back at every replay, on 120
-    /// units for one that had no room (Qwen4's round and guesses at 131,072 positions).
-    pub fn clear_scattered_programs(&mut self) -> Result<bool, TensorError> {
-        let units = self.scattered.clone();
-        let any = !units.is_empty();
-        if any {
-            self.clear_programs_of(units)?;
-        }
-        Ok(any)
-    }
-
-    fn clear_programs_of(
-        &mut self,
-        units: std::collections::BTreeSet<usize>,
-    ) -> Result<(), TensorError> {
-        if self.capture.is_some() {
-            return Err(TraceError::Capturing.into());
-        }
-        self.sync()?;
-        for &u in &units {
-            let programs = &mut self.units[u].programs;
-            programs.unpin_all();
-            programs.clear_unprotected();
-        }
-        self.cleared = units;
-        Ok(())
     }
 
     /// A gate's tool, never for use: wait for everything queued, then forget every unit's program
@@ -694,7 +661,7 @@ impl<T: Transport> Session<T> {
         let unit = &mut units[u];
         let filler = vec![tag; words];
         if let Ok(crate::program_cache::Placed::Upload(at)) = unit.programs.place(&filler) {
-            let w = unit.resident.as_ref().unwrap().window();
+            let w = running(unit.resident.as_ref(), unit.tile)?.window();
             let bytes: Vec<u8> = filler.iter().flat_map(|w| w.to_le_bytes()).collect();
             dev.l1_write(w, unit.tile, at, &bytes)?;
         }

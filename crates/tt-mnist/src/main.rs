@@ -18,6 +18,8 @@
 //! tt-mnist [--card N | --cards 0,1] [--tiles T] [--epochs E] [--steps S] [--host]
 //! ```
 
+#![forbid(unsafe_code)]
+
 use std::time::{Duration, Instant};
 
 use burn::backend::Autodiff;
@@ -33,7 +35,7 @@ mod train_dp;
 mod train_traced;
 mod transformer_bench;
 
-use cli::{Args, Batches, Inference, Model, Training};
+use cli::{Args, Batches, Inference, Model, Training, Update};
 use dataset::Split;
 use infer::{infer, infer_traced, print_infer};
 use model::Init;
@@ -45,7 +47,9 @@ use transformer_bench::transformer_benchmark;
 const PIXELS: usize = 28 * 28;
 const CLASSES: usize = 10;
 const BATCH: usize = 64;
+/// SGD's learning rate, and the one that Adam's falls from (`--adam`).
 const LR: f64 = 0.1;
+const ADAM_LR: f64 = 1e-3;
 
 fn main() {
     let a = cli::parse(std::env::args().skip(1)).unwrap_or_else(|e| fail(&e, 2));
@@ -53,7 +57,7 @@ fn main() {
         Model::Transformer => transformer_benchmark(&a),
         Model::Mlp | Model::Cnn => mnist(&a),
     };
-    done.unwrap_or_else(|e| fail(&e, 1))
+    done.unwrap_or_else(|e| fail(&e, 1));
 }
 
 fn fail(why: &str, code: i32) -> ! {
@@ -86,6 +90,7 @@ fn mnist(a: &Args) -> Result<(), String> {
         init: &init,
         epochs: a.epochs,
         steps: a.steps,
+        update: a.update,
     };
     match (&a.data_parallel, &a.infer) {
         (Some(dp), _) => data_parallel(a, dp, &job),
@@ -97,8 +102,12 @@ fn mnist(a: &Args) -> Result<(), String> {
 /// What runs and where.
 fn print_model(a: &Args) {
     let device = describe(&a.topology);
+    let update = match a.update {
+        Update::Sgd => format!("SGD lr {LR}"),
+        Update::Adam => format!("Adam lr {ADAM_LR} falling to 0"),
+    };
     if a.model == Model::Cnn {
-        println!("tt-mnist: CNN, Conv2D 1→8 (5×5, stride 4), ReLU, AvgPool 2×2, Linear 72→10 ({} parameters), SGD lr {LR}, batch {BATCH}", tt_mnist::cnn::PARAMETERS);
+        println!("tt-mnist: CNN, Conv2D 1→8 (5×5, stride 4), ReLU, AvgPool 2×2, Linear 72→10 ({} parameters), {update}, batch {BATCH}", tt_mnist::cnn::PARAMETERS);
         println!("  device   {device}");
         return;
     }
@@ -110,7 +119,7 @@ fn print_model(a: &Args) {
     );
     println!("  device   {device}");
     println!(
-        "  model    Burn nn::Linear x{} + {}, cross-entropy, SGD lr {LR}, batch {BATCH}",
+        "  model    Burn nn::Linear x{} + {}, cross-entropy, {update}, batch {BATCH}",
         a.hidden.len() + 1,
         a.activation.name()
     );
@@ -183,14 +192,14 @@ fn infer_on_card(a: &Args, how: &Inference, test: &Split, init: &Init) -> Result
 }
 
 /// Training on one device, traced or op by op, and with `--host` the same on burn-flex.
-fn train_on_card(a: &Args, job: &Job) -> Result<(), String> {
+fn train_on_card(a: &Args, job: &Job<'_>) -> Result<(), String> {
     let device = open_card(a)?;
     let before = burn_tt::tensor_traffic();
     let report = |step: usize, loss: f32| println!("  step {step:>5}   loss {loss:.4}");
     let card = match (a.training, a.fusion) {
         (Training::Traced(batches), _) => {
             println!(
-                "training with hardware trace (step 0 capture, subsequent steps replayed){}:",
+                "training with hardware trace (one of the first steps captured, the rest replayed){}:",
                 match batches {
                     Batches::Resident =>
                         ", each batch selected on the card from the resident training set",

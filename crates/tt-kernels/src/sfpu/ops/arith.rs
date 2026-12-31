@@ -70,12 +70,10 @@ pub(super) fn div_scalar(s: f32, scope: Scope) -> Code {
         p.recip(LReg::L1, LReg::L2, LReg::L3, LReg::L4, LReg::L6);
         divide(
             p,
-            LReg::L0,
-            LReg::L1,
+            [LReg::L0, LReg::L1],
             LReg::L2,
             LReg::L5,
-            LReg::L3,
-            LReg::L4,
+            [LReg::L3, LReg::L4],
             LReg::L7,
         );
         p.store(LReg::L5, Format::Fp32, OUT_ROW + o);
@@ -100,7 +98,7 @@ pub(super) fn relu(g_row: Option<u32>, scope: Scope) -> Code {
         };
         p.mov(LReg::ZERO, LReg::L2);
         p.if_(Cond::Less(LReg::ZERO, LReg::L0), |p| {
-            p.if_(Cond::Less(LReg::L0, LReg::L5), |p| p.mov(kept, LReg::L2))
+            p.if_(Cond::Less(LReg::L0, LReg::L5), |p| p.mov(kept, LReg::L2));
         });
         p.store(LReg::L2, Format::Fp32, OUT_ROW + o);
     });

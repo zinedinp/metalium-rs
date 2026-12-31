@@ -49,19 +49,21 @@ fn packed_domain_flags_match_each_physical_face() {
         });
         for code in [
             flags.finish_code(),
-            ops::code2(ops::kind_sfpu::INT_DIV, [0.0; 2]).unwrap().1,
+            ops::code_for(ops::kind_sfpu::INT_DIV, [0.0; 2], ops::Broadcast::None)
+                .unwrap()
+                .1,
         ] {
             let (mut roles, loops) = kernel::roles_code(&layout, kernel::Operands::Binary, &code);
             roles[2].extend(datapath::pack_tile_from_dst(
                 layout.b_at.unwrap() + 16,
                 kernel::C_ROW,
             ));
-            roles[2].push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+            roles[2].push(backend::wait_for_packer(Before::EVERYTHING));
             let stage = [
-                (layout.a_at, a.as_slice()),
-                (layout.b_at.unwrap(), b.as_slice()),
+                (layout.a_at.into(), a.as_slice()),
+                (layout.b_at.unwrap().into(), b.as_slice()),
             ];
-            let read_back = [(layout.b_at.unwrap() + 16, 4096)];
+            let read_back = [(u64::from(layout.b_at.unwrap() + 16), 4096)];
             let run = Kernel {
                 stage: &stage,
                 read_back: &read_back,
@@ -139,9 +141,9 @@ fn integer_division_and_python_remainder_are_native_and_full_width() {
         assert_native_model(&report);
         assert_eq!(tensor_traffic().downloads, before.downloads);
         assert!(q.clone().into_primitive().computed_on_device());
-        let div = |a: i32, b: i32| (a as i64 / b as i64) as i32;
+        let div = |a: i32, b: i32| (i64::from(a) / i64::from(b)) as i32;
         let rem = |a: i32, b: i32| {
-            let (a, b) = (a as i64, b as i64);
+            let (a, b) = (i64::from(a), i64::from(b));
             (((a % b) + b) % b) as i32
         };
         assert_eq!(

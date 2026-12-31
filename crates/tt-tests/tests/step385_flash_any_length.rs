@@ -14,6 +14,7 @@
 
 use burn::tensor::{Bool, Tensor, TensorData};
 use burn_tt::{TileChoice, Tt, TtBackend};
+use tt_models::attention_sinks::{attention_sinks_flash, SinkAttention};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
@@ -80,13 +81,23 @@ fn the_blocks_op_takes_any_number_of_blocks() {
                 &d,
             );
             let scale = (dim as f64).powf(-0.5);
+            let asked = burn_tt::PartialAttention {
+                q,
+                k,
+                v,
+                mask,
+                bias,
+                blocks: None,
+                scale,
+                lb,
+                t,
+            };
             burn_tt::report_reset();
-            let op: Vec<Vec<u32>> =
-                burn_tt::attention_partials(&q, &k, &v, &mask, &bias, None, scale, lb, t)
-                    .expect("on Tt one custom op")
-                    .into_iter()
-                    .map(bits)
-                    .collect();
+            let op: Vec<Vec<u32>> = burn_tt::attention_partials(&asked)
+                .expect("on Tt one custom op")
+                .into_iter()
+                .map(bits)
+                .collect();
             let report = burn_tt::report();
             let jobs = |name| report.op(name).map_or(0, |s| s.jobs);
             println!(
@@ -109,21 +120,12 @@ fn the_blocks_op_takes_any_number_of_blocks() {
                 burn_tt::attention_fallbacks_named()
             );
             let folded = |k: Tensor<Tt, 4>| -> Vec<Vec<u32>> {
-                burn_tt::attention_partials_folded(
-                    q.clone(),
-                    k,
-                    v.clone(),
-                    mask.clone(),
-                    bias.clone(),
-                    None,
-                    scale,
-                    lb,
-                    t,
-                )
-                .into_iter()
-                .map(bits)
-                .collect()
+                burn_tt::attention_partials_folded(burn_tt::PartialAttention { k, ..asked.clone() })
+                    .into_iter()
+                    .map(bits)
+                    .collect()
             };
+            let k = &asked.k;
             assert_eq!(op, folded(k.clone()), "{nb} blocks: the composition's bits");
             // The negative control: the last block's keys changed.
             let other = k
@@ -161,17 +163,16 @@ fn the_model_path_over_33_blocks_is_the_composed_one() {
             &d,
         );
         let scale = (dim as f64).powf(-0.5);
-        let call = || {
-            tt_models::attention_sinks::attention_sinks_flash(
-                q.clone(),
-                k.clone(),
-                v.clone(),
-                mask.clone(),
-                bias.clone(),
-                sink.clone(),
-                scale,
-            )
+        let reads = SinkAttention {
+            q,
+            k,
+            v,
+            mask,
+            bias,
+            sink,
+            scale,
         };
+        let call = || attention_sinks_flash(reads.clone());
         let (on, report) = burn_tt::with_report(|| bits(call()));
         assert_native_model(&report);
         let jobs = report.op("attention/partials").map_or(0, |s| s.jobs);

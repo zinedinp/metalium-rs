@@ -6,7 +6,7 @@ use burn::tensor::{DType, Tensor};
 use super::Qwen4;
 use crate::generate::FixedShapeCache;
 use crate::kv_cache::{CacheLayout, FixedCache};
-use crate::qwen35::{GatedDeltaNet, HybridCache};
+use crate::qwen35::{GatedDeltaNet, HybridCache, Kept};
 
 /// What a fixed-shape pass of `t` rows returns.
 pub struct Passed<B: Backend> {
@@ -72,7 +72,11 @@ impl<B: Backend> Qwen4Cache<B> {
     /// keys, the n-gram layer's convolution inputs, then the held updates.
     pub(super) fn own_state(&self) -> Vec<Tensor<B, 4>> {
         let mut state = self.hybrid.state();
-        state.extend(self.index_keys.iter().flat_map(|c| c.state()));
+        state.extend(
+            self.index_keys
+                .iter()
+                .flat_map(crate::kv_cache::FixedCache::state),
+        );
         state.extend(self.pooled.iter().cloned());
         state.extend(self.ple.iter().cloned());
         state.extend(self.held.iter().cloned());
@@ -171,9 +175,13 @@ impl<B: Backend> Qwen4<B> {
             self.span.clone(),
             convs,
             max_len,
-            DType::F32,
-            (kv, true),
-            (selects && max_len >= self.blocks_from).then_some(self.config.indexer_compress),
+            Kept {
+                table: DType::F32,
+                kv,
+                whole: true,
+                blocks: (selects && max_len >= self.blocks_from)
+                    .then_some(self.config.indexer_compress),
+            },
             device,
         );
         let ple = self.layers.iter().find_map(|l| l.ple.as_ref()).map(|ple| {

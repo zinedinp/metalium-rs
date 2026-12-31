@@ -1,6 +1,6 @@
 //! A `[rows, 1]` operand broadcast across a `[rows, cols]` one by the SFPU, not the mover
 //! (`docs/guide/kernel-fusion.md`, the small ops): the mover reads the column's
-//! tile as it lies (`record::READ_RUN_COL_AS_IT_LIES`), and the program first copies column 0
+//! tile as it lies (`record::ReadRunFlags::COL_AS_IT_LIES`), and the program first copies column 0
 //! into every column in `Dst` (`sfpu::Program::broadcast_col0`). The mover's datum-at-a-time
 //! copy (`READ_BROADCAST_COL`) cost ~10 us a tile: RMSNorm's division and the softmax's
 //! `SUB_EXP` and division a decode step.
@@ -21,6 +21,7 @@
 use tt_kernels::kind;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::{self, kind_sfpu};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_ttsim::fork_scope;
 
@@ -73,7 +74,7 @@ fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
     }
 }
 
-fn op(kind: u32) -> Eltwise {
+fn op(kind: SfpuOp) -> Eltwise {
     Eltwise {
         kind,
         scalar: 0.0,
@@ -121,8 +122,11 @@ fn a_column_broadcast_in_the_sfpu_is_the_expanded_operand_s_result() {
         for (rows, cols) in [(1usize, 2048usize), (3, 70), (17, 64), (32, 70), (45, 64)] {
             for kind in kinds {
                 let label = format!("{kind:#x} [{rows}, {cols}] with [{rows}, 1]");
-                let x = floats((rows * 1_000 + cols) as u64 + kind as u64, rows * cols);
-                let (b, col) = nan_padded_column(s, &floats(kind as u64 + 17, rows));
+                let x = floats(
+                    (rows * 1_000 + cols) as u64 + u64::from(kind.number()),
+                    rows * cols,
+                );
+                let (b, col) = nan_padded_column(s, &floats(u64::from(kind.number()) + 17, rows));
                 let expanded: Vec<f32> = (0..rows * cols).map(|i| col[i / cols]).collect();
                 let want = ops::reference(kind, 0.0, &x, Some(&expanded), rows, cols);
                 let a = s.upload(&x, rows, cols).unwrap();
@@ -161,8 +165,11 @@ fn a_long_row_reads_its_column_tile_once_with_the_same_bits() {
         for (rows, cols) in [(45usize, 32 * 90usize), (96, 32 * 120 + 7)] {
             for kind in kinds {
                 let label = format!("{kind:#x} [{rows}, {cols}] with [{rows}, 1]");
-                let x = floats((rows * 1_000 + cols) as u64 + kind as u64, rows * cols);
-                let (b, col) = nan_padded_column(s, &floats(kind as u64 + 29, rows));
+                let x = floats(
+                    (rows * 1_000 + cols) as u64 + u64::from(kind.number()),
+                    rows * cols,
+                );
+                let (b, col) = nan_padded_column(s, &floats(u64::from(kind.number()) + 29, rows));
                 let expanded: Vec<f32> = (0..rows * cols).map(|i| col[i / cols]).collect();
                 let want = ops::reference(kind, 0.0, &x, Some(&expanded), rows, cols);
                 let a = s.upload(&x, rows, cols).unwrap();

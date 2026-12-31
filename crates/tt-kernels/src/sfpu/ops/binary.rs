@@ -18,15 +18,12 @@ use super::FIRST_NAN;
 /// leaves `a/b * (1 + O(e_y^2))` before the last rounding -- so within half an
 /// ulp plus `~1e-13` relative, at most one ulp from the correct rounding.
 /// `r`, `t` are scratch; `inf` holds `+inf`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn divide(
     p: &mut Program,
-    a: LReg,
-    b: LReg,
+    [a, b]: [LReg; 2],
     y: LReg,
     q: LReg,
-    r: LReg,
-    t: LReg,
+    [r, t]: [LReg; 2],
     inf: LReg,
 ) {
     p.mul(a, y, q);
@@ -35,7 +32,7 @@ pub(crate) fn divide(
         p.if_(Cond::Less(t, inf), |p| {
             p.nmad(b, q, a, r);
             p.mad(r, y, q, q);
-        })
+        });
     });
 }
 
@@ -68,7 +65,7 @@ pub(super) fn code(op: BinaryOp, scalars: [f32; 2], scope: Scope) -> Option<Code
     let mut p = Program::over(scope);
     binary_constants(&mut p, op, scalars);
     p.for_each_row_group(64, |p, o| {
-        binary_body(p, op, A_ROW + o, B_ROW + o, OUT_ROW + o)
+        binary_body(p, op, A_ROW + o, B_ROW + o, OUT_ROW + o);
     });
     Some(p.finish_code())
 }
@@ -81,7 +78,7 @@ pub(super) fn code_with_row(op: BinaryOp, scalars: [f32; 2], scope: Scope) -> Op
     let mut p = Program::over(scope).unrolled();
     binary_constants(&mut p, op, scalars);
     p.for_each_row_group(64, |p, o| {
-        binary_body(p, op, A_ROW + o, bias_row(o / 4) + (o & 2), OUT_ROW + o)
+        binary_body(p, op, A_ROW + o, bias_row(o / 4) + (o & 2), OUT_ROW + o);
     });
     Some(p.finish_code())
 }
@@ -133,7 +130,7 @@ pub(super) fn binary_body(p: &mut Program, op: BinaryOp, a_at: u32, b_at: u32, o
             p.mul(R::L0, R::L1, R::L2);
             p.and(R::L0, R::L4, R::L3);
             p.if_(Cond::Gte0(R::L0), |p| {
-                p.if_(Cond::LessEq(R::L3, R::L5), |p| p.mov(R::L0, R::L2))
+                p.if_(Cond::LessEq(R::L3, R::L5), |p| p.mov(R::L0, R::L2));
             });
             p.if_(Cond::Eq0(R::L3), |p| p.mov(R::L0, R::L2));
         }
@@ -154,7 +151,7 @@ pub(super) fn binary_body(p: &mut Program, op: BinaryOp, a_at: u32, b_at: u32, o
             p.add(R::L0, R::L1, R::L2);
             p.mov(R::ZERO, R::L3);
             p.if_(Cond::Less(R::ZERO, R::L2), |p| {
-                p.if_(Cond::Less(R::L2, R::L5), |p| p.mov(R::L2, R::L3))
+                p.if_(Cond::Less(R::L2, R::L5), |p| p.mov(R::L2, R::L3));
             });
             out = R::L3;
         }
@@ -167,7 +164,7 @@ pub(super) fn binary_body(p: &mut Program, op: BinaryOp, a_at: u32, b_at: u32, o
         Op::Div => {
             scale_large_divisor(p, R::L0, R::L1, R::L3, R::L4);
             p.recip(R::L1, R::L2, R::L3, R::L4, R::L6);
-            divide(p, R::L0, R::L1, R::L2, R::L5, R::L3, R::L4, R::L7);
+            divide(p, [R::L0, R::L1], R::L2, R::L5, [R::L3, R::L4], R::L7);
             out = R::L5;
         }
     }
@@ -193,7 +190,7 @@ pub(crate) fn binary_constants(p: &mut Program, op: BinaryOp, scalars: [f32; 2])
         }
         Op::Compare(_) | Op::Prelu => compare_constants(p),
         Op::MaskFill | Op::IntMaskFill | Op::BoolMaskFill => {
-            p.loadi_bits(LReg::L3, scalars[0].to_bits())
+            p.loadi_bits(LReg::L3, scalars[0].to_bits());
         }
         // The scale as `MUL_SCALAR` loads its scalar.
         Op::ScaleMaskFill => {
@@ -227,12 +224,11 @@ const STAGE_ROWS: [u32; 3] = [
     super::kernel::SPILL_ROW + 64,
 ];
 
-/// Whether `kind`'s whole-tile program is [staged](staged_at) into replayed row loops.
-pub fn is_staged(kind: u32) -> bool {
-    matches!(
-        SfpuOp::try_from(kind),
-        Ok(SfpuOp::Binary(BinaryOp::SubExp | BinaryOp::Div))
-    )
+impl SfpuOp {
+    /// Whether its whole-tile program is [staged](staged_at) into replayed row loops.
+    pub fn is_staged(self) -> bool {
+        matches!(self, SfpuOp::Binary(BinaryOp::SubExp | BinaryOp::Div))
+    }
 }
 
 /// `op`'s whole-tile program as row loops short enough to replay, where its body is not
@@ -325,7 +321,7 @@ fn staged_div([a_at, b_at, out_at]: [u32; 3], [rx, ry, rz]: [u32; 3], scope: Sco
         p.load(R::L0, Int32, rx + o);
         p.load(R::L1, Int32, ry + o);
         p.load(R::L2, Int32, rz + o);
-        divide(p, R::L0, R::L1, R::L2, R::L5, R::L3, R::L4, R::L7);
+        divide(p, [R::L0, R::L1], R::L2, R::L5, [R::L3, R::L4], R::L7);
         p.store(R::L5, Fp32, out_at + o);
     });
     p.finish_code()

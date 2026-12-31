@@ -18,6 +18,8 @@
 //! printed by window, so that a server that slows down over hours shows it; the server's memory too,
 //! where `--pid` names it. Exits with 1 if anything failed.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -270,7 +272,7 @@ impl Client {
         }
         Ok(Timed {
             reply: out,
-            first: first.unwrap_or(t0.elapsed()),
+            first: first.unwrap_or_else(|| t0.elapsed()),
             gaps,
         })
     }
@@ -562,7 +564,7 @@ impl Soak {
         let rss = status.lines().find_map(|l| l.strip_prefix("VmRSS:"));
         format!(
             "; the server holds {}",
-            rss.map_or("nothing: gone".into(), |s| s.trim().to_string())
+            rss.map_or_else(|| "nothing: gone".into(), |s| s.trim().to_string())
         )
     }
 }
@@ -623,7 +625,7 @@ async fn soak(args: Args) -> Result<usize, String> {
     let (mut from, mut unwell) = (start, 0);
     let mut last = false;
     while !last {
-        last = users.iter().all(|u| u.is_finished());
+        last = users.iter().all(tokio::task::JoinHandle::is_finished);
         if !last {
             tokio::time::sleep(Duration::from_secs(1).min(window)).await;
         }
@@ -635,7 +637,7 @@ async fn soak(args: Args) -> Result<usize, String> {
             ));
             // Gone, not busy: what the users are waiting for will not come.
             if unwell == 3 {
-                users.iter().for_each(|u| u.abort());
+                users.iter().for_each(tokio::task::JoinHandle::abort);
                 break;
             }
         } else {

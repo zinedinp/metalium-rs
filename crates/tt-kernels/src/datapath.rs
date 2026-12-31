@@ -1,16 +1,12 @@
-//! Configuring the unpacker and the packer for a single flat run of FP32 datums.
+//! Configuring the unpacker and the packer, and the programs that move tiles between L1 and `Dst`.
 //!
-//! Shared by every datapath gate, because the configuration is long, fiddly and
-//! entirely determined by the functional models -- so a second copy would be a
-//! second thing to keep in step with `UNPACR_Regular.md` and the `Packers/` pages.
+//! The configuration is long, fiddly and entirely determined by the functional models, so every
+//! kernel and every gate shares this copy of it: a second one would have to be kept in step with
+//! `UNPACR_Regular.md` and the `Packers/` pages too.
 //!
-//! # What this deliberately does not do
-//!
-//! It configures **one flat run**, not a tiled 32x32 image: `XDim` datums in one
-//! row of one plane. That is enough to exercise the datapath and the numerics, and
-//! it keeps the address arithmetic small enough to check against the specification
-//! by hand. Driving a real `tensix_layout::Layout` through it is Phase 6 work, and it
-//! is where the `Z`-plane-to-face convention finally gets settled.
+//! Most of it describes **one flat run**: `XDim` datums in one row of one plane, small enough to check
+//! against the specification by hand. A tile is such a run of 1024 datums ([`tile_descriptor`]), its
+//! faces one after another as `tensix_layout` lays them.
 
 mod dst_tile;
 mod pack;
@@ -20,16 +16,19 @@ mod row_pack;
 mod tileize;
 mod unpack;
 
-use tensix_isa::backend::{ConfigWords, ThreadConfigEntry};
+use crate::emit;
+use tensix_isa::backend::{self, ConfigWords, Gpr};
 use tensix_isa::cfg::generated::thread;
-use tensix_isa::isa::Instruction;
+use tensix_isa::constant;
+use tensix_isa::isa::{Bits, Instruction};
 use tensix_isa::tile::{L1Format, TileDescriptor, TileImage};
 
 pub use dst_tile::{
-    dst_address, gpr_settled, pack_dest_units, pack_tile_from_dst, pack_tile_from_dst_as,
-    pack_tile_from_dst_gpr, pack_tile_from_dst_gpr_as, pack_tile_from_dst_staged, tile_descriptor,
-    tile_unpack_config, unpack_datums_to_dst, unpack_datums_to_dst_gpr, unpack_tile_to_dst,
-    TILE_DATUMS, TILE_DST_ROWS,
+    clear_dst_block, dst_address, gpr_settled, pack_dest_units, pack_tile_from_dst,
+    pack_tile_from_dst_as, pack_tile_from_dst_gpr, pack_tile_from_dst_gpr_as,
+    pack_tile_from_dst_staged, tile_descriptor, tile_unpack_config, unpack_datums_to_dst,
+    unpack_datums_to_dst_gpr, unpack_tile_to_dst, CLEAR_DST, CLEAR_DST_RWC, TILE_DATUMS,
+    TILE_DST_ROWS,
 };
 pub use pack::{
     pack_config, pack_instruction, pack_rows, pack_rows_items, set_adc_x_pack, PackStages,
@@ -55,9 +54,10 @@ pub use tileize::{
     unpack_tileize_config, TileizeError, TileizeInto, TILEIZE_BLOCK_DATUMS,
 };
 pub use unpack::{
-    clear_unpacker0_adcs, set_adc_x, set_adc_x_unpack, slot_base_units, src_thread_config,
-    thread_config, tile_base_units, unpack_config, unpack_instruction, unpack_src_config,
-    unpack_src_instruction, unpack_src_transposed_config, Unpacker,
+    clear_adcs, clear_unpacker0_adcs, clear_unpackers_adcs, set_adc_x, set_adc_x_unpack,
+    slot_base_units, src_thread_config, thread_config, tile_base_units, unpack_config,
+    unpack_instruction, unpack_src_config, unpack_src_instruction, unpack_src_transposed_config,
+    Unpacker, UNPACK,
 };
 
 /// Where the input tile image is staged, and where the packer writes.
@@ -68,7 +68,7 @@ pub use unpack::{
 pub const STAGE: u64 = 0x2_0000;
 pub const OUT: u64 = 0x3_0000;
 
-pub const SCRATCH_GPR: u32 = 8;
+pub const SCRATCH_GPR: Gpr = Gpr::R8;
 /// See `probe_unpack.rs`: the smallest `REG5_Dest_cntx0_address` the unpacker
 /// accepts, which is `Dst` row 0.
 pub const DST_BASE: u32 = 64;
@@ -82,11 +82,16 @@ pub fn flat_descriptor(datums: u32) -> TileDescriptor {
         .with_z_dim(0)
         .with_w_dim(0)
         .with_is_uncompressed(true)
-        .with_in_data_format_raw(L1Format::Fp32.code().expect("FP32's code is measured"))
+        .with_in_data_format_raw(fp32_code())
+}
+
+/// The `THCON_SEC*_REG*_*_data_format` code of FP32.
+fn fp32_code() -> u32 {
+    L1Format::Fp32.code().expect("FP32's code is measured")
 }
 
 pub fn staged_image(descriptor: TileDescriptor, datums: u32) -> Vec<u8> {
-    let image = TileImage::new(descriptor, L1Format::Fp32).unwrap();
+    let image = emit::built(TileImage::new(descriptor, L1Format::Fp32));
     let mut staged = vec![0u8; image.total_bytes()];
     for i in 0..datums as usize {
         let v = 1.0f32 + i as f32;
@@ -100,11 +105,7 @@ pub fn staged_image(descriptor: TileDescriptor, datums: u32) -> Vec<u8> {
 /// configuration state ID. Every role program starts with it, because each
 /// thread has its own.
 pub fn state_id() -> Instruction {
-    ThreadConfigEntry::zeroed(thread::CFG_STATE_ID_StateID.addr32())
-        .set(thread::CFG_STATE_ID_StateID, 0)
-        .unwrap()
-        .encode()
-        .unwrap()
+    constant!(backend::thread_entry(&[(thread::CFG_STATE_ID_StateID, 0)]))
 }
 
 /// The `ThreadConfig` increments of address modifier `entry` (0..8): what an
@@ -158,17 +159,13 @@ pub fn addr_mod_entry(entry: usize) -> AddrModEntry {
 /// A `SETC16` giving one `ThreadConfig` field `value`, every other field of its
 /// word zero.
 pub fn thread_entry(field: tensix_isa::cfg::ThreadConfigField, value: u16) -> Instruction {
-    ThreadConfigEntry::zeroed(field.addr32())
-        .set(field, value)
-        .unwrap()
-        .encode()
-        .unwrap()
+    emit::thread_entry(&[(field, value)])
 }
 
 /// The instructions that write `words` into `Config`, sized to fit.
 pub fn config_program(words: &ConfigWords) -> Vec<Instruction> {
     let mut buf = vec![tensix_isa::sfpu::nop(); words.program_len()];
-    let n = words.program(SCRATCH_GPR, &mut buf).unwrap();
+    let n = emit::built(words.program(SCRATCH_GPR, &mut buf));
     buf.truncate(n);
     buf
 }
@@ -186,9 +183,9 @@ pub fn dst_round_trip_roles(
     descriptor: TileDescriptor,
     datums: u32,
     kernel: &[Instruction],
-    read_intf_sel: u32,
+    read_intf_sel: Bits<4>,
 ) -> [Vec<Instruction>; 3] {
-    use tensix_isa::backend::{self, Before};
+    use tensix_isa::backend::Before;
 
     let mut unpack = thread_config();
     let mut words = ConfigWords::new();
@@ -197,12 +194,12 @@ pub fn dst_round_trip_roles(
     unpack.extend(config_program(&words));
     unpack.push(set_adc_x_unpack(0, datums - 1));
     unpack.push(unpack_instruction());
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(emit::wait_for_unpacker0(Before::EVERYTHING));
 
     let mut math = vec![state_id()];
     if !kernel.is_empty() {
         math.extend_from_slice(kernel);
-        math.push(backend::wait_for_sfpu(Before::EVERYTHING).unwrap());
+        math.push(emit::wait_for_sfpu(Before::EVERYTHING));
     }
 
     let pack = vec![
@@ -212,7 +209,7 @@ pub fn dst_round_trip_roles(
         // Without this the host can read L1 before the packer has drained: the
         // thread unblocks once the packer has *accepted* the work, not finished
         // it (`Packers/README.md`).
-        backend::wait_for_packer(Before::EVERYTHING).unwrap(),
+        emit::wait_for_packer(Before::EVERYTHING),
     ];
     [unpack, math, pack]
 }

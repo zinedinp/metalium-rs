@@ -4,11 +4,11 @@ use super::link::{txq_free, txq_idle, txq_send};
 use super::requests::{copy, drain, drain_id, endpoint, issue, issue_as, txn};
 use super::transfer::{doorbell, signal};
 use super::{fail, quiesced, rd, reached, stamp, wr, Nic};
-use tt_firmware::{cycles, mailbox_word, noc, publish};
 use tensix_isa::eth::mover::{event, queue, ring};
 use tensix_isa::eth::{self, mover};
 use tensix_isa::mailbox::offset;
 use tensix_isa::noc::niu::{Command, MAX_REQUEST_BYTES};
+use tt_firmware::{cycles, mailbox_word, noc, publish};
 
 /// The ring's geometry, checked: set by the host before E1 starts, read once.
 #[derive(Copy, Clone)]

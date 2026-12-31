@@ -67,9 +67,9 @@ blocks, offers each op to every fuser, and runs the ready match with the highest
   reused with other values. A match records what each must be (`Expect::Exact`) or that it reads it (`Expect::Bind`),
   and checks before running.
 - **Decide before running, then run whole or not at all.** If a scalar, dtype, storage format or shape does not fit,
-  the original operations run (`run_unfused`, `chain_runs`). There is no private fallback arithmetic. Packed (BF16,
+  the original operations run (`Run::as_recorded`, `Run::chain_applies`). There is no private fallback arithmetic. Packed (BF16,
   BFP) operands usually take the unfused route.
-- **Read a handle with the status the match saw**, not its last status in the stream (`fusion::global`). Taking the
+- **Read a handle with the status the match saw**, not its last status in the stream (`Run::global`). Taking the
   latter consumes a handle that is still needed.
 - **Do not hold a block open.** A fuser that stays open changes which blocks the other fusers see. That is why a chain
   may pass over at most one leading op (`MAX_LEAD`), and only one that another fuser already holds open.
@@ -86,8 +86,8 @@ for timing only. Gate: `step284_probe_free`.
 1. Dump the stream with `BURN_FUSION_LOG=full`: match what arrives, not what the model source says.
 2. If the ops are element-wise, the `DagFuser` probably takes them already. To add a kind, give it `links()`
    (`crates/tt-kernels/src/sfpu/ops/facts.rs`): one F32 pass that writes only `OUT_ROW` and the spill rows.
-3. For a linear pattern, add a `Pattern` and `ChainKind` in `chain/patterns.rs`, its execution in `execute_chain`, any
-   precondition in `chain_runs` (both in `execute.rs`), and the fuser in `fusers()`.
+3. For a linear pattern, add a `Pattern` and `ChainKind` in `chain/patterns.rs`, its execution in `composed`, any
+   precondition in `chain_applies` (both in `fusion/execute/chain.rs`), and the fuser in `fusers()`.
 4. Add a gate that compares `Tt` with the unfused ops and an independent oracle, asserts the counter moved, and has
    a near miss that must not fuse. Then follow [adding an op](adding-an-op.md).
 
@@ -116,7 +116,7 @@ made without a cast.
   128, `C_ROW` 192, `SPILL_ROW` 256, and the rows chains hold results in (`chain::HOLDS`, 320 to 511). The unpacker
   writes the operands and the packer reads only `OUT_ROW`.
 - **Chains** (`sfpu::chain`) are SFPU kinds made at run time: `plan` cuts a graph wherever a run would need more than
-  three operands, a result is read outside, or the program outgrows its slot. `SUM_ROWS` sums a tile's rows as a link.
+  three operands, a result is read outside, or the program outgrows its slot. `LinkOp::SumRows` sums a tile's rows as a link.
 - **Multi-step ops** (`softmax`, `sfpu::norm`, `attention*`, `delta_*`, `moe_fused`, `hyper_fused`, `sandwich`) keep
   intermediates in L1 between kernels of one job, declared through `l1::Requirements`.
 - **Between ops**, keeping a result in L1 is not fusion: see [L1 residency](l1-residency.md).

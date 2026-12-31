@@ -9,13 +9,13 @@ use crate::server::engine::{
 #[cfg(doc)]
 use crate::server::Engine;
 use crate::server::{
-    unsupported, BufferId, DramBuffers, EngineTrace, GenericTraceRun, InputPayload, MeshEngine,
-    OutputKind, TraceRun,
+    unsupported, BufferId, DramBuffers, EngineTrace, GenericTraceRun, InputPayload, MatmulArg,
+    MeshEngine, OutputKind, TraceRun,
 };
 use tt_device::Transport;
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::Session;
-use tt_kernels::tensor::Block;
+use tt_kernels::tensor::{Block, Operand, Product};
 
 impl<T: Transport> SessionBacked for MeshEngine<T> {
     type Transport = T;
@@ -65,7 +65,7 @@ impl<T: Transport> StagedOps for MeshEngine<T> {
             temporary.push(a);
             let b = self.upload(b, k, n)?;
             temporary.push(b);
-            let (out, _) = self.matmul_dram(a, false, b, false)?;
+            let (out, _) = self.matmul_dram(a.into(), b.into())?;
             temporary.push(out);
             self.download(out)
         })();
@@ -110,22 +110,27 @@ impl<T: Transport> StagedOps for MeshEngine<T> {
 impl<T: Transport> MatmulOps for MeshEngine<T> {
     fn matmul_dram(
         &mut self,
-        a: BufferId,
-        ta: bool,
-        b: BufferId,
-        tb: bool,
+        a: MatmulArg,
+        b: MatmulArg,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        if self.buffers.is_bf16(a) || self.buffers.is_bf16(b) {
-            if ta || tb {
+        if self.buffers.is_bf16(a.id) || self.buffers.is_bf16(b.id) {
+            if a.transposed || b.transposed {
                 return Err(unsupported());
             }
-            return self.matmul_bf16_widened(a, b);
+            return self.matmul_bf16_widened(a.id, b.id);
         }
-        let a = self.buffers.get(a)?.clone();
-        let b = self.buffers.get(b)?.clone();
+        let ta = self.buffers.get(a.id)?.clone();
+        let tb = self.buffers.get(b.id)?.clone();
         let out = self
             .fabric
-            .matmul_resident(&a, ta, &b, tb, self.route, self.fidelity, self.budget)
+            .matmul_resident(
+                Product::new(
+                    Operand::new(&ta, a.transposed),
+                    Operand::new(&tb, b.transposed),
+                    (self.route, self.fidelity),
+                ),
+                self.budget,
+            )
             .map_err(TtError::from)?;
         Ok(self.buffers.insert(out))
     }
@@ -189,7 +194,7 @@ impl<T: Transport> MatmulOps for MeshEngine<T> {
                 temporary.push(pb);
                 // Every batch product uses the column partitions and resident
                 // Ethernet transfers, including the backward products.
-                let (out, _) = self.matmul_dram(pa, false, pb, false)?;
+                let (out, _) = self.matmul_dram(pa.into(), pb.into())?;
                 // Retain only outputs across batches. Session defers operand
                 // frees until their queued work retires.
                 temporary.pop();
@@ -220,7 +225,7 @@ impl<T: Transport> CaptureOps for MeshEngine<T> {
     }
     fn end_trace(&mut self) -> Result<EngineTrace, TtError> {
         let trace = self.fabric.end_mesh_trace().map_err(TtError::from)?;
-        Ok(EngineTrace(trace))
+        Ok(EngineTrace::of_number(trace))
     }
 }
 
@@ -246,7 +251,7 @@ impl<T: Transport> ReplayOps for MeshEngine<T> {
             .map_err(TtError::from)?;
         let t1 = Instant::now();
         self.fabric
-            .replay_mesh_trace(trace.0)
+            .replay_mesh_trace(trace.number())
             .map_err(TtError::from)?;
         let t2 = Instant::now();
         let output = self
@@ -260,7 +265,7 @@ impl<T: Transport> ReplayOps for MeshEngine<T> {
         })
     }
     fn release_trace(&mut self, trace: EngineTrace) {
-        let _ = self.fabric.release_mesh_trace(trace.0);
+        let _ = self.fabric.release_mesh_trace(trace.number());
     }
     fn run_generic_trace(
         &mut self,
@@ -278,7 +283,7 @@ impl<T: Transport> ReplayOps for MeshEngine<T> {
             .write_trace_inputs(self.fabric.chips[0].session(), inputs)?;
         let t1 = Instant::now();
         self.fabric
-            .replay_mesh_trace(trace.0)
+            .replay_mesh_trace(trace.number())
             .map_err(TtError::from)?;
         let t2 = Instant::now();
         let out_data = self

@@ -33,6 +33,7 @@ use tt_kernels::dm::DataMover;
 use tt_kernels::profile::DeviceProfile;
 use tt_kernels::runtime::{Kernel, Resident, Schedule};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::sfpu::SfpuOp;
 use tt_tests::backend::device_index;
 use tt_tests::bench::{on_card, report, Conditions, Stats, REPS};
 use tt_tests::harness::tensix_tile;
@@ -402,7 +403,7 @@ fn workflow_ops() {
                 .collect()
         };
         type Op<'a> = Box<dyn FnMut(&mut Session<tt_kmd::Kmd>) + 'a>;
-        let mut cases: Vec<(String, Op)> = Vec::new();
+        let mut cases: Vec<(String, Op<'_>)> = Vec::new();
         for (m, k, n) in [
             (32, 32, 32),
             (32, 256, 32),
@@ -437,7 +438,7 @@ fn workflow_ops() {
                     scalar: 0.0,
                     scalar2: 0.0,
                 };
-                let (x, y) = (x.clone(), y.clone());
+                let (x, y) = (x.clone(), y);
                 cases.push((
                     format!("add {tiles} tiles on sfpu"),
                     Box::new(move |s| {
@@ -790,9 +791,8 @@ fn sfpu_pipeline_sweep() {
     // `SWEEP_SHARE_PERCENT` scales `tensor::PIPELINE_SHARE` and
     // `REDUCE_PIPELINE_SHARE`: below 100, ops the constants keep serial
     // overlap, which is how their values are chosen.
-    let share: usize = std::env::var("SWEEP_SHARE_PERCENT")
-        .map(|v| v.trim().parse().unwrap())
-        .unwrap_or(100);
+    let share: usize =
+        std::env::var("SWEEP_SHARE_PERCENT").map_or(100, |v| v.trim().parse().unwrap());
     tt_kernels::tensor::set_pipeline_share_percent(share);
     let shapes: [[usize; 2]; 6] = [
         [64, 784],
@@ -995,7 +995,7 @@ fn host_time_per_op() {
         Err(_) => vec![1, 8, 32],
     };
     const OPS: usize = 50;
-    fn ew(kind: u32) -> Eltwise {
+    fn ew(kind: SfpuOp) -> Eltwise {
         Eltwise {
             kind,
             scalar: 0.0,
@@ -1106,7 +1106,7 @@ fn host_time_per_op() {
                 report(&format!("{key}, build"), "us/op", "host", Stats::of(build));
                 let h = s.host_times().clone();
                 let per = |d: std::time::Duration| d.as_secs_f64() * 1e6 / OPS as f64;
-                for (stage, t) in h.stages.iter() {
+                for (stage, t) in &h.stages {
                     if t.count == 0 {
                         continue;
                     }

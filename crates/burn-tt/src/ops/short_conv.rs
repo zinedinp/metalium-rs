@@ -84,7 +84,7 @@ pub(crate) fn shift_tt(state: &TtTensor, window: &TtTensor, from: usize) -> Opti
         };
     crate::report::made(true);
     Some(TtTensor::on_device(
-        DramRef::of(s.buffer.clone(), false, generation),
+        DramRef::of(s.buffer, false, generation),
         state.shape(),
         state.dtype(),
         state.device,
@@ -214,10 +214,8 @@ pub fn causal_conv<B: burn_backend::Backend>(
             let (ds, dw) = (super::plain_dram(state), super::plain_dram(taps));
             let (id, dims) = crate::server::causal_conv(
                 device,
-                dx.buffer.id,
+                [&dx, &ds, &dw].map(|d| d.buffer.id),
                 x_cols,
-                ds.buffer.id,
-                dw.buffer.id,
                 dilation,
                 epilogue,
             );
@@ -360,7 +358,7 @@ pub fn window_rows<B: burn_backend::Backend>(
             let (dx, x_cols) = column_window(x);
             let (ds, di) = (super::plain_dram(state), super::plain_dram(index));
             let (id, dims) =
-                crate::server::conv_carry(device, dx.buffer.id, x_cols, ds.buffer.id, di.buffer.id);
+                crate::server::conv_carry(device, [&dx, &ds, &di].map(|d| d.buffer.id), x_cols);
             crate::report::made(true);
             let shape = burn_backend::Shape::new([1, past, c]);
             Some([super::device_result_shaped(

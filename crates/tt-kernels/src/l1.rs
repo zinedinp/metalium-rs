@@ -19,14 +19,12 @@
 //!
 //! # What a thread keeps
 //!
-//! Three values are a thread's, not an argument: the end of the arena
-//! ([`arena`]) and the end `B`'s ring sits against ([`ring_end`]), which a
-//! capture sets for every layout planned under it; and what was planned since
-//! the last op took it ([`Planned`]), which layouts note deep inside a builder
-//! and the submission reads. They are the submitting thread's: a thread started
-//! by a mapper (`crate::parallel`) sees all of `DATA` and notes for nobody, so
-//! none plans a layout there. A builder narrows the arena with [`narrowed`],
-//! which puts it back however it leaves.
+//! Two values are a thread's, not an argument (`crate::plan_context`): where the arena ends
+//! ([`arena`]), which an open capture sets for every layout planned under it, and a builder
+//! lowers for a while; and what was planned since the last op took it ([`Planned`]), which
+//! layouts note deep inside a builder and the submission reads. They are the submitting thread's:
+//! a thread started by a mapper (`crate::parallel`) sees all of `DATA` and notes for nobody, so
+//! none plans a layout there.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,13 +32,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tensix_isa::l1::Region;
 use tensix_isa::sync::Semaphore;
 
+use crate::plan_context;
 use crate::runtime::SemaphoreInit;
-
-std::thread_local! {
-    /// Where [`arena`] ends on this thread: `DATA`'s end, or a planned capture's persistent region's
-    /// base.
-    static ARENA_END: std::cell::Cell<u64> = const { std::cell::Cell::new(tensix_isa::l1::DATA.end) };
-}
 
 /// The part of `DATA` an op's layouts may use: all of it, except while a capture with a persistent
 /// region is planned on this thread (`crate::residency`), when the region at its top is not the
@@ -50,29 +43,30 @@ pub fn arena() -> Region {
     Region {
         name: "the data arena",
         base: tensix_isa::l1::DATA.base,
-        end: ARENA_END.with(|e| e.get()),
+        end: plan_context::arena_end(),
     }
 }
 
-/// Make [`arena`] end at `end` on this thread (`DATA`'s end, or a region's base: `DATA.base <=
-/// end <= DATA.end`), returning where it ended.
-pub(crate) fn set_arena_end(end: u64) -> u64 {
-    assert!(
-        (tensix_isa::l1::DATA.base..=tensix_isa::l1::DATA.end).contains(&end),
-        "an arena end {end:#x} outside DATA"
-    );
-    ARENA_END.with(|e| e.replace(end))
+/// An address or a length in L1 that was worked out in 64 bits ([`Region`]'s, a sum of sizes), in the
+/// 32 a list entry and a register hold. One past them is [`u32::MAX`], which every check of an entry
+/// refuses, never another place in L1.
+pub const fn address(at: u64) -> u32 {
+    if at > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        // No more than `u32::MAX`, by the test above.
+        at as u32
+    }
 }
 
-std::thread_local! {
-    /// Where a product's `B` ring sits against on this thread ([`ring_end`]); zero: the arena's end.
-    static RING_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
+/// Where the data arena starts ([`tensix_isa::l1::DATA`]): an op that places its tiles by hand counts from
+/// here.
+pub(crate) const DATA_BASE: u32 = address(tensix_isa::l1::DATA.base);
 
 /// How far the second half of the arena ([`arena`]) is from the first, where a run is staged in
 /// alternating halves (pipelined): half the arena, on a slot-friendly boundary.
-pub fn half() -> u64 {
-    (arena().len() / 2) / 4096 * 4096
+pub fn half() -> u32 {
+    address((arena().len() / 2) / 4096 * 4096)
 }
 
 /// The first half of the arena ([`half`]).
@@ -80,60 +74,7 @@ pub(crate) fn half_arena() -> Region {
     Region {
         name: "first half of the data arena",
         base: tensix_isa::l1::DATA.base,
-        end: tensix_isa::l1::DATA.base + half(),
-    }
-}
-
-/// Where a product's `B` ring is placed against (`matmul::matmul_requirements_top_b`): [`arena`]'s
-/// end, or, while a capture plans into the trace arena (`tensix_isa::l1::TRACE_ARENA`), the base of its
-/// persistent region above `DATA` -- the one layout that reaches past `DATA`, so every other
-/// layout, and every choice sized from the arena, is as it is outside a capture
-/// (`docs/guide/l1-residency.md`). Whatever caches a ring's layout, or programs
-/// that name its addresses, keys them by it.
-pub fn ring_end() -> u64 {
-    match RING_END.with(|e| e.get()) {
-        0 => arena().end,
-        end => end,
-    }
-}
-
-/// Make [`ring_end`] `end` on this thread (`None`: the arena's end), in the trace arena -- above
-/// the arena's end for a capture's first ring, below a first ring for a second
-/// (`tile_op::matmul::Plan::push_prefetched_jobs`) -- returning what it was.
-pub(crate) fn set_ring_end(end: Option<u64>) -> Option<u64> {
-    if let Some(end) = end {
-        assert!(
-            (tensix_isa::l1::DATA.base..=tensix_isa::l1::TRACE_ARENA.end).contains(&end),
-            "a ring end {end:#x} outside the trace arena"
-        );
-    }
-    let was = RING_END.with(|e| e.replace(end.unwrap_or(0)));
-    (was != 0).then_some(was)
-}
-
-/// The arena and the ring end of a thread while narrowed ([`narrowed`]): dropped, they are what they
-/// were.
-#[must_use = "the arena is narrowed only while this lives"]
-pub(crate) struct Narrowed {
-    arena: u64,
-    ring: Option<Option<u64>>,
-}
-
-/// Make [`arena`] end at `end` on this thread until the guard is dropped, [`ring_end`] left alone
-/// unless it follows the arena's.
-pub(crate) fn narrowed(end: u64) -> Narrowed {
-    Narrowed {
-        arena: set_arena_end(end),
-        ring: None,
-    }
-}
-
-impl Drop for Narrowed {
-    fn drop(&mut self) {
-        set_arena_end(self.arena);
-        if let Some(ring) = self.ring {
-            set_ring_end(ring);
-        }
+        end: tensix_isa::l1::DATA.base + u64::from(half()),
     }
 }
 
@@ -143,15 +84,14 @@ impl Drop for Narrowed {
 /// The op notes the slot above its layouts: it reaches the arena's end, and needs one slot more
 /// than they do (the slot is placed from the arena's end, so an arena ending lower moves it with
 /// them).
-pub(crate) fn keeping_a_slot<R>(f: impl FnOnce(u64) -> R) -> (u64, R) {
+pub(crate) fn keeping_a_slot<R>(f: impl FnOnce(u32) -> R) -> (u32, R) {
     let end = arena().end;
-    let slot = (end - tensix_isa::dm::TILE_SLOT) & !(tensix_isa::dram::ALIGN - 1);
-    let mut kept = narrowed(slot);
-    if ring_end() > slot {
-        kept.ring = Some(set_ring_end(Some(slot)));
-    }
-    let r = f(slot);
-    drop(kept);
+    let kept = (end - tensix_isa::dm::TILE_SLOT) & !(tensix_isa::dram::ALIGN - 1);
+    let slot = address(kept);
+    let r = {
+        let _narrowed = plan_context::narrowed(kept);
+        f(slot)
+    };
     let planned = take_planned();
     note_planned(Planned {
         top: planned.top.max(end),
@@ -173,11 +113,6 @@ pub struct Planned {
     pub need: u64,
 }
 
-std::thread_local! {
-    /// What was planned in `DATA` on this thread since [`take_planned`] last ran.
-    static PLANNED: std::cell::Cell<Planned> = const { std::cell::Cell::new(Planned { top: 0, need: 0 }) };
-}
-
 /// Note that a layout reaches `top` of `DATA` and needs all of it (every [`Requirements::plan`] in
 /// `DATA` with nothing against its end, and the layouts placed by hand there): a capture keeps each op's highest
 /// in its [`crate::trace::OpRecord::l1_top`], what it needs of a unit's arena.
@@ -187,18 +122,15 @@ pub(crate) fn note_planned_top(top: u64) {
 
 /// [`note_planned_top`] for a layout that reaches `p.top` but needs only `p.need`.
 pub(crate) fn note_planned(p: Planned) {
-    PLANNED.with(|t| {
-        let q = t.get();
-        t.set(Planned {
-            top: q.top.max(p.top),
-            need: q.need.max(p.need),
-        })
+    plan_context::noted(|n| {
+        n.top = n.top.max(p.top);
+        n.need = n.need.max(p.need);
     });
 }
 
 /// What was noted since the last call, and start again from nothing.
 pub(crate) fn take_planned() -> Planned {
-    PLANNED.with(|t| t.replace(Planned::default()))
+    plan_context::noted(std::mem::take)
 }
 
 /// The highest `DATA` address noted since the last call ([`take_planned`]'s `top`), and start again.
@@ -209,16 +141,14 @@ pub(crate) fn take_planned_top() -> u64 {
 /// What was noted since [`take_planned`] last ran, kept: for a builder of two ops, whose second is
 /// submitted after the first has taken the note, to note again before it is.
 pub(crate) fn planned() -> Planned {
-    PLANNED.with(|t| t.get())
+    plan_context::noted(|n| *n)
 }
 
 /// Run `f` and say what it planned, which is not noted: the caller does, where the op runs it.
 pub(crate) fn planned_by<R>(f: impl FnOnce() -> R) -> (R, Planned) {
-    let before = take_planned();
+    let _before = plan_context::apart();
     let r = f();
-    let planned = take_planned();
-    note_planned(before);
-    (r, planned)
+    (r, planned())
 }
 
 /// Run `f` and forget what it plans: a measurement's layouts, which no op runs.
@@ -303,14 +233,14 @@ pub struct SemSpec {
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Buf {
     set: u64,
-    index: u32,
+    index: usize,
 }
 
 /// A semaphore of one set of [`Requirements`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Sem {
     set: u64,
-    index: u32,
+    index: usize,
 }
 
 fn next_id() -> u64 {
@@ -379,10 +309,11 @@ pub struct Ring {
 impl Ring {
     /// One the mover fills from GDDR for the unpacker. Its pages are aligned as GDDR's are, since a
     /// read keeps the address modulo 64 bytes.
-    pub fn input(page: u64, pages: usize) -> Ring {
+    pub fn input(page: impl Into<u64>, pages: usize) -> Ring {
         Ring {
-            page,
-            pages: pages as u32,
+            page: page.into(),
+            // More pages than any count holds are refused by the plan, as too many.
+            pages: u32::try_from(pages).unwrap_or(u32::MAX),
             align: tensix_isa::dram::ALIGN,
             producer: Endpoint::Mover,
             consumer: Endpoint::Unpack,
@@ -390,7 +321,7 @@ impl Ring {
     }
 
     /// One the packer fills for the mover to write to GDDR.
-    pub fn output(page: u64, pages: usize) -> Ring {
+    pub fn output(page: impl Into<u64>, pages: usize) -> Ring {
         Ring {
             producer: Endpoint::Pack,
             consumer: Endpoint::Mover,
@@ -407,7 +338,7 @@ pub struct Requirements {
     buffers: Vec<BufferSpec>,
     sems: Vec<SemSpec>,
     /// The buffer placed against the arena's end ([`Requirements::against_end`]).
-    at_end: Option<u32>,
+    at_end: Option<usize>,
 }
 
 impl Requirements {
@@ -444,7 +375,7 @@ impl Requirements {
         self.buffers.push(spec);
         Buf {
             set: self.id,
-            index: self.buffers.len() as u32 - 1,
+            index: self.buffers.len() - 1,
         }
     }
 
@@ -476,11 +407,6 @@ impl Requirements {
         );
     }
 
-    /// Whether a buffer is placed against the arena's end ([`Requirements::against_end`]).
-    pub fn has_end(&self) -> bool {
-        self.at_end.is_some()
-    }
-
     /// The buffer declared as `name`.
     ///
     /// # Panics
@@ -493,9 +419,9 @@ impl Requirements {
             .enumerate()
             .filter(|(_, b)| b.name == name);
         match (found.next(), found.next()) {
-            (Some((i, _)), None) => Buf {
+            (Some((index, _)), None) => Buf {
                 set: self.id,
-                index: i as u32,
+                index,
             },
             _ => panic!("not one buffer named {name:?}"),
         }
@@ -505,9 +431,9 @@ impl Requirements {
     pub fn sem(&self, name: &str) -> Sem {
         let mut found = self.sems.iter().enumerate().filter(|(_, s)| s.name == name);
         match (found.next(), found.next()) {
-            (Some((i, _)), None) => Sem {
+            (Some((index, _)), None) => Sem {
                 set: self.id,
-                index: i as u32,
+                index,
             },
             _ => panic!("not one semaphore named {name:?}"),
         }
@@ -524,7 +450,7 @@ impl Requirements {
         } = ring;
         self.buffer(BufferSpec {
             name,
-            bytes: page * pages as u64,
+            bytes: page * u64::from(pages),
             align,
             live,
             kind: Kind::Cb {
@@ -573,7 +499,7 @@ impl Requirements {
         });
         Sem {
             set: self.id,
-            index: self.sems.len() as u32 - 1,
+            index: self.sems.len() - 1,
         }
     }
 
@@ -647,8 +573,7 @@ impl Requirements {
     /// memoised by shape.
     pub fn plan(&self, arena: Region) -> Result<Plan, PlanError> {
         let (plan, need) = self.plan_unnoted(arena)?;
-        // A layout in a tile's data arena, or past it into the trace arena (a product's `B` ring in
-        // a capture, `ring_end`): noted as the op's.
+        // A layout in a tile's data arena, or past it into the trace arena: noted as the op's.
         if arena.base >= tensix_isa::l1::DATA.base && arena.end <= tensix_isa::l1::TRACE_ARENA.end {
             note_planned(Planned {
                 top: self.top(&plan.addr).unwrap_or(arena.base),
@@ -659,24 +584,24 @@ impl Requirements {
     }
 
     /// The highest byte the buffers reach at `addr`.
-    fn top(&self, addr: &[u64]) -> Option<u64> {
+    fn top(&self, addr: &[u32]) -> Option<u64> {
         self.buffers
             .iter()
             .zip(addr)
-            .map(|(b, &at)| at + b.bytes)
+            .map(|(b, &at)| u64::from(at) + b.bytes)
             .max()
     }
 
     /// The plan, and the top its buffers reach where first fit puts them all (what it needs).
     fn plan_unnoted(&self, arena: Region) -> Result<(Plan, Option<u64>), PlanError> {
         self.validate()?;
-        let mut addr: Vec<u64> = Vec::with_capacity(self.buffers.len());
+        let mut addr: Vec<u32> = Vec::with_capacity(self.buffers.len());
         for (i, b) in self.buffers.iter().enumerate() {
             let live_with: Vec<(u64, u64)> = self.buffers[..i]
                 .iter()
                 .zip(&addr)
                 .filter(|(p, _)| overlaps(&p.live, &b.live))
-                .map(|(p, &at)| (at, at + p.bytes))
+                .map(|(p, &at)| (u64::from(at), u64::from(at) + p.bytes))
                 .collect();
             let fits = |at: u64| {
                 at + b.bytes <= arena.end
@@ -690,6 +615,7 @@ impl Requirements {
             let at = candidates
                 .into_iter()
                 .find(|&at| fits(at))
+                .and_then(|at| u32::try_from(at).ok())
                 .ok_or(PlanError::DoesNotFit {
                     name: b.name,
                     bytes: b.bytes,
@@ -698,7 +624,7 @@ impl Requirements {
             addr.push(at);
         }
         let need = self.top(&addr);
-        if let Some(i) = self.at_end.map(|i| i as usize) {
+        if let Some(i) = self.at_end {
             let b = &self.buffers[i];
             // As high as it fits, below the end and above all that is live with it.
             let at = (arena.end - b.bytes) / b.align * b.align;
@@ -707,7 +633,9 @@ impl Requirements {
                 .iter()
                 .zip(&addr)
                 .enumerate()
-                .find(|&(j, (p, &pa))| j != i && overlaps(&p.live, &b.live) && pa + p.bytes > at)
+                .find(|&(j, (p, &pa))| {
+                    j != i && overlaps(&p.live, &b.live) && u64::from(pa) + p.bytes > at
+                })
                 .map(|(_, x)| x)
             {
                 return Err(PlanError::Invalid(format!(
@@ -715,7 +643,8 @@ impl Requirements {
                     b.name, p.name
                 )));
             }
-            addr[i] = at.max(addr[i]);
+            // `at` lies in the arena, where first fit placed it in 32 bits.
+            addr[i] = address(at).max(addr[i]);
         }
         let mut sems: Vec<u32> = Vec::with_capacity(self.sems.len());
         for (i, s) in self.sems.iter().enumerate() {
@@ -734,7 +663,7 @@ impl Requirements {
         }
         let mut init: Vec<SemaphoreInit> = Vec::new();
         for (s, &n) in self.sems.iter().zip(&sems) {
-            if !init.iter().any(|(sem, ..)| sem.index() as u32 == n) {
+            if !init.iter().any(|(sem, ..)| u32::from(sem.index()) == n) {
                 let sem = Semaphore::new(n as u8).expect("one of eight");
                 init.push((sem, s.initial, tensix_isa::sync::MAX_VALUE));
             }
@@ -763,7 +692,7 @@ fn overlaps(a: &Range<u32>, b: &Range<u32>) -> bool {
 #[derive(Clone, Debug)]
 pub struct Plan {
     set: u64,
-    addr: Vec<u64>,
+    addr: Vec<u32>,
     sems: Vec<Semaphore>,
     init: Vec<SemaphoreInit>,
 }
@@ -775,12 +704,12 @@ impl Plan {
     ///
     /// If `b` is not a handle of the requirements this plan was made from --
     /// a programming error, and the one the handles exist to catch.
-    pub fn addr(&self, b: Buf) -> u64 {
+    pub fn addr(&self, b: Buf) -> u32 {
         assert_eq!(
             b.set, self.set,
             "a buffer handle used against another kernel's plan"
         );
-        self.addr[b.index as usize]
+        self.addr[b.index]
     }
 
     /// The semaphore `s` was given.
@@ -789,7 +718,7 @@ impl Plan {
             s.set, self.set,
             "a semaphore handle used against another kernel's plan"
         );
-        self.sems[s.index as usize]
+        self.sems[s.index]
     }
 
     /// Every semaphore the plan uses, once, with the value a concurrent run's
@@ -806,17 +735,17 @@ impl Plan {
 pub struct Placed {
     req: std::sync::Arc<Requirements>,
     plan: Plan,
-    by: u64,
+    by: u32,
 }
 
 impl Placed {
-    pub fn new(req: std::sync::Arc<Requirements>, plan: Plan, by: u64) -> Self {
+    pub fn new(req: std::sync::Arc<Requirements>, plan: Plan, by: u32) -> Self {
         assert_eq!(plan.set, req.id, "a plan of other requirements");
         Placed { req, plan, by }
     }
 
     /// The L1 address of the buffer declared as `name`.
-    pub fn addr(&self, name: &str) -> u64 {
+    pub fn addr(&self, name: &str) -> u32 {
         self.plan.addr(self.req.buf(name)) + self.by
     }
 
@@ -840,6 +769,7 @@ pub fn check(req: &Requirements, plan: &Plan, arena: Region) -> Result<(), Strin
         return Err("the plan is not of these requirements".into());
     }
     for (i, (b, &at)) in req.buffers.iter().zip(&plan.addr).enumerate() {
+        let at = u64::from(at);
         if at % b.align != 0 {
             return Err(format!("{} at {at:#x} is not {}-aligned", b.name, b.align));
         }
@@ -850,6 +780,7 @@ pub fn check(req: &Requirements, plan: &Plan, arena: Region) -> Result<(), Strin
             ));
         }
         for (c, &cat) in req.buffers[..i].iter().zip(&plan.addr) {
+            let cat = u64::from(cat);
             if overlaps(&b.live, &c.live) && at < cat + c.bytes && cat < at + b.bytes {
                 return Err(format!(
                     "{} and {} are live together and overlap at {at:#x}/{cat:#x}",
@@ -890,8 +821,9 @@ mod tests {
         let a = r.scratch("a", 3 * SLOT, 64, 0..1);
         let b = r.scratch("b", 2 * SLOT, SLOT, 0..1);
         let p = r.plan(DATA).unwrap();
-        assert_eq!(p.addr(a), DATA.base);
-        assert_eq!(p.addr(b), (DATA.base + 3 * SLOT).next_multiple_of(SLOT));
+        assert_eq!(p.addr(a), DATA_BASE);
+        let past_a = (DATA.base + 3 * SLOT).next_multiple_of(SLOT);
+        assert_eq!(u64::from(p.addr(b)), past_a);
         check(&r, &p, DATA).unwrap();
     }
 
@@ -922,7 +854,7 @@ mod tests {
         let ring = Ring {
             producer: Endpoint::Pack,
             consumer: Endpoint::Pack,
-            ..Ring::input(64, 2)
+            ..Ring::input(64u64, 2)
         };
         r.cb("loop", ring, 0..1);
         assert!(matches!(r.plan(DATA), Err(PlanError::Invalid(_))));
@@ -942,7 +874,7 @@ mod tests {
     #[test]
     fn too_many_circular_buffer_pages_is_its_own_error() {
         let mut r = Requirements::new(1);
-        r.cb("wide", Ring::input(64, MAX_CB_PAGES as usize + 1), 0..1);
+        r.cb("wide", Ring::input(64u64, MAX_CB_PAGES as usize + 1), 0..1);
         match r.plan(DATA) {
             Err(PlanError::TooManyPages { name, pages, max }) => {
                 assert_eq!((name, pages, max), ("wide", MAX_CB_PAGES + 1, MAX_CB_PAGES));
@@ -950,7 +882,7 @@ mod tests {
             other => panic!("expected TooManyPages, got {:?}", other.err()),
         }
         let mut r = Requirements::new(1);
-        r.cb("wide", Ring::input(64, MAX_CB_PAGES as usize), 0..1);
+        r.cb("wide", Ring::input(64u64, MAX_CB_PAGES as usize), 0..1);
         assert!(
             matches!(
                 r.plan(DATA),
@@ -991,7 +923,7 @@ mod tests {
         assert!(init.contains(&(p.semaphore(b), 1, tensix_isa::sync::MAX_VALUE)));
         check(&r, &p, DATA).unwrap();
         // And the checker refuses a plan that shares them anyway.
-        let mut bad = p.clone();
+        let mut bad = p;
         bad.sems[1] = bad.sems[0];
         assert!(check(&r, &bad, DATA).unwrap_err().contains("start at"));
     }
@@ -1026,8 +958,8 @@ mod tests {
             let stages = 1 + next(4) as u32;
             let mut r = Requirements::new(stages);
             for _ in 0..1 + next(8) {
-                let s = next(stages as u64) as u32;
-                let e = s + 1 + next((stages - s) as u64) as u32;
+                let s = next(u64::from(stages)) as u32;
+                let e = s + 1 + next(u64::from(stages - s)) as u32;
                 let align = [16, 64, SLOT][next(3) as usize];
                 if next(2) == 0 {
                     r.scratch("s", align * (1 + next(20)), align, s..e);
@@ -1044,7 +976,7 @@ mod tests {
                 }
             }
             for _ in 0..next(6) {
-                let s = next(stages as u64) as u32;
+                let s = next(u64::from(stages)) as u32;
                 r.semaphore("m", next(3) as u8, s..s + 1);
             }
             r
@@ -1073,19 +1005,20 @@ mod tests {
         take_planned();
         let p = r.plan(DATA).unwrap();
         let planned = take_planned();
-        assert_eq!(p.addr(a), DATA.base);
-        assert_eq!(p.addr(b), (DATA.end - 2 * SLOT) / 64 * 64);
+        assert_eq!(p.addr(a), DATA_BASE);
+        let last = address((DATA.end - 2 * SLOT) / 64 * 64);
+        assert_eq!(p.addr(b), last);
         assert_eq!(
             p.addr(out),
-            DATA.base + 5 * SLOT,
+            address(DATA.base + 5 * SLOT),
             "first fit, as if b lay low"
         );
-        assert_eq!(planned.top, p.addr(b) + 2 * SLOT);
+        assert_eq!(planned.top, u64::from(last) + 2 * SLOT);
         assert_eq!(planned.need, DATA.base + 6 * SLOT);
         check(&r, &p, DATA).unwrap();
         // Read back by name.
         let placed = Placed::new(std::sync::Arc::new(r.clone()), p, 0x100);
-        assert_eq!(placed.addr("b"), (DATA.end - 2 * SLOT) / 64 * 64 + 0x100);
+        assert_eq!(placed.addr("b"), last + 0x100);
         // Something live above it.
         let mut r = Requirements::new(1);
         let b = r.scratch("b", SLOT, 64, 0..1);
@@ -1107,7 +1040,7 @@ mod tests {
         p.addr[1] = p.addr[0];
         assert!(check(&r, &p, DATA).unwrap_err().contains("overlap"));
         let mut q = r.plan(DATA).unwrap();
-        q.addr[1] = DATA.end - 0x80;
+        q.addr[1] = address(DATA.end - 0x80);
         assert!(check(&r, &q, DATA).is_err());
     }
 }

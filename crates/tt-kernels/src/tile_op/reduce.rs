@@ -140,7 +140,9 @@ impl Microkernel for Reduce {
     fn code(&self, at: &At<'_>, l1: &Placed) -> Result<RunCode> {
         match *at {
             At::Run { len, half, .. } => self.run(len, half, l1),
-            At::Item { prior, count, last } if self.chunked => self.chunk(prior, count, last, l1),
+            At::Item { prior, count, last } if self.chunked => {
+                Ok(self.chunk(prior, count, last, l1))
+            }
             _ => Err(at.refused()),
         }
     }
@@ -148,9 +150,16 @@ impl Microkernel for Reduce {
 
 impl Reduce {
     fn run(&self, len: usize, half: Option<u8>, l1: &Placed) -> Result<RunCode> {
-        let (layout, programs) = tensor::reduce_programs(
-            self.op, self.axis, len, self.per, self.valid, half, self.then, l1,
-        )?;
+        let run = tensor::ReduceRun {
+            op: self.op,
+            axis: self.axis,
+            len,
+            per: self.per,
+            valid: self.valid,
+            half,
+            then: (self.then).map(|(kind, by)| (kind, f32::from_bits(by).into())),
+        };
+        let (layout, programs) = run.programs(l1)?;
         Ok(RunCode {
             operands: [Some(layout.in_at), None, None],
             prior: None,
@@ -158,17 +167,17 @@ impl Reduce {
             stride: 0,
             resident: None,
             mop: [None; 3],
-            init: layout.init.clone(),
+            init: layout.init,
             programs,
         })
     }
 
-    fn chunk(&self, prior: bool, count: usize, last: bool, l1: &Placed) -> Result<RunCode> {
+    fn chunk(&self, prior: bool, count: usize, last: bool, l1: &Placed) -> RunCode {
         let c = &ChunkLayout::placed(1, l1);
         let valid = if last { self.valid } else { 32 };
         let programs = tensor::chunk_programs(
             c,
-            tensor::Chunk {
+            crate::sfpu::reduce::Chunk {
                 op: self.op,
                 axis: self.axis,
                 prior,
@@ -177,7 +186,7 @@ impl Reduce {
                 last,
             },
         );
-        Ok(RunCode {
+        RunCode {
             operands: [Some(c.layout.in_at), None, None],
             prior: Some(c.prior_at),
             out: c.layout.out_at,
@@ -186,6 +195,6 @@ impl Reduce {
             mop: [None; 3],
             init: c.layout.init.clone(),
             programs,
-        })
+        }
     }
 }

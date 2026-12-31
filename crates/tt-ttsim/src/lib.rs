@@ -42,14 +42,6 @@ use tt_ttsim_sys::{Lib, LoadError};
 /// re-init path, so a second open would be a fatal error inside the library.
 static OPENED: AtomicBool = AtomicBool::new(false);
 
-/// Holds the loaded library for the life of the process.
-///
-/// Leaked deliberately rather than stored in a `OnceLock<Lib>`: the DMA callbacks
-/// below are plain `extern "C"` functions that may run at any point after `init`,
-/// and a `'static` reference is the simplest way to guarantee the library outlives
-/// them. There is exactly one per process, so this leaks a fixed, bounded amount.
-static mut LIB: Option<&'static Lib> = None;
-
 /// The environment variable that overrides which `libttsim*.so` is loaded.
 pub const LIB_PATH_ENV: &str = "TT_TTSIM_LIB";
 
@@ -62,18 +54,36 @@ pub const LIB_PATH_ENV_X2: &str = "TT_TTSIM_LIB_X2";
 /// Overrides [`x4_lib_path`], as [`LIB_PATH_ENV_X2`] does for the dual-chip build.
 pub const LIB_PATH_ENV_X4: &str = "TT_TTSIM_LIB_X4";
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum OpenError {
     /// [`Simulator::open`] was already called in this process.
+    #[error(
+        "libttsim was already initialized in this process; it is a singleton \
+         with no re-init path. Use fork_scope() to isolate test cases."
+    )]
     AlreadyOpen,
     /// The `.so` could not be found on disk.
+    #[error(
+        "libttsim not found at {}. Run `cargo xtask fetch-ttsim`, or set {LIB_PATH_ENV}.",
+        .0.display()
+    )]
     NotFound(PathBuf),
     /// The `.so` could not be loaded or was missing an entry point.
-    Load(LoadError),
+    #[error("{0}")]
+    Load(#[from] LoadError),
     /// The simulator came up, but did not report a Blackhole.
+    #[error(
+        "simulator reported {vendor:#06x}:{device:#06x}, not Blackhole. \
+         Is this libttsim_wh.so rather than libttsim_bh.so?"
+    )]
     NotBlackhole { vendor: u16, device: u16 },
     /// A BAR base in configuration space did not match the address the library
     /// actually decodes. See [`chip_bar_base`].
+    #[error(
+        "chip {}'s {bar:?} base is {found:#x} in config space but this build \
+         expects {expected:#x}; libttsim's hardcoded BAR map has changed",
+        .chip.0
+    )]
     BarMismatch {
         chip: ChipId,
         bar: tt_device::Bar,
@@ -81,66 +91,23 @@ pub enum OpenError {
         found: u64,
     },
     /// Not even chip 0 answered configuration space.
+    #[error(
+        "no chip answered configuration space at bdf 0; the library loaded \
+         but presents no PCIe endpoint"
+    )]
     NoChips,
     /// A chip was present above an absent slot. Every build libttsim ships
     /// numbers its chips contiguously from zero, and [`ChipId`] is used both as
     /// the bdf device field and as the stride multiplier, so an ordinal that is
     /// not an index would put every access in the wrong 64 GiB window.
+    #[error(
+        "chip {} is absent but chip {} is present. This build numbers its \
+         chips contiguously from zero, so a gap means the bdf-to-chip \
+         mapping in this crate no longer matches the library's.",
+        .gap.0,
+        .present_above.0
+    )]
     SparseTopology { gap: ChipId, present_above: ChipId },
-}
-
-impl std::fmt::Display for OpenError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            OpenError::AlreadyOpen => write!(
-                f,
-                "libttsim was already initialized in this process; it is a singleton \
-                 with no re-init path. Use fork_scope() to isolate test cases."
-            ),
-            OpenError::NotFound(p) => write!(
-                f,
-                "libttsim not found at {}. Run `cargo xtask fetch-ttsim`, or set {LIB_PATH_ENV}.",
-                p.display()
-            ),
-            OpenError::Load(e) => write!(f, "{e}"),
-            OpenError::NotBlackhole { vendor, device } => write!(
-                f,
-                "simulator reported {vendor:#06x}:{device:#06x}, not Blackhole. \
-                 Is this libttsim_wh.so rather than libttsim_bh.so?"
-            ),
-            OpenError::NoChips => write!(
-                f,
-                "no chip answered configuration space at bdf 0; the library loaded \
-                 but presents no PCIe endpoint"
-            ),
-            OpenError::SparseTopology { gap, present_above } => write!(
-                f,
-                "chip {} is absent but chip {} is present. This build numbers its \
-                 chips contiguously from zero, so a gap means the bdf-to-chip \
-                 mapping in this crate no longer matches the library's.",
-                gap.0, present_above.0
-            ),
-            OpenError::BarMismatch {
-                chip,
-                bar,
-                expected,
-                found,
-            } => write!(
-                f,
-                "chip {}'s {bar:?} base is {found:#x} in config space but this build \
-                 expects {expected:#x}; libttsim's hardcoded BAR map has changed",
-                chip.0
-            ),
-        }
-    }
-}
-
-impl std::error::Error for OpenError {}
-
-impl From<LoadError> for OpenError {
-    fn from(e: LoadError) -> Self {
-        OpenError::Load(e)
-    }
 }
 
 /// A running simulator.
@@ -184,13 +151,12 @@ impl Simulator {
             return Err(OpenError::NotFound(path.to_path_buf()));
         }
 
+        // Leaked, one a process: dropping it would unload the library, whose state is
+        // global and which cannot be initialized again. Every transport borrows it.
+        //
         // SAFETY: the path names a libttsim.so, which we are about to verify by
         // resolving all ten entry points and reading a known device ID from it.
         let lib: &'static Lib = Box::leak(Box::new(unsafe { Lib::load(path) }?));
-
-        // SAFETY: single-threaded, and this is the one point in the process where
-        // LIB is written — before `init`, and therefore before any callback can run.
-        unsafe { LIB = Some(lib) };
 
         // Callbacks must be installed *before* init; the library rejects them
         // afterwards. Install them even though the baseline performs no DMA:
@@ -261,10 +227,11 @@ impl Simulator {
                 let lo = unsafe {
                     (self.lib.pci_config_rd32)(chip_bdf(chip), bar.config_offset() as u32)
                 };
+                // SAFETY: as above: each of these BARs is 64 bits wide, and its high half is decoded too.
                 let hi = unsafe {
                     (self.lib.pci_config_rd32)(chip_bdf(chip), bar.config_offset_hi() as u32)
                 };
-                let found = ((hi as u64) << 32) | ((lo & !0xF) as u64);
+                let found = (u64::from(hi) << 32) | u64::from(lo & !0xF);
                 let expected = chip_bar_base(chip, bar);
                 if found != expected {
                     return Err(OpenError::BarMismatch {
@@ -430,9 +397,9 @@ fn workspace_root() -> PathBuf {
 /// generic fatal error. The baseline performs no DMA; reaching here means the
 /// device tried to touch host memory, which is a bug in the code that programmed it.
 unsafe extern "C" fn dma_read_unexpected(paddr: u64, dst: *mut core::ffi::c_void, size: u32) {
-    let done = host::with_region(paddr, size as u64, |bytes| {
+    let done = host::with_region(paddr, u64::from(size), |bytes| {
         // SAFETY: libttsim hands a buffer of `size` bytes to fill.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, size as usize) }
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast::<u8>(), size as usize) }
     });
     if done.is_none() {
         fatal_unexpected_dma("read", paddr, size)
@@ -440,10 +407,10 @@ unsafe extern "C" fn dma_read_unexpected(paddr: u64, dst: *mut core::ffi::c_void
 }
 
 unsafe extern "C" fn dma_write_unexpected(paddr: u64, src: *const core::ffi::c_void, size: u32) {
-    let done = host::with_region(paddr, size as u64, |bytes| {
+    let done = host::with_region(paddr, u64::from(size), |bytes| {
         // SAFETY: libttsim hands `size` bytes to take.
         unsafe {
-            std::ptr::copy_nonoverlapping(src as *const u8, bytes.as_mut_ptr(), size as usize)
+            std::ptr::copy_nonoverlapping(src.cast::<u8>(), bytes.as_mut_ptr(), size as usize);
         }
     });
     if done.is_none() {
@@ -465,12 +432,19 @@ pub mod host {
 
     /// Run `f` on the bytes `[paddr, paddr + len)` of the region holding them.
     pub(crate) fn with_region(paddr: u64, len: u64, f: impl FnOnce(&mut [u8])) -> Option<()> {
-        let regions = REGIONS.lock().unwrap_or_else(|p| p.into_inner());
+        let regions = REGIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (base, bytes) = regions.iter().find(|(base, b)| {
-            let n = b.lock().unwrap_or_else(|p| p.into_inner()).len() as u64;
+            let n = b
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len() as u64;
             paddr >= *base && paddr + len <= base + n
         })?;
-        let mut b = bytes.lock().unwrap_or_else(|p| p.into_inner());
+        let mut b = bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let at = (paddr - base) as usize;
         f(&mut b[at..at + len as usize]);
         Some(())
@@ -485,13 +459,15 @@ pub mod host {
     impl SimHostMemory {
         pub fn new(len: usize) -> Self {
             let len = len.max(1).next_multiple_of(4096);
-            let mut next = NEXT.lock().unwrap_or_else(|p| p.into_inner());
+            let mut next = NEXT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let base = *next;
             *next += (len as u64).next_multiple_of(1 << 30);
             let bytes = Arc::new(Mutex::new(vec![0u8; len]));
             REGIONS
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push((base, bytes.clone()));
             SimHostMemory { base, bytes }
         }
@@ -502,10 +478,16 @@ pub mod host {
             self.base
         }
         fn len(&self) -> usize {
-            self.bytes.lock().unwrap_or_else(|p| p.into_inner()).len()
+            self.bytes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len()
         }
         unsafe fn with_bytes(&mut self, range: Range<usize>, f: &mut dyn FnMut(&mut [u8])) {
-            f(&mut self.bytes.lock().unwrap_or_else(|p| p.into_inner())[range])
+            f(&mut self
+                .bytes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)[range]);
         }
     }
 
@@ -513,7 +495,7 @@ pub mod host {
         fn drop(&mut self) {
             REGIONS
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|(base, _)| *base != self.base);
         }
     }

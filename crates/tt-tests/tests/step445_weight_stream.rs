@@ -17,7 +17,7 @@
 use tensix_isa::dm::{credit_word, CREDIT_WORDS};
 use tensix_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
-use tt_kernels::matmul::weight_stream::{self, Feed, Shape};
+use tt_kernels::matmul::weight_stream::{self, Feed, Shape, Streamed};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem};
@@ -85,7 +85,7 @@ fn zeroed<T: tt_device::Transport>(s: &mut Session<T>) {
     for t in tiles {
         for i in 0..CREDIT_WORDS {
             assert_eq!(
-                d.read32(&w, t, credit_word(i) as u64).unwrap(),
+                d.read32(&w, t, u64::from(credit_word(i))).unwrap(),
                 0,
                 "{t:?} word {i}"
             );
@@ -198,19 +198,18 @@ fn check<T: tt_device::Transport>(
     what: &str,
 ) {
     let want = s
-        .matmul_dram_as(
-            a,
-            false,
-            b,
-            false,
-            SrcRoute::Tf32FromFp32,
-            fidelity,
-            BUDGET * 40,
-            out,
-        )
+        .matmul_dram_as(a, b, (SrcRoute::Tf32FromFp32, fidelity), BUDGET * 40, out)
         .unwrap();
     let got = runs_again(s, what, |s| {
-        s.matmul_weight_stream(a, b, shape, fidelity, out, feed, BUDGET * 40)
+        let product = Streamed {
+            a,
+            b,
+            shape,
+            feed,
+            fidelity,
+            out,
+        };
+        s.matmul_weight_stream(product, BUDGET * 40)
             .unwrap_or_else(|e| panic!("{what} {tiles:?} {shape:?} {feed:?}: {e}"))
     });
     let [w, g] = [&want, &got].map(|t| match out {
@@ -309,9 +308,15 @@ fn a_misrouted_chunk_changes_the_product() {
         let b = s.upload(&b, k * 32, n * 32).unwrap();
         let mut run = |misroute: bool| {
             weight_stream::probe_misroute(misroute);
-            let c = s
-                .matmul_weight_stream(&a, &b, shape, Fidelity::HiFi2, Elem::F32, feed, BUDGET * 40)
-                .unwrap();
+            let product = Streamed {
+                a: &a,
+                b: &b,
+                shape,
+                feed,
+                fidelity: Fidelity::HiFi2,
+                out: Elem::F32,
+            };
+            let c = s.matmul_weight_stream(product, BUDGET * 40).unwrap();
             weight_stream::probe_misroute(false);
             let v = s.download(&c).unwrap();
             s.free(c).unwrap();
@@ -370,11 +375,8 @@ fn captured(cases: &[([usize; 3], Elem, TileFormat)]) {
                 let c = s
                     .matmul_dram_as(
                         &a,
-                        false,
                         &b,
-                        false,
-                        SrcRoute::Tf32FromFp32,
-                        Fidelity::HiFi2,
+                        (SrcRoute::Tf32FromFp32, Fidelity::HiFi2),
                         BUDGET,
                         out,
                     )
@@ -457,11 +459,8 @@ fn a_bfp8_result_is_the_f32_products_values_packed() {
                 let c = s
                     .matmul_dram_as(
                         &a,
-                        false,
                         &b,
-                        false,
-                        SrcRoute::Tf32FromFp32,
-                        Fidelity::HiFi2,
+                        (SrcRoute::Tf32FromFp32, Fidelity::HiFi2),
                         BUDGET,
                         out,
                     )
@@ -543,19 +542,10 @@ fn streams_among_ops_without_barriers_between_them_replay_bit_for_bit() {
             s.begin_trace().unwrap();
             let product = |s: &mut Session<_>, b: &DramTensor| {
                 let route = SrcRoute::Tf32FromFp32;
-                s.matmul_dram_as(
-                    &a,
-                    false,
-                    b,
-                    false,
-                    route,
-                    Fidelity::HiFi2,
-                    BUDGET,
-                    Elem::F32,
-                )
-                .unwrap()
+                s.matmul_dram_as(&a, b, (route, Fidelity::HiFi2), BUDGET, Elem::F32)
+                    .unwrap()
             };
-            let op = |s: &mut Session<_>, kind: u32| {
+            let op = |s: &mut Session<_>, kind: tt_kernels::sfpu::SfpuOp| {
                 let op = Eltwise {
                     scalar2: 0.0,
                     kind,
@@ -654,16 +644,16 @@ fn a_stream_with_work_left_out_still_ends() {
             let (a, b) = operands(s, tiles, TileFormat::BFP8);
             let mut run = |feed: Feed, p: Probe| {
                 weight_stream::probe(p);
+                let product = Streamed {
+                    a: &a,
+                    b: &b,
+                    shape,
+                    feed,
+                    fidelity: Fidelity::HiFi2,
+                    out: Elem::F32,
+                };
                 let c = s
-                    .matmul_weight_stream(
-                        &a,
-                        &b,
-                        shape,
-                        Fidelity::HiFi2,
-                        Elem::F32,
-                        feed,
-                        BUDGET * 40,
-                    )
+                    .matmul_weight_stream(product, BUDGET * 40)
                     .unwrap_or_else(|e| panic!("{tiles:?} {shape:?} {feed:?} {p:?}: {e}"));
                 let v = s.download(&c).unwrap();
                 s.free(c).unwrap();

@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use tensix_isa::dm::{op, record};
+use tensix_isa::dm::{record, words};
+
+use crate::job::records;
 
 use super::delivery::rectangles;
 use super::from_capture::plain;
@@ -10,6 +12,33 @@ use super::index::Index;
 use super::verify::CheckedAllocs;
 use super::{Graph, Place, Plan, UNICAST_READERS};
 
+/// A plan applied to a capture of the same graph (`docs/guide/l1-residency.md`):
+/// what the planned capture's ops' lists become, op by op, so its resident tensors move between
+/// units' L1 and never through GDDR.
+///
+/// The planned capture allocates the same tensors in the same order as the plan pass, so a
+/// tensor is known by its place in the capture's allocations. Each resident tensor `t` holds, on
+/// every unit that reads it, the tiles that unit reads (over all its readers), in tile order,
+/// from `region_base + offset(t)`, a slot each. So:
+/// - a whole move that **reads** a resident tensor on unit `u` (a plain `READ`, or one a
+///   `READ_RUN` without flags expands to) becomes a read of `u`'s own region over the NoC
+///   (`op::READ_L1` of its own tile);
+/// - a whole move that **writes** one (a plain `WRITE`, or one a `WRITE_RUN` expands to) becomes,
+///   for each address the tile has on the units that read it, an `op::WRITE_L1` to the writing
+///   unit itself and one `op::WRITE_L1_MCAST` a rectangle of the others (a single tile, a
+///   `WRITE_L1`).
+///
+/// A dropped tensor's writes ([`Plan::dropped`]) go nowhere: removed from the list.
+///
+/// A held tensor ([`Plan::held`], [`Rows::Held`]) is held by its holders alone, each holding the
+/// tiles its readers read: a read becomes an `op::READ_L1` of the reader's holder's region, and a
+/// write one `op::WRITE_L1` to each holder of the tile, no multicast. Reads of consecutive slots from
+/// one tile into consecutive slots are one `READ_L1`, up to a request.
+///
+/// A record that touches a resident tensor is rewritten whole, so all its moves must; anything
+/// else is a planned capture that is not its plan's, refused by name.
+///
+/// [`Rows::Held`]: super::Rows::Held
 #[derive(Debug)]
 pub struct Applied {
     pub graph: Graph,
@@ -118,7 +147,7 @@ impl Applied {
         *self
             .checked_allocs
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = CheckedAllocs::default();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = CheckedAllocs::default();
     }
 
     /// Whether tensor `t` is resident.
@@ -161,13 +190,9 @@ impl Applied {
         entries: &[[u32; 8]],
     ) -> Result<Vec<[u32; 8]>, String> {
         let mut out = Vec::with_capacity(entries.len());
-        let mut i = 0;
-        while i < entries.len() {
-            let head = entries[i];
-            let n = record::len(head[0]).max(1);
-            let chunk = &entries[i..(i + n).min(entries.len())];
-            i += n;
-            if !(record::is_record(head[0]) || matches!(head[0], op::READ | op::WRITE)) {
+        for chunk in records(entries) {
+            let head = chunk[0];
+            if !record::is_record(head[0]) && !plain(None, head) {
                 out.extend_from_slice(chunk);
                 continue;
             }
@@ -175,24 +200,22 @@ impl Applied {
             let mut other = false;
             let ok = if record::is_record(head[0]) {
                 record::expand(chunk, |w| {
-                    match w[0] {
-                        op::READ | op::WRITE | op::READ_TRANSPOSED | op::READ_BROADCAST_COL => {
-                            moves.push(w)
-                        }
-                        _ => other = true,
+                    match words::Move::of(&w) {
+                        Some(m) => moves.push(m),
+                        None => other = true,
                     }
                     Ok(())
                 })
                 .is_ok()
             } else {
-                moves.push(head);
+                moves.extend(words::Move::of(&head));
                 true
             };
             let located: Vec<Option<(usize, u32, u64)>> = moves
                 .iter()
-                .map(|w| {
+                .map(|m| {
                     index
-                        .locate(w[1], w[3])
+                        .locate(m.channel, m.offset)
                         .filter(|&(t, ..)| self.resident(t) || self.dropped(t))
                 })
                 .collect();
@@ -208,18 +231,18 @@ impl Applied {
                     head[0]
                 ));
             }
-            for (w, at) in moves.iter().zip(located) {
+            for (m, at) in moves.iter().zip(located) {
                 let (t, tile, byte) = at.expect("checked");
-                let len = w[5];
+                let (from, len) = (m.l1, m.len);
                 if self.dropped(t) {
-                    if w[0] != op::WRITE {
+                    if !m.op.writes() {
                         return Err(format!(
                             "op {k} on unit {u} reads tensor {t}, whose writes are dropped"
                         ));
                     }
                     continue;
                 }
-                if w[0] == op::READ {
+                if m.op == words::MoveOp::Read {
                     // A held tensor is read from the reader's holder; any other from its own copy.
                     let src = match self.plan.held.get(&t) {
                         Some(h) => *h.of.get(&u).ok_or_else(|| {
@@ -227,19 +250,23 @@ impl Applied {
                         })?,
                         None => u,
                     };
-                    let from = self
+                    let held = crate::l1::address(self
                         .address(t, src, tile)
                         .ok_or_else(|| format!("op {k}: unit {u} reads tile {tile} of tensor {t}, which the plan has unit {src} not hold"))?
-                        + byte;
+                        + byte);
                     let (x, y) = self.coords[src];
                     let mut done = 0;
                     while done < len {
-                        let n = (len - done).min(tensix_isa::noc::niu::MAX_REQUEST_BYTES);
-                        push_read(
-                            &mut out,
-                            [x as u32, y as u32, from as u32 + done, w[4] + done, n],
-                        );
-                        done += n;
+                        let len = (len - done).min(tensix_isa::noc::niu::MAX_REQUEST_BYTES);
+                        let read = words::L1Read {
+                            x: u32::from(x),
+                            y: u32::from(y),
+                            from: held + done,
+                            to: m.l1 + done,
+                            len,
+                        };
+                        push_read(&mut out, read);
+                        done += len;
                     }
                 } else if let Some(h) = self.plan.held.get(&t) {
                     let before = out.len();
@@ -248,8 +275,17 @@ impl Applied {
                             continue;
                         };
                         let (x, y) = self.coords[v];
-                        let to = (at + byte) as u32;
-                        out.push([op::WRITE_L1, x as u32, y as u32, to, w[4], len, 0, 0]);
+                        let to = crate::l1::address(at + byte);
+                        out.push(
+                            words::L1Write {
+                                x: u32::from(x),
+                                y: u32::from(y),
+                                to,
+                                from,
+                                len,
+                            }
+                            .encode(),
+                        );
                     }
                     if out.len() == before {
                         return Err(format!(
@@ -258,11 +294,20 @@ impl Applied {
                     }
                 } else {
                     for (at, units) in self.holders(t, tile) {
-                        let to = (at + byte) as u32;
+                        let to = crate::l1::address(at + byte);
                         let me = units.contains(&u).then_some(u);
                         if me.is_some() {
                             let (x, y) = self.coords[u];
-                            out.push([op::WRITE_L1, x as u32, y as u32, to, w[4], len, 0, 0]);
+                            out.push(
+                                words::L1Write {
+                                    x: u32::from(x),
+                                    y: u32::from(y),
+                                    to,
+                                    from,
+                                    len,
+                                }
+                                .encode(),
+                            );
                         }
                         let others: Vec<(u8, u8)> = units
                             .iter()
@@ -279,18 +324,23 @@ impl Applied {
                         };
                         for (s, e) in rects {
                             out.push(if s == e {
-                                [op::WRITE_L1, s.0 as u32, s.1 as u32, to, w[4], len, 0, 0]
-                            } else {
-                                [
-                                    op::WRITE_L1_MCAST,
-                                    tensix_isa::dm::mcast_corners(s, e),
-                                    0,
+                                words::L1Write {
+                                    x: u32::from(s.0),
+                                    y: u32::from(s.1),
                                     to,
-                                    w[4],
+                                    from,
                                     len,
-                                    0,
-                                    0,
-                                ]
+                                }
+                                .encode()
+                            } else {
+                                words::L1Multicast {
+                                    corners: words::Corners { start: s, end: e },
+                                    to,
+                                    from,
+                                    len,
+                                    run: 0,
+                                }
+                                .encode()
                             });
                         }
                     }
@@ -301,19 +351,20 @@ impl Applied {
     }
 }
 
-/// Push `READ_L1` `[x, y, from, to, len]` onto `out`, or lengthen the `READ_L1` before it if this
-/// one continues it: the same tile, the next bytes on both sides, within one request.
-fn push_read(out: &mut Vec<[u32; 8]>, [x, y, from, to, len]: [u32; 5]) {
+/// Push `read` onto `out`, or lengthen the one before it if this one continues it: the same tile, the next bytes on both sides, within one request.
+fn push_read(out: &mut Vec<[u32; 8]>, read: words::L1Read) {
     if let Some(last) = out.last_mut() {
-        if last[0] == op::READ_L1
-            && (last[1], last[2]) == (x, y)
-            && last[3] + last[5] == from
-            && last[4] + last[5] == to
-            && last[5] + len <= tensix_isa::noc::niu::MAX_REQUEST_BYTES
-        {
-            last[5] += len;
-            return;
+        if let Some(mut l) = words::L1Read::of(last) {
+            if (l.x, l.y) == (read.x, read.y)
+                && l.from + l.len == read.from
+                && l.to + l.len == read.to
+                && l.len + read.len <= tensix_isa::noc::niu::MAX_REQUEST_BYTES
+            {
+                l.len += read.len;
+                *last = l.encode();
+                return;
+            }
         }
     }
-    out.push([op::READ_L1, x, y, from, to, len, 0, 0]);
+    out.push(read.encode());
 }

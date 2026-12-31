@@ -3,7 +3,7 @@
 //! from GDDR and credits its readers; each reader copies it from the holder's L1 (`op::READ_L1`)
 //! into the slots its own read would fill, credits the holder free, and reads only `B`. With `B`
 //! shared too, the units that take the same columns share `B`'s strips the same way
-//! (`record::GATHER_B_RESIDENT`), and a unit that copies both reads nothing from GDDR.
+//! (`record::GatherFlags::B_RESIDENT`), and a unit that copies both reads nothing from GDDR.
 //!
 //! The claims:
 //! - **A shared product is the unshared one bit for bit**, ragged in every dimension, either
@@ -143,7 +143,9 @@ fn credit_words<T: tt_device::Transport>(s: &mut Session<T>) -> Vec<[u32; CREDIT
     let w = d.alloc_window(WindowKind::TwoMib).unwrap();
     let words = tiles
         .iter()
-        .map(|&t| std::array::from_fn(|i| d.read32(&w, t, credit_word(i as u32) as u64).unwrap()))
+        .map(|&t| {
+            std::array::from_fn(|i| d.read32(&w, t, u64::from(credit_word(i as u32))).unwrap())
+        })
         .collect();
     d.free_window(w);
     words
@@ -449,22 +451,22 @@ fn replays(reuse_: Reuse) {
 /// The negative control: copies that read 16 bytes past their strip change the product.
 #[test]
 fn a_misrouted_copy_changes_the_product() {
-    misrouted(None, reuse::probe_misroute);
+    misrouted(None, reuse::Operand::A);
 }
 
 /// The negative control for `B`: only `B`'s copies misrouted, with both operands shared.
 #[test]
 fn a_misrouted_copy_of_b_changes_the_product() {
-    misrouted(Some(1), reuse::probe_misroute_b);
+    misrouted(Some(1), reuse::Operand::B);
 }
 
-fn misrouted(b_holders: Option<usize>, probe: fn(bool)) {
+fn misrouted(b_holders: Option<usize>, operand: reuse::Operand) {
     with_session(4, |s| {
         s.set_block_stream(BlockStream::Fixed([2, 2, 3]));
         let a = s.upload(&values(96 * 256, 5), 96, 256).unwrap();
         let b = s.upload(&values(256 * 320, 6), 256, 320).unwrap();
         let (plain, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
-        probe(true);
+        reuse::probe_misroute(operand, true);
         let (shared, copies) = product(
             s,
             &a,
@@ -477,7 +479,7 @@ fn misrouted(b_holders: Option<usize>, probe: fn(bool)) {
                 b_holders,
             },
         );
-        probe(false);
+        reuse::probe_misroute(operand, false);
         assert!(copies > 0);
         assert!(
             plain
@@ -639,7 +641,7 @@ fn every_tile_h1_product_is_the_unshared_one() {
                     })
                     .collect();
                 let words: Vec<u32> = (0..CREDIT_WORDS)
-                    .map(|i| d.read32(&w, t, credit_word(i) as u64).unwrap())
+                    .map(|i| d.read32(&w, t, u64::from(credit_word(i))).unwrap())
                     .collect();
                 seen.entry(format!("reasons {reasons:?} words {words:?}"))
                     .or_default()
@@ -872,9 +874,9 @@ fn a_thin_product_s_misrouted_copy_changes_it() {
             holders: 3,
             b_holders: None,
         };
-        reuse::probe_misroute(true);
+        reuse::probe_misroute(reuse::Operand::A, true);
         let (wrong, copies) = product(s, &a, false, &b, false, Fidelity::HiFi4, pull);
-        reuse::probe_misroute(false);
+        reuse::probe_misroute(reuse::Operand::A, false);
         assert!(copies > 0);
         assert!(
             plain

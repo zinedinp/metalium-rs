@@ -7,6 +7,7 @@ use std::sync::Arc;
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Tensor, TensorData};
 use burn_tt::storage::{BfpFormat, RowSource};
+use burn_tt::TtError;
 
 use super::super::GlimmerConfig;
 use crate::parallel::ShardSpec;
@@ -34,8 +35,10 @@ pub trait Weights {
 /// Puts the matrix a source gives on a device, in the format it is held in.
 pub type Stored<B, D> = dyn Fn(Arc<dyn RowSource>, &D) -> Tensor<B, 2>;
 
-/// Likewise, given the format the matrix was rounded for ([`Weights::format`]).
-pub type Projected<B, D> = dyn Fn(Arc<dyn RowSource>, Option<Format>, &D) -> Tensor<B, 2>;
+/// Likewise, given the format the matrix was rounded for ([`Weights::format`]), or the device's
+/// refusal of it.
+pub type Projected<B, D> =
+    dyn Fn(Arc<dyn RowSource>, Option<Format>, &D) -> Result<Tensor<B, 2>, TtError>;
 
 /// How a shard holds its values.
 pub struct Storage<'a, B: Backend> {
@@ -78,6 +81,12 @@ pub(super) const HELD: [(&str, &[&str]); 4] = [
     ("mlp.down_proj", &["mlp.down_proj"]),
 ];
 
+/// The place in [`HELD`] of the matrix `name`, which is one of its names.
+pub(super) fn place(name: &str) -> usize {
+    let at = HELD.iter().position(|h| h.0 == name);
+    at.unwrap_or_else(|| panic!("no matrix '{name}' in a shard's layer"))
+}
+
 /// `shard`'s part of layer `l`'s matrix `name` of [`HELD`], on its device. A shard has its
 /// own heads and its own rows of the MLP: a projection to them is cut by its outputs, one from them by
 /// its inputs.
@@ -89,12 +98,12 @@ pub(super) fn projection<B: Backend>(
     weights: &dyn Weights,
     storage: &Storage<'_, B>,
     device: &B::Device,
-) -> Tensor<B, 2> {
+) -> Result<Tensor<B, 2>, TtError> {
     let d = cfg.head_dim;
     let q = shard.share(cfg.heads * d);
     let kv = shard.share(cfg.kv_heads * d);
     let ff = shard.share(cfg.ff);
-    let (_, parts) = HELD.iter().find(|h| h.0 == name).expect("a layer's matrix");
+    let (_, parts) = HELD[place(name)];
     let parts = parts.iter().map(|part| {
         let outputs = match *part {
             "self_attn.q_proj" | "self_attn.gate_proj" => q.clone(),

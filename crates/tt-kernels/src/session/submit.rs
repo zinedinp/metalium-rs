@@ -3,9 +3,10 @@
 use tensix_isa::noc::{Noc0, NocCoord};
 use tt_device::{Device, Transport};
 
-use super::{reset_thread_state, reset_tile, Deferred, Session, RESET_BUDGET};
+use super::deferred::Deferred;
+use super::{reset_thread_state, reset_tile, Session, RESET_BUDGET};
 use crate::dm::Throttle;
-use crate::matmul::{self, Fidelity, SrcRoute};
+use crate::matmul::{self, Fidelity, HostProduct, SrcRoute};
 use crate::runtime::{self, Kernel, RoleImages, RunError};
 use crate::tensor::{self, DramTensor, Step, TensorError};
 
@@ -17,25 +18,20 @@ pub(super) fn tiles_of(t: &DramTensor) -> usize {
     r * c
 }
 
-/// `A[m,k] @ B[k,n]`, row-major, on `tile`, in as many runs as it takes
+/// `product`, row-major, on `tile`, in as many runs as it takes
 /// ([`matmul::matmul_chunked`]), each preceded by the tile reset
 /// ([`reset_tile`], [`reset_thread_state`]) so no run inherits another's state.
-#[allow(clippy::too_many_arguments)]
 pub fn matmul_on<T: Transport>(
     dev: &mut Device<T>,
     tile: NocCoord<Noc0>,
     images: &RoleImages<'_>,
-    a: &[f32],
-    b: &[f32],
-    mkn: [usize; 3],
-    route: SrcRoute,
-    fidelity: Fidelity,
+    product: HostProduct<'_>,
     budget: u64,
 ) -> Result<Vec<f32>, RunError> {
-    matmul::matmul_chunked(a, b, mkn, route, fidelity, |a, b, mkn| {
+    matmul::matmul_chunked(product, |chunk| {
         reset_tile(dev, tile)?;
         reset_thread_state(dev, tile, images)?;
-        matmul::matmul(dev, tile, images, a, b, mkn, route, fidelity, budget)
+        matmul::matmul(dev, tile, images, chunk, budget)
     })
 }
 
@@ -130,10 +126,10 @@ impl<T: Transport> Session<T> {
         jobs: Vec<tensor::Job>,
         desc: crate::graph::OpDesc,
     ) -> Result<(), TensorError> {
-        self.pin_first = true;
+        self.next_op.pin_first = true;
         let units = jobs.len();
         let queued = self.submit_jobs_on(jobs, desc, units, RESET_BUDGET);
-        self.pin_first = false;
+        self.next_op.pin_first = false;
         queued
     }
 
@@ -154,7 +150,7 @@ impl<T: Transport> Session<T> {
                 desc.parts.len()
             )));
         }
-        if self.profiler.is_some() {
+        if self.profiling.mode.is_some() {
             // The profile mode times this submission alone, under its label.
             self.profile_collect();
             let what = jobs
@@ -165,20 +161,20 @@ impl<T: Transport> Session<T> {
                     Step::Kernel { .. } => None,
                 })
                 .unwrap_or("control kernel");
-            let label = self.op_label;
-            if let Some(p) = self.profiler.as_mut() {
+            let label = self.next_op.label;
+            if let Some(p) = self.profiling.mode.as_mut() {
                 p.expect_eager(label, what);
             }
             let result = self.submit_jobs_inner(jobs, desc, units, budget);
-            if self.defer_sync && result.is_ok() {
+            if self.deferred.on && result.is_ok() {
                 // Collected once the deferred sync has run.
-                self.deferred = Some(Deferred::Op);
+                self.deferred.owed = Some(Deferred::Op);
                 return result;
             }
             self.profile_collect();
             return result;
         }
-        if self.batching {
+        if self.settings.batching {
             return self.submit_jobs_inner(jobs, desc, units, budget);
         }
         let what = jobs
@@ -201,11 +197,14 @@ impl<T: Transport> Session<T> {
     ) -> Result<(), TensorError> {
         let queued = self.enqueue_work(jobs, desc, units, budget);
         let synced = match &queued {
-            Ok(()) if self.defer_sync && (self.profiling.is_some() || !self.batching) => {
-                self.deferred.get_or_insert(Deferred::Sync);
+            Ok(())
+                if self.deferred.on
+                    && (self.profiling.streams.is_some() || !self.settings.batching) =>
+            {
+                self.deferred.owed.get_or_insert(Deferred::Sync);
                 Ok(())
             }
-            Ok(()) if self.profiling.is_some() || !self.batching => self.sync(),
+            Ok(()) if self.profiling.streams.is_some() || !self.settings.batching => self.sync(),
             Ok(()) => Ok(()),
             Err(_) => {
                 let _ = self.sync();
@@ -228,7 +227,10 @@ impl<T: Transport> Session<T> {
         let r = self.units[0].resident.as_mut().expect("prepared above");
         let mut out = r.run(&mut self.dev, &self.images, kernel, budget);
         if let Ok(o) = &out {
-            self.profile.phases.extend_from_slice(&o.profile.phases);
+            self.profiling
+                .runs
+                .phases
+                .extend_from_slice(&o.profile.phases);
             if let Err(e) = self.drain(0) {
                 out = Err(e.into());
             }
@@ -256,8 +258,9 @@ impl<T: Transport> Session<T> {
         fidelity: Fidelity,
         budget: u64,
     ) -> Result<Vec<f32>, RunError> {
-        matmul::matmul_chunked(a, b, mkn, route, fidelity, |a, b, mkn| {
-            matmul::matmul_with(a, b, mkn, route, fidelity, |k| self.run(k, budget))
+        let how = (route, fidelity).into();
+        matmul::matmul_chunked(HostProduct { a, b, mkn, how }, |chunk| {
+            matmul::matmul_with(chunk, |k| self.run(k, budget))
         })
     }
 
@@ -272,8 +275,8 @@ impl<T: Transport> Session<T> {
         let units = self.spread_for_product(work);
         match &self.capture {
             Some(c)
-                if self.weight_prefetch
-                    && self.prefetch_keeps_units
+                if self.settings.weight_prefetch
+                    && self.settings.prefetch_keeps_units
                     && c.weight_anchor.is_some() =>
             {
                 units.min(c.weight_units.max(1))
@@ -284,15 +287,13 @@ impl<T: Transport> Session<T> {
 
     /// [`Session::spread_for`] for a product, which chooses its own units.
     pub(super) fn spread_for_product(&self, work: usize) -> usize {
-        let spread = match (&self.capture, self.capture_spread) {
+        let spread = match (&self.capture, self.settings.capture_spread) {
             (Some(_), Some(spread)) => spread,
-            _ => self.spread,
+            _ => self.settings.spread,
         };
         spread.units_for(work, self.units.len())
     }
 
-    /// The device, with every unit's role cores held again.
-    /// [`Session::sync`] for the paths that report a `RunError`.
     /// Wait for what is queued before a host-run kernel -- which no trace can
     /// capture, so one during a capture is refused.
     pub(super) fn sync_run(&mut self) -> Result<(), RunError> {

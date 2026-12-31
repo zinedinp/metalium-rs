@@ -284,14 +284,9 @@ fn a_release_is_taken_apart_on_the_last_unit_and_unit_0() {
         detail: Detail::Release,
         ..ProfileOptions::default()
     };
-    assert_ne!(
-        release.trace_mode() & tensix_isa::dm::trace_mode::RELEASE,
-        0
-    );
-    assert_eq!(
-        release.trace_mode() & tensix_isa::dm::trace_mode::MODE,
-        tensix_isa::dm::trace_mode::OPS
-    );
+    let released = tensix_isa::dm::trace_mode::TraceFlags::RELEASE;
+    assert!(release.trace_word().contains(released));
+    assert_eq!(release.trace_word().mode(), tensix_isa::dm::trace_mode::OPS);
     assert_eq!(
         release.stamps(op::BARRIER),
         ProfileOptions::default().stamps(op::BARRIER) + 5
@@ -313,7 +308,10 @@ fn a_units_work_over_replays_gives_its_median_and_its_10th_and_90th_percentiles(
         release: ReleasePhases::default(),
     });
     let mut t = TraceSamples {
-        units: vec![replays.to_vec()],
+        by_op: vec![OpSamples {
+            units: replays.to_vec(),
+            ..OpSamples::default()
+        }],
         ..TraceSamples::default()
     };
     let m = t.unit_medians()[0][0];
@@ -322,7 +320,7 @@ fn a_units_work_over_replays_gives_its_median_and_its_10th_and_90th_percentiles(
         (3, 11, 20, 60, 100)
     );
     // One replay: every quantile is that replay.
-    t.units[0].truncate(1);
+    t.by_op[0].units.truncate(1);
     let m = t.unit_medians()[0][0];
     assert_eq!((m.work_p10, m.work, m.work_p90), (70, 70, 70));
 }

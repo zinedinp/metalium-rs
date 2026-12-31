@@ -1,10 +1,13 @@
 //! Where a job's tiles lie in L1, which problems fit, and how heads are dealt into jobs.
 
+use tensix_isa::dm::record::{GatherFlags, GatherWord};
 use tensix_isa::dm::TILE_SLOT;
 use tensix_isa::format::TileFormat;
+use tensix_isa::l1::SLOT_BYTES;
 use tensix_isa::tile::L1Format;
 
 use super::Softmax;
+use crate::job::{Entry, GatherB};
 use crate::matmul::{self, SrcRoute, Staging};
 use crate::sfpu::kernel as sk;
 use crate::sfpu::reduce;
@@ -15,32 +18,36 @@ use crate::tensor::Elem;
 const MAX_ROW_WRITES: usize = 128;
 
 /// The slots of one job, in the data arena.
+///
+/// The other ops over L1 (`attention_bounded`, `chosen_attention`, `delta_rule`, `delta_blocks`) each
+/// have slots of their own: what they hold, for how long and at which alignment is the op's, and a
+/// plan's `fits` is about them. What the ops do share is in `job` and `laid`.
 #[derive(Copy, Clone, Debug)]
 pub(super) struct Slots {
-    pub(super) q: u64,
-    pub(super) k: u64,
-    pub(super) mask: u64,
-    pub(super) s: u64,
-    pub(super) t: u64,
-    pub(super) max: u64,
-    pub(super) sum: u64,
-    pub(super) v: u64,
-    pub(super) o: u64,
+    pub(super) q: u32,
+    pub(super) k: u32,
+    pub(super) mask: u32,
+    pub(super) s: u32,
+    pub(super) t: u32,
+    pub(super) max: u32,
+    pub(super) sum: u32,
+    pub(super) v: u32,
+    pub(super) o: u32,
     /// [`Softmax::BiasSink`] only (else 0): the bias's `nt` tiles, the sink's column, `max < sink`,
     /// the row's `top`, `exp(sink - top)`.
-    pub(super) bias: u64,
-    pub(super) sink: u64,
-    pub(super) lt: u64,
-    pub(super) top: u64,
-    pub(super) se: u64,
+    pub(super) bias: u32,
+    pub(super) sink: u32,
+    pub(super) lt: u32,
+    pub(super) top: u32,
+    pub(super) se: u32,
     /// [`Softmax::Online`] only (else 0): the running `O` (`g dvt` tiles), `L` and `M` (`g` each),
     /// in two parities (a block's combine reads one and writes the other), and two `g`-tile
     /// scratch columns. `lt`, `top` and `se` are `g` tiles each there: `M < m_b`, `a` and `c`.
-    pub(super) os: [u64; 2],
-    pub(super) ls: [u64; 2],
-    pub(super) mm: [u64; 2],
-    pub(super) x1: u64,
-    pub(super) y1: u64,
+    pub(super) os: [u32; 2],
+    pub(super) ls: [u32; 2],
+    pub(super) mm: [u32; 2],
+    pub(super) x1: u32,
+    pub(super) y1: u32,
 }
 
 /// The L1 bytes a job of `g` heads of `[kt, nt, dvt]` tiles takes: each head's `q` tile row,
@@ -50,27 +57,22 @@ pub(super) struct Slots {
 pub(super) fn bytes_needed(
     [kt, nt, dvt]: [usize; 3],
     g: usize,
-    kv_slot: u64,
+    kv_slot: u32,
     softmax: Softmax,
 ) -> u64 {
-    if let Softmax::Online { .. } = softmax {
-        // A head's queries, two score runs, maximum and sum, `o_b`, the state's two parities of
-        // `O`, `L` and `M`, `M < m_b`, `a`, `c` and two scratch columns; one mask run and one
-        // block of keys and values for every head.
-        return (g * (kt + 2 * nt + 3 * dvt + 11) + nt) as u64 * TILE_SLOT
-            + (kt * nt + nt * dvt) as u64 * kv_slot;
-    }
     let extra = match softmax {
+        Softmax::Online { .. } => {
+            // A head's queries, two score runs, maximum and sum, `o_b`, the state's two parities of
+            // `O`, `L` and `M`, `M < m_b`, `a`, `c` and two scratch columns; one mask run and one
+            // block of keys and values for every head.
+            return (g * (kt + 2 * nt + 3 * dvt + 11) + nt) as u64 * TILE_SLOT
+                + (kt * nt + nt * dvt) as u64 * u64::from(kv_slot);
+        }
         Softmax::Clamped => 0,
         Softmax::BiasSink | Softmax::BiasPartials { .. } => g * (nt + 4),
-        Softmax::Online { .. } => 0,
     };
     (g * (kt + 2 * nt + 2 + dvt) + nt + extra) as u64 * TILE_SLOT
-        + (g * (kt * nt + nt * dvt)) as u64 * kv_slot
-}
-
-pub(super) fn slot_at(base: u64, n: usize) -> u64 {
-    base + n as u64 * TILE_SLOT
+        + (g * (kt * nt + nt * dvt)) as u64 * u64::from(kv_slot)
 }
 
 /// Each head's slots run one after another in each of [`Slots`]' regions: head `i`'s first `q`
@@ -83,7 +85,7 @@ pub(super) fn slot_at(base: u64, n: usize) -> u64 {
 pub(super) fn plan_slots(
     tiles: [usize; 3],
     g: usize,
-    kv_slot: u64,
+    kv_slot: u32,
     softmax: Softmax,
 ) -> Option<Slots> {
     let [kt, nt, dvt] = tiles;
@@ -93,87 +95,49 @@ pub(super) fn plan_slots(
     if g == 0 || (sinks && g != 1) || bytes_needed(tiles, g, kv_slot, softmax) > arena.len() {
         return None;
     }
-    if online {
-        // The mask first, as every job's; the keys and values one block for all `g` heads.
-        let mut at = arena.base;
-        let mut take = |n: usize, slot: u64| {
-            let here = at;
-            at += n as u64 * slot;
-            here
-        };
-        let mask = take(nt, TILE_SLOT);
-        let q = take(g * kt, TILE_SLOT);
-        let k = take(kt * nt, kv_slot);
-        let s = take(g * nt, TILE_SLOT);
-        let t = take(g * nt, TILE_SLOT);
-        let max = take(g, TILE_SLOT);
-        let sum = take(g, TILE_SLOT);
-        let v = take(nt * dvt, kv_slot);
-        let o = take(g * dvt, TILE_SLOT);
-        let os = [take(g * dvt, TILE_SLOT), take(g * dvt, TILE_SLOT)];
-        let ls = [take(g, TILE_SLOT), take(g, TILE_SLOT)];
-        let mm = [take(g, TILE_SLOT), take(g, TILE_SLOT)];
-        let (lt, top, se) = (take(g, TILE_SLOT), take(g, TILE_SLOT), take(g, TILE_SLOT));
-        let (x1, y1) = (take(g, TILE_SLOT), take(g, TILE_SLOT));
-        return Some(Slots {
-            q,
-            k,
-            mask,
-            s,
-            t,
-            max,
-            sum,
-            v,
-            o,
-            bias: 0,
-            sink: 0,
-            lt,
-            top,
-            se,
-            os,
-            ls,
-            mm,
-            x1,
-            y1,
-        });
-    }
-    let mut at = arena.base;
-    let mut take = |n: usize, slot: u64| {
+    // Every head of an online job reads one block of keys and values, a head of the others its own.
+    let kv_heads = if online { 1 } else { g };
+    // The slots end in the arena, by the check above.
+    let mut at = crate::l1::address(arena.base);
+    let mut take = |n: usize, slot: u32| {
         let here = at;
-        at += n as u64 * slot;
+        at += n as u32 * slot;
         here
     };
-    let mask = take(nt, TILE_SLOT);
-    let q = take(g * kt, TILE_SLOT);
-    let k = take(g * kt * nt, kv_slot);
-    let s = take(g * nt, TILE_SLOT);
-    let t = take(g * nt, TILE_SLOT);
-    let max = take(g, TILE_SLOT);
-    let sum = take(g, TILE_SLOT);
-    let v = take(g * nt * dvt, kv_slot);
-    let o = take(g * dvt, TILE_SLOT);
-    let mut extra = |n: usize| if sinks { take(n, TILE_SLOT) } else { 0 };
-    Some(Slots {
-        q,
-        k,
-        mask,
-        s,
-        t,
-        max,
-        sum,
-        v,
-        o,
-        bias: extra(nt),
-        sink: extra(1),
-        lt: extra(1),
-        top: extra(1),
-        se: extra(1),
+    let mut slots = Slots {
+        mask: take(nt, SLOT_BYTES),
+        q: take(g * kt, SLOT_BYTES),
+        k: take(kv_heads * kt * nt, kv_slot),
+        s: take(g * nt, SLOT_BYTES),
+        t: take(g * nt, SLOT_BYTES),
+        max: take(g, SLOT_BYTES),
+        sum: take(g, SLOT_BYTES),
+        v: take(kv_heads * nt * dvt, kv_slot),
+        o: take(g * dvt, SLOT_BYTES),
+        bias: 0,
+        sink: 0,
+        lt: 0,
+        top: 0,
+        se: 0,
         os: [0; 2],
         ls: [0; 2],
         mm: [0; 2],
         x1: 0,
         y1: 0,
-    })
+    };
+    let mut take = |n: usize| take(n, SLOT_BYTES);
+    if online {
+        slots.os = [take(g * dvt), take(g * dvt)];
+        slots.ls = [take(g), take(g)];
+        slots.mm = [take(g), take(g)];
+        [slots.lt, slots.top, slots.se] = [take(g), take(g), take(g)];
+        [slots.x1, slots.y1] = [take(g), take(g)];
+    } else if sinks {
+        slots.bias = take(nt);
+        slots.sink = take(1);
+        [slots.lt, slots.top, slots.se] = [take(1), take(1), take(1)];
+    }
+    Some(slots)
 }
 
 /// The route of a job over keys and values of `kv` (F32, BF16 or a block float) and its `kv_slot`:
@@ -189,6 +153,46 @@ pub(crate) fn kv_route(kv: Elem) -> Option<SrcRoute> {
         }
         _ => None,
     }
+}
+
+/// The word of a gather whose `B` has the format of the keys and values that `route` reads.
+pub(crate) fn kv_format(route: SrcRoute) -> std::result::Result<GatherWord, String> {
+    match route.packed_b() {
+        Some(format) => GatherWord::default()
+            .with_b_format(format.l1())
+            .ok_or_else(|| format!("no gather reads a {format:?} `B`")),
+        None => Ok(GatherWord::default()),
+    }
+}
+
+/// The records that read one block of keys and values, `[kt, nt, dvt]` tiles, for the head or heads whose
+/// slots start at `at`'s: the keys, which the unpacker transposes, as `B` of `q K^T`, then the values as
+/// `B` of the last product, whose `A` has the scores' format whichever of their slots it is in.
+pub(super) fn gathers_of_a_block(
+    at: &Slots,
+    [kt, nt, dvt]: [usize; 3],
+    b_format: GatherWord,
+    queries: [Entry; 2],
+    [keys, values]: [[Entry; 2]; 2],
+) -> [[Entry; 5]; 2] {
+    let of_keys = GatherB {
+        a: at.q,
+        b: at.k,
+        inner: kt,
+        cols: nt,
+        word: b_format.with(GatherFlags::B_TRANSPOSED | GatherFlags::B_UNPACK_TRANSPOSE),
+    };
+    let of_values = GatherB {
+        a: at.s,
+        b: at.v,
+        inner: nt,
+        cols: dvt,
+        word: b_format,
+    };
+    [
+        of_keys.record(queries, keys),
+        of_values.record(queries, values),
+    ]
 }
 
 /// Whether [`attention_rows`] takes a problem of these dims (`[m, d, l, dv]`) whose query rows
@@ -254,7 +258,8 @@ pub(super) fn gather_entries(g: usize, m: usize, kt: usize) -> usize {
     g * (2 * m * kt + 10) + 3
 }
 
-/// `heads` dealt in jobs of at most `per_job`, listed so that job `j` runs on unit `j % units`
+/// Heads into jobs, not jobs onto units, which is [`crate::job::in_rounds`]: `heads` dealt in jobs of at
+/// most `per_job`, listed so that job `j` runs on unit `j % units`
 /// (the session's round robin over `min(units, heads)` units). Every unit runs the same number
 /// of jobs and at most `ceil(heads / units)` heads; the units with a head more are spread over
 /// the grid, each unit's job sizes are rotated so a round mixes them, and the heads are laid out

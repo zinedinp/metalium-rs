@@ -113,8 +113,12 @@ fn funcs(src: &str) -> Vec<Func<'_>> {
     out
 }
 
+/// What a test's `ignore` text says when it needs both cards.
+const SAYS_BOTH: &str = "cards 0 and 1";
+
 /// The tests of a silicon build in `src` that open more than one card, directly or through a
-/// function of the same file.
+/// function of the same file, or whose `ignore` text [says so](SAYS_BOTH): a model's layout can
+/// open the second card where no name in the file shows it.
 fn multi_card_tests(src: &str) -> Vec<String> {
     if src.contains("#![cfg(not(feature = \"silicon\"))]") {
         return Vec::new();
@@ -130,7 +134,7 @@ fn multi_card_tests(src: &str) -> Vec<String> {
             if multi[i] {
                 continue;
             }
-            let calls = |g: &Func| {
+            let calls = |g: &Func<'_>| {
                 [format!("{}(", g.name), format!("{}::<", g.name)]
                     .iter()
                     .any(|c| {
@@ -158,7 +162,8 @@ fn multi_card_tests(src: &str) -> Vec<String> {
     fs.iter()
         .zip(multi)
         .filter(|(f, m)| {
-            *m && f.attrs.contains("#[test]")
+            (*m || f.attrs.contains(SAYS_BOTH))
+                && f.attrs.contains("#[test]")
                 && !f.attrs.contains("#[cfg(not(feature = \"silicon\"))]")
         })
         .map(|(f, _)| f.name.to_string())
@@ -259,6 +264,16 @@ fn the_card_lock_refuses_what_it_does_not_cover() {
     assert!(lock(Some("all"), Some("tp:0,1"))
         .covers(&[0, 1], true)
         .is_ok());
+    // A split run: under every card's lock alone, and with no topology.
+    assert!(lock(Some("all"), None).covers_split().is_ok());
+    for held in [None, Some("0"), Some("1")] {
+        let e = lock(held, None).covers_split().unwrap_err();
+        assert!(e.contains("tt-lock.sh all"), "{e}");
+    }
+    let e = lock(Some("all"), Some("tp:0,1"))
+        .covers_split()
+        .unwrap_err();
+    assert!(e.contains("TT_TOPOLOGY"), "{e}");
     // Two-card tests under a single-card lock: refused by binary or by name.
     let covers = |held: &str, package: &str, full: &str| {
         let (name, test) = full.split_once("::").unwrap();

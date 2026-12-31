@@ -25,7 +25,9 @@
 //! odd ones (`(r, 0)` and `(r, 1)`), and the choice writes row `r`'s I32 index at `(r, 0)`. The
 //! one-row programs are left as they were.
 
+use crate::job::slot;
 use tensix_isa::isa::Instruction;
+use tensix_isa::l1::SLOT_DATA;
 
 use super::kernel::{A_ROW, B_ROW, C_ROW, OUT_ROW};
 use super::{Cond, Format, LReg, LoopPolicy, Program};
@@ -69,7 +71,7 @@ fn canonical(p: &mut Program) {
     p.and(LReg::L0, LReg::L4, LReg::L5);
     p.loadi_bits(LReg::L4, 0x7f80_0000);
     p.if_(Cond::Less(LReg::L4, LReg::L5), |p| {
-        p.loadi_bits(LReg::L0, 0x7fc0_0000)
+        p.loadi_bits(LReg::L0, 0x7fc0_0000);
     });
     p.if_(Cond::Eq0(LReg::L5), |p| p.loadi_bits(LReg::L0, 0));
 }
@@ -131,7 +133,7 @@ fn accumulate_over(offsets: &[u32], base_at: u32, last: usize) -> Vec<Instructio
         // Past the row's end: the smallest key, which never wins.
         p.loadi(LReg::L7, last as f32);
         p.if_(Cond::Less(LReg::L7, LReg::L6), |p| {
-            p.loadi_bits(LReg::L0, NONE)
+            p.loadi_bits(LReg::L0, NONE);
         });
         p.load(LReg::L2, Format::Int32, OUT_ROW + o);
         p.load(LReg::L3, Format::Int32, C_ROW + o);
@@ -347,13 +349,10 @@ pub fn roles(
     unpack.extend(config_program(&words));
     for n in 0..tiles {
         unpack.extend(sync::take(s.consumed, Before::UNPACKER));
-        unpack.extend(unpack_tile_to_dst(
-            layout.in_at + n as u64 * tensix_isa::dm::TILE_SLOT,
-            A_ROW,
-        ));
+        unpack.extend(unpack_tile_to_dst(slot(layout.in_at, n), A_ROW));
         unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
     }
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     let mut math = vec![state_id()];
     math.extend(sync::take(s.packed, Before::SFPU));
     math.extend_from_slice(prologue);
@@ -366,12 +365,9 @@ pub fn roles(
     math.extend(sync::post_after(Unit::Sfpu, s.computed));
     let mut pack = vec![state_id()];
     pack.extend(sync::take(s.computed, Before::PACKER));
-    pack.extend(pack_tile_from_dst(
-        layout.out_at + tensix_isa::dm::TILE_DATA,
-        OUT_ROW,
-    ));
+    pack.extend(pack_tile_from_dst(layout.out_at + SLOT_DATA, OUT_ROW));
     pack.extend(sync::post_after(Unit::Packer, s.packed));
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     let loops = if tiles > 1 {
         vec![crate::code::Loop {
             start,

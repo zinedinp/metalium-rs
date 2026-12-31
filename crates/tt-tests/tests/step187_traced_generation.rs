@@ -138,7 +138,8 @@ fn a_performance_contract_llama_generates_as_eagerly() {
     with_device(Config::default(), |d| {
         for (what, config) in synthetic_configs() {
             let model = Llama::<TtBackend>::new(&config, &d)
-                .for_inference(burn_tt::Numerics::Performance, Default::default());
+                .for_inference(burn_tt::Numerics::Performance, Default::default())
+                .unwrap();
             assert_eq!(
                 model.kv_dtype(),
                 DType::BF16,
@@ -392,7 +393,7 @@ impl<B: Backend> FixedShapeCache<B> for GptCache<B> {
         self.kv.state()
     }
     fn set_state(&mut self, state: Vec<Tensor<B, 4>>) {
-        self.kv.set_state(state)
+        self.kv.set_state(state);
     }
     fn running(&self) -> Vec<usize> {
         Vec::new()

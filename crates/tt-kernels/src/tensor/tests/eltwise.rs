@@ -1,11 +1,11 @@
 //! Element-wise runs and broadcasts.
 
-use tensix_isa::dm::{record, TILE_SLOT};
+use tensix_isa::dm::{record, words, TILE_SLOT};
 use tensix_isa::dram::Dram;
 
 use super::expanded;
 use crate::tensor::alloc::DramAlloc;
-use crate::tensor::eltwise::{block_repeats, broadcast_of, sfpu_eltwise, Eltwise};
+use crate::tensor::eltwise::{block_repeats, broadcast_of, Eltwise, SfpuEltwise};
 use crate::tensor::work::{runs, Step};
 use crate::tensor::{DramTensor, Elem};
 use crate::tile_op::distribute::{pipelined_runs, row_runs, set_col_once, Overlap};
@@ -90,6 +90,12 @@ fn row_runs_keep_to_tile_rows() {
     );
 }
 
+/// The channel and the offset of the tile that the read `e` reads.
+fn place(e: &[u32; 8]) -> (u32, u32) {
+    let read = words::Move::of(e).unwrap();
+    (read.channel, read.offset)
+}
+
 /// A column broadcast (`B` `[rows, 1]`) whose rows hold a run each reads, a run, `A`'s tiles
 /// inside one tile row and that row's one tile of `B`, once, into one slot; switched off
 /// ([`set_col_once`]), `B`'s tile beside every tile of `A` as before.
@@ -116,26 +122,39 @@ fn a_column_broadcast_reads_its_row_s_tile_once_a_run() {
         (5, Overlap::Captured),
         (4, Overlap::Fresh),
     ] {
-        let work = sfpu_eltwise(&mut alloc, op, &a, Some(&b), None, units, overlap, None)
-            .unwrap()
-            .unwrap();
+        let work = SfpuEltwise {
+            b: Some(&b),
+            ..SfpuEltwise::new(op, &a)
+        }
+        .work(&mut alloc, units, overlap)
+        .unwrap()
+        .unwrap();
         for job in &work.jobs {
             let Step::List { entries, .. } = &job[0] else {
                 panic!("a job begins with its gather")
             };
-            let (first, count) = (entries[0][1] as usize, entries[0][2] as usize);
+            let [of_a, of_b] = [0, 3].map(|i| record::ReadRun::of(&entries[i]).unwrap());
+            let (first, count) = (of_a.first as usize, of_a.count as usize);
             assert_eq!(first / ct, (first + count - 1) / ct, "a run inside one row");
-            assert_eq!(entries[3][2], 1, "one tile of B a run");
+            assert_eq!(of_b.count, 1, "one tile of B a run");
             let reads = tile_of(&entries[3..6]);
             assert_eq!(reads.len(), 1);
             let want = tile_of(&[
-                [record::READ_RUN, (first / ct) as u32, 1, 0, 0, 1, 0, 0],
+                record::ReadRun {
+                    first: (first / ct) as u32,
+                    count: 1,
+                    at: 0,
+                    flags: record::ReadRunFlags::empty(),
+                    ct: 1,
+                    rt: 0,
+                }
+                .encode(),
                 b_ref[0],
                 b_ref[1],
             ]);
             assert_eq!(
-                (reads[0][1], reads[0][3]),
-                (want[0][1], want[0][3]),
+                place(&reads[0]),
+                place(&want[0]),
                 "row {}'s tile",
                 first / ct
             );
@@ -143,26 +162,24 @@ fn a_column_broadcast_reads_its_row_s_tile_once_a_run() {
         drop(work.out);
         alloc.reclaim();
     }
-    let _held = super::SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    let _held = super::SWITCHES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let was = set_col_once(false);
-    let work = sfpu_eltwise(
-        &mut alloc,
-        op,
-        &a,
-        Some(&b),
-        None,
-        5,
-        Overlap::Captured,
-        None,
-    );
+    let work = SfpuEltwise {
+        b: Some(&b),
+        ..SfpuEltwise::new(op, &a)
+    }
+    .work(&mut alloc, 5, Overlap::Captured);
     set_col_once(was);
     let work = work.unwrap().unwrap();
     for job in &work.jobs {
         let Step::List { entries, .. } = &job[0] else {
             panic!("a job begins with its gather")
         };
+        let [of_a, of_b] = [0, 3].map(|i| record::ReadRun::of(&entries[i]).unwrap());
         assert_eq!(
-            entries[3][2], entries[0][2],
+            of_b.count, of_a.count,
             "off: B's tile beside every tile of A"
         );
     }
@@ -198,30 +215,43 @@ fn a_block_broadcast_reads_b_s_tile_rows_again_down_a() {
             let mut out = Vec::new();
             expanded(
                 &[
-                    [record::READ_RUN, t as u32, 1, 0, 0, ct as u32, 0, 0],
+                    record::ReadRun {
+                        first: t as u32,
+                        count: 1,
+                        at: 0,
+                        flags: record::ReadRunFlags::empty(),
+                        ct: ct as u32,
+                        rt: 0,
+                    }
+                    .encode(),
                     b_ref[0],
                     b_ref[1],
                 ],
                 &mut out,
             );
             let e = out[0].clone().unwrap();
-            (e[1], e[3])
+            place(&e)
         };
         for (units, overlap) in [
             (1, Overlap::Off),
             (3, Overlap::Fresh),
             (5, Overlap::Captured),
         ] {
-            let work = sfpu_eltwise(&mut alloc, op, &a, Some(&b), None, units, overlap, None)
-                .unwrap()
-                .unwrap();
+            let work = SfpuEltwise {
+                b: Some(&b),
+                ..SfpuEltwise::new(op, &a)
+            }
+            .work(&mut alloc, units, overlap)
+            .unwrap()
+            .unwrap();
             for job in &work.jobs {
                 let Step::List { entries, .. } = &job[0] else {
                     panic!("a job begins with its gather")
                 };
                 // `A`'s run first, then `B`'s records.
-                let (first, count) = (entries[0][1] as usize, entries[0][2] as usize);
-                let b_at = entries[3][3];
+                let [of_a, of_b] = [0, 3].map(|i| record::ReadRun::of(&entries[i]).unwrap());
+                let (first, count) = (of_a.first as usize, of_a.count as usize);
+                let b_at = of_b.at;
                 let mut reads = Vec::new();
                 expanded(&entries[3..], &mut reads);
                 let reads: Vec<[u32; 8]> = reads.into_iter().map(Result::unwrap).collect();
@@ -229,9 +259,10 @@ fn a_block_broadcast_reads_b_s_tile_rows_again_down_a() {
                 for (n, e) in reads.iter().enumerate() {
                     let t = first + n;
                     let (i, j) = (t / ct, t % ct);
-                    assert_eq!(e[4], b_at + (n as u64 * TILE_SLOT) as u32, "slot {n}");
+                    let l1 = words::Move::of(e).unwrap().l1;
+                    assert_eq!(l1, b_at + (n as u64 * TILE_SLOT) as u32, "slot {n}");
                     assert_eq!(
-                        (e[1], e[3]),
+                        place(e),
                         source((i % brt) * ct + j),
                         "A's tile ({i}, {j}) reads B's ({}, {j})",
                         i % brt
@@ -251,4 +282,68 @@ fn a_block_broadcast_reads_b_s_tile_rows_again_down_a() {
         let b = DramTensor::alloc_elem(&mut alloc, rows, 64, Elem::F32).unwrap();
         assert!(broadcast_of(op, &a, Some(&b)).is_err(), "[{rows}, 64]");
     }
+}
+
+/// A number read from GDDR is read once a run, one of its tiles into one slot, whatever the runs and wherever
+/// they start; runs that start together read tiles of different channels; and each run's programs are those
+/// of any other number.
+#[test]
+fn a_number_is_read_once_a_run_by_the_same_programs() {
+    use crate::tensor::{BlockOperand, Number};
+    use crate::tile_op::eltwise_with_number;
+    let mut alloc = DramAlloc::new(&Dram::FULL);
+    let a = DramTensor::alloc_elem(&mut alloc, 200, 32 * 11, Elem::F32).unwrap();
+    let mut number = || {
+        let [rows, cols] = Number::DIMS;
+        Number::of_filled(DramTensor::alloc_elem(&mut alloc, rows, cols, Elem::F32).unwrap())
+    };
+    let numbers = [number(), number()];
+    let block = BlockOperand {
+        tensor: &a,
+        at: [64, 32],
+        dims: [136, 32 * 9],
+    };
+    for (units, overlap) in [
+        (1, Overlap::Off),
+        (3, Overlap::Fresh),
+        (9, Overlap::Captured),
+    ] {
+        for of in [BlockOperand::whole(&a), block] {
+            let mut programs = Vec::new();
+            for n in &numbers {
+                let mut op = eltwise_with_number(crate::kind::MUL_SCALAR, of, n, None).unwrap();
+                let work = op.build(&mut alloc, units, overlap).unwrap();
+                let tensor = n.tensor().tensor_ref().encode();
+                let mut next = 0;
+                programs.push(Vec::new());
+                for (turn, job) in work.jobs.iter().enumerate() {
+                    let [Step::List { entries, .. }, Step::Kernel { programs: p, .. }, _] =
+                        &job[..]
+                    else {
+                        panic!("a gather, a kernel and a scatter")
+                    };
+                    let [run, _, _, read, n0, n1] = entries[..] else {
+                        panic!("two reads, {} entries", entries.len())
+                    };
+                    assert_eq!((run[1], [n0, n1]), (next, tensor));
+                    let copy = (turn % Number::COPIES) as u32;
+                    assert_eq!(read[..3], [record::READ_RUN, copy, 1]);
+                    next += run[2];
+                    programs.last_mut().unwrap().push(p.id());
+                }
+                let tiles = of.dims[0].div_ceil(32) * of.dims[1].div_ceil(32);
+                assert_eq!(next as usize, tiles, "every tile of A once");
+            }
+            assert_eq!(programs[0], programs[1], "another number's programs");
+        }
+    }
+    // Refused by name: a kind with no form that reads its number, and BF16 beside an FP32 number.
+    let refusal = |kind, of: &DramTensor| {
+        let made = eltwise_with_number(kind, BlockOperand::whole(of), &numbers[0], None);
+        made.err().expect("refused").to_string()
+    };
+    let kind = crate::sfpu::ops::kind_sfpu::POW_S;
+    assert!(refusal(kind, &a).contains("reads its number"));
+    let narrow = DramTensor::alloc_elem(&mut alloc, 32, 32, Elem::BF16).unwrap();
+    assert!(refusal(crate::kind::MUL_SCALAR, &narrow).contains("BF16"));
 }

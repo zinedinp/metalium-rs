@@ -5,10 +5,14 @@ use super::dense::{
 use super::scatter::{scatter_row_segments_jobs, scatter_rows_jobs, Repeats};
 use super::select::{select_width, SELECT_TILES};
 use super::*;
+use crate::job::records;
 use crate::tensor::{BlockOperand, DramAlloc};
 use std::collections::HashMap;
 use tensix_isa::dm::face_index;
+use tensix_isa::dm::op;
 use tensix_isa::dm::record;
+use tensix_isa::dm::words::{CopyOp, L1Copy, Move, MoveOp, Tilize, TilizeOp};
+use tensix_isa::dm::TILE_DATA;
 
 /// GDDR and one unit's L1 as bytes, and the movers' entries a segment scatter's jobs make, run
 /// over them: B's reads and word copies, then NC's records as `record::expand_writes` expands
@@ -35,30 +39,25 @@ impl Card {
                 // A fresh unit's L1 for every batch: nothing carried but what B moves.
                 self.l1.clear();
                 for e in &b.read {
-                    match e[0] {
-                        op::READ => {
-                            // A tile's header and padding hold nothing the cases set.
-                            for i in 0..e[5] {
-                                let at = (e[1], e[3] as u64 + i as u64);
-                                let v = *self.gddr.get(&at).unwrap_or(&0x5a);
-                                self.l1.insert(e[4] + i, v);
+                    if let Some(m) = Move::of(e).filter(|m| m.op == MoveOp::Read) {
+                        // A tile's header and padding hold nothing the cases set.
+                        for i in 0..m.len {
+                            let at = (m.channel, u64::from(m.offset) + u64::from(i));
+                            let v = *self.gddr.get(&at).unwrap_or(&0x5a);
+                            self.l1.insert(m.l1 + i, v);
+                        }
+                    } else if let Some(c) = L1Copy::of(e).filter(|c| c.op == CopyOp::Words) {
+                        for i in 0..c.count {
+                            let w = self.word(c.src + i * c.src_stride);
+                            for (k, byte) in w.to_le_bytes().into_iter().enumerate() {
+                                self.l1.insert(c.dst + i * c.dst_stride + k as u32, byte);
                             }
                         }
-                        op::COPY_WORDS => {
-                            for i in 0..e[3] {
-                                let w = self.word(e[1] + i * e[4]);
-                                for (k, byte) in w.to_le_bytes().into_iter().enumerate() {
-                                    self.l1.insert(e[2] + i * e[5] + k as u32, byte);
-                                }
-                            }
-                        }
-                        other => panic!("a read entry {other:#x}"),
+                    } else {
+                        panic!("a read entry {:#x}", e[0]);
                     }
                 }
-                let mut at = 0;
-                while at < b.write.len() {
-                    let n = record::len(b.write[at][0]);
-                    let rec = &b.write[at..at + n];
+                for rec in records(&b.write) {
                     let mut writes = Vec::new();
                     record::expand_writes(
                         rec,
@@ -69,13 +68,13 @@ impl Card {
                         },
                     )?;
                     for e in writes {
-                        assert_eq!(e[0], op::WRITE);
-                        for i in 0..e[5] {
-                            let v = self.l1[&(e[4] + i)];
-                            self.gddr.insert((e[1], e[3] as u64 + i as u64), v);
+                        let m = Move::of(&e).filter(|m| m.op == MoveOp::Write).unwrap();
+                        for i in 0..m.len {
+                            let v = self.l1[&(m.l1 + i)];
+                            self.gddr
+                                .insert((m.channel, u64::from(m.offset) + u64::from(i)), v);
                         }
                     }
-                    at += n;
                 }
             }
         }
@@ -94,7 +93,7 @@ impl Card {
     fn at(t: &DramTensor, [r, c]: [usize; 2]) -> (u32, u64) {
         let range = t.tile(r / 32, c / 32);
         (
-            range.channel().index() as u32,
+            u32::from(range.channel().index()),
             range.offset() + TILE_DATA + (face_index(r % 32, c % 32) * Self::bytes(t)) as u64,
         )
     }
@@ -333,11 +332,13 @@ fn a_segment_scatter_needs_its_counts_and_its_index_copies() {
             let Step::Transfer { batches, .. } = &mut job[0] else {
                 unreachable!()
             };
-            for e in batches[0].write.iter_mut() {
-                if e[0] == record::SCATTER_ROWS {
-                    e[2] = 8;
-                    e[7] &= record::SCATTER_ROWS_BF16;
-                }
+            for e in &mut batches[0].write {
+                record::ScatterRows::edit(e, |s| {
+                    s.count = 8;
+                    // Its flags alone, without the range.
+                    let bf16 = record::ScatterRowsFlags::BF16.bits();
+                    s.word = record::ScatterRowsWord::from_bits(s.word.bits() & bf16);
+                });
             }
         }
     };
@@ -439,7 +440,7 @@ fn run_dense_mover(table: &DramTensor, jobs: &[Job]) -> HashMap<(u32, u64), u32>
     for tr in 0..rt {
         for j in 0..ct {
             let t = table.tile(tr, j);
-            let ch = t.channel().index() as u32;
+            let ch = u32::from(t.channel().index());
             // The header: not a datum.
             for k in 0..TILE_DATA / 4 {
                 gddr.insert((ch, t.offset() + 4 * k), 0);
@@ -461,35 +462,38 @@ fn run_dense_mover(table: &DramTensor, jobs: &[Job]) -> HashMap<(u32, u64), u32>
         assert_eq!(*depth, 2);
         for b in batches {
             for e in &b.read {
-                match e[0] {
-                    op::READ => {
-                        assert_eq!(e[5] % 4, 0);
-                        for k in 0..e[5] / 4 {
-                            // A slot's bytes past its datums hold nothing the copy keeps.
-                            let at = (e[1], e[3] as u64 + 4 * k as u64);
-                            let v = gddr.get(&at).copied().unwrap_or(0);
-                            l1.insert(e[4] + 4 * k, v);
+                if let Some(m) = Move::of(e).filter(|m| m.op == MoveOp::Read) {
+                    assert_eq!(m.len % 4, 0);
+                    for k in 0..m.len / 4 {
+                        // A slot's bytes past its datums hold nothing the copy keeps.
+                        let at = (m.channel, u64::from(m.offset) + 4 * u64::from(k));
+                        let v = gddr.get(&at).copied().unwrap_or(0);
+                        l1.insert(m.l1 + 4 * k, v);
+                    }
+                } else if let Some(t) = Tilize::of(e).filter(|t| t.op == TilizeOp::Untilize) {
+                    assert_eq!(t.valid, 0, "every row and column valid");
+                    for i in 0..32u32 {
+                        for c in 0..32u32 {
+                            let from = t.slot + 4 * face_index(i as usize, c as usize) as u32;
+                            let v = *l1.get(&from).expect("an untilize of what B read");
+                            l1.insert(t.block + i * t.stride + 4 * c, v);
                         }
                     }
-                    op::UNTILIZE => {
-                        assert_eq!(e[4], 0, "every row and column valid");
-                        for i in 0..32u32 {
-                            for c in 0..32u32 {
-                                let from = e[3] + 4 * face_index(i as usize, c as usize) as u32;
-                                let v = *l1.get(&from).expect("an untilize of what B read");
-                                l1.insert(e[1] + i * e[2] + 4 * c, v);
-                            }
-                        }
-                    }
-                    other => panic!("a read entry {other:#x}"),
+                } else {
+                    panic!("a read entry {:#x}", e[0]);
                 }
             }
             for e in &b.write {
-                assert_eq!(e[0], op::WRITE, "NC only writes");
-                assert_eq!(e[3] % 64, e[4] % 64, "a write's two ends congruent mod 64");
-                for k in 0..e[5] / 4 {
-                    let v = *l1.get(&(e[4] + 4 * k)).expect("a write of what B laid out");
-                    let at = (e[1], e[3] as u64 + 4 * k as u64);
+                let m = Move::of(e).filter(|m| m.op == MoveOp::Write);
+                let m = m.expect("NC only writes");
+                assert_eq!(
+                    m.offset % 64,
+                    m.l1 % 64,
+                    "a write's two ends congruent mod 64"
+                );
+                for k in 0..m.len / 4 {
+                    let v = *l1.get(&(m.l1 + 4 * k)).expect("a write of what B laid out");
+                    let at = (m.channel, u64::from(m.offset) + 4 * u64::from(k));
                     assert!(out.insert(at, v).is_none(), "{at:?} written twice");
                 }
             }
@@ -508,7 +512,7 @@ fn todays_places(table: &DramTensor, dense: &DramTensor) -> HashMap<(u32, u64), 
         for c in 0..32 * ct {
             let to = dense.tile(r, c / 1024);
             let at = to.offset() + TILE_DATA + 4 * (c % 1024) as u64;
-            want.insert((to.channel().index() as u32, at), datum_id(r, c));
+            want.insert((u32::from(to.channel().index()), at), datum_id(r, c));
         }
     }
     want
@@ -635,16 +639,15 @@ fn dense_rows_census() {
             let c = &mut per[j % units];
             let side = |entries: &[[u32; 8]], c: &mut [usize; 5]| {
                 for e in entries {
-                    match e[0] {
-                        op::READ => {
-                            c[0] += 1;
-                            c[3] += e[5] as usize;
-                        }
-                        op::WRITE => {
+                    match Move::of(e) {
+                        Some(m) if m.op == MoveOp::Write => {
                             c[1] += 1;
-                            c[4] += e[5] as usize;
+                            c[4] += m.len as usize;
                         }
-                        _ => c[0] += 1,
+                        m => {
+                            c[0] += 1;
+                            c[3] += m.map_or(0, |m| m.len as usize);
+                        }
                     }
                 }
             };
@@ -694,7 +697,7 @@ fn dense_rows_census() {
             |item| (item / ct, item % ct),
             |item, half| {
                 let (r, j) = (item / ct, item % ct);
-                let at = TILE_DATA + (j % 32) as u64 * 128 + half * 64;
+                let at = tensix_isa::l1::SLOT_DATA + (j % 32) as u32 * 128 + half * 64;
                 Some((dense.tile(r, j / 32), at))
             },
             None,

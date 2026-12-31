@@ -175,9 +175,19 @@ fn partials(c: &Case, d: &burn_tt::TtDevice) -> [Vec<f32>; 3] {
     let m = c.groups * c.t;
     let bias = Tensor::<TtBackend, 4>::zeros([1, c.kv, m, c.len], d);
     tt_tests::kept::again("partial attention", || {
-        burn_tt::attention_partials(&c.q, &c.k, &c.v, &c.mask, &bias, None, c.scale(), c.lb, c.t)
-            .expect("the partials as one op")
-            .map(host)
+        burn_tt::attention_partials(&burn_tt::PartialAttention {
+            q: c.q.clone(),
+            k: c.k.clone(),
+            v: c.v.clone(),
+            mask: c.mask.clone(),
+            bias: bias.clone(),
+            blocks: None,
+            scale: c.scale(),
+            lb: c.lb,
+            t: c.t,
+        })
+        .expect("the partials as one op")
+        .map(host)
     })
 }
 
@@ -194,19 +204,19 @@ fn exact(c: &Case, [o, mm, ll]: &[Vec<f32>; 3], skip: Option<usize>) -> (Vec<f64
             let at = |j: usize| (i * nb + j) * t + row;
             let top = blocks
                 .iter()
-                .map(|&j| mm[at(j)] as f64)
+                .map(|&j| f64::from(mm[at(j)]))
                 .fold(-f64::from(f32::MAX), f64::max);
-            let gap = |j: usize| top - mm[at(j)] as f64;
+            let gap = |j: usize| top - f64::from(mm[at(j)]);
             let den: f64 = blocks
                 .iter()
-                .map(|&j| (-gap(j)).exp() * ll[at(j)] as f64)
+                .map(|&j| (-gap(j)).exp() * f64::from(ll[at(j)]))
                 .sum();
             let e_den: f64 = blocks
                 .iter()
-                .map(|&j| weight_error(gap(j), k, r) * ll[at(j)] as f64)
+                .map(|&j| weight_error(gap(j), k, r) * f64::from(ll[at(j)]))
                 .sum();
             for col in 0..dv {
-                let ov = |j: usize| o[at(j) * dv + col] as f64;
+                let ov = |j: usize| f64::from(o[at(j) * dv + col]);
                 let num: f64 = blocks.iter().map(|&j| (-gap(j)).exp() * ov(j)).sum();
                 let e_num: f64 = blocks
                     .iter()
@@ -229,7 +239,7 @@ fn outside(got: &[f32], want: &[f64], bound: &[f64]) -> (usize, f64) {
     let mut worst = 0f64;
     let mut n = 0;
     for ((&g, &w), &b) in got.iter().zip(want).zip(bound) {
-        let e = (g as f64 - w).abs();
+        let e = (f64::from(g) - w).abs();
         worst = worst.max(e / b.max(f64::MIN_POSITIVE));
         if e.is_nan() || e > b {
             n += 1;
@@ -296,8 +306,8 @@ fn a_chunks_rows_are_their_blocks_combined_within_the_bound() {
                 named.iter().any(|w| w.starts_with("online attention")),
                 "the refusal was not named: {named:?}"
             );
-        })
-    })
+        });
+    });
 }
 
 /// The balance (`Session::attention_online`): six chains on four units,
@@ -329,8 +339,8 @@ fn chains_split_over_the_units_are_combined_within_the_bound() {
                 "{}: a merge without its last piece gave the same rows",
                 c.what
             );
-        })
-    })
+        });
+    });
 }
 
 /// A decode step's rows: one tile row a key/value head (its query heads the first rows, the rest
@@ -365,8 +375,8 @@ fn a_steps_few_chains_are_cut_over_every_unit_within_the_bound() {
                 let (n, _) = outside(&dropped, &want, &bound);
                 assert_eq!(n > 0, last_seen, "{}: the last piece left out", c.what);
             }
-        })
-    })
+        });
+    });
 }
 
 /// The online steps' SFPU trim (`tt_kernels::attention::OnlineTrim`, always taken): the scale
@@ -382,7 +392,7 @@ fn a_steps_few_chains_are_cut_over_every_unit_within_the_bound() {
 /// computed in column 0 alone, and by the first head's `c` for every head, change the bits.
 #[test]
 fn the_trimmed_steps_hold_the_bound_and_their_negative_controls_do_not() {
-    use tt_kernels::attention::probe_attn_trim_wrong;
+    use tt_kernels::attention::{probe_attn_trim_wrong, TrimFault};
     with_device(config(), |d| {
         burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
             let cases = [
@@ -392,21 +402,27 @@ fn the_trimmed_steps_hold_the_bound_and_their_negative_controls_do_not() {
                 case_dim(&d, 2, 4, 64, 256, 64, 120, false, 13, 64),
                 case_dim(&d, 2, 2, 96, 256, 64, 150, true, 17, 64),
             ];
-            let bits = |c: &Case, mode| {
-                probe_attn_trim_wrong(mode);
+            let bits = |c: &Case, fault| {
+                probe_attn_trim_wrong(fault);
                 let (out, jobs) = online(c, &c.mask);
-                probe_attn_trim_wrong(0);
+                probe_attn_trim_wrong(None);
                 assert!(jobs > 0, "{}: not one op", c.what);
                 out.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
             };
             for c in &cases {
                 check(c, &d);
-                let right = bits(c, 0);
-                for (mode, what) in [
-                    (1, "the O rescale in column 0 alone"),
-                    (2, "the O rescale by the first head's c for every head"),
+                let right = bits(c, None);
+                for (fault, what) in [
+                    (
+                        TrimFault::RescaleInOneColumn,
+                        "the O rescale in column 0 alone",
+                    ),
+                    (
+                        TrimFault::FirstHeadsRescale,
+                        "the O rescale by the first head's c for every head",
+                    ),
                 ] {
-                    let wrong = bits(c, mode);
+                    let wrong = bits(c, Some(fault));
                     let changed = wrong.iter().zip(&right).filter(|(a, b)| a != b).count();
                     println!(
                         "MEASURE {}: {what} changed {changed} of {}",
@@ -416,6 +432,6 @@ fn the_trimmed_steps_hold_the_bound_and_their_negative_controls_do_not() {
                     assert!(changed > 0, "{}: {what} left the bits", c.what);
                 }
             }
-        })
-    })
+        });
+    });
 }

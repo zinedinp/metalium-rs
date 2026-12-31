@@ -3,7 +3,7 @@
 //! `tt_models::moe::routed_experts_swiglu`).
 //!
 //! For each 32-row expert page `p` on its owning unit:
-//! - Phase 0 gathers 32 token rows from `dense_x` (`SELECT_ROWS_DENSE` + `op::TILIZE`) into
+//! - Phase 0 gathers 32 token rows from `dense_x` (`SelectRowsWord::dense` + `op::TILIZE`) into
 //!   `a_page` (eliminating standalone `x.select(0, pages.rows)`),
 //! - Phases 1 & 2 compute `g_page = a_page @ gate[e]` and `u_page = a_page @ up[e]` in L1,
 //! - Phase 3 computes `h_page = (silu(g_page) * u_page) * wp_col0` in L1 (F32 or BF16),
@@ -16,7 +16,7 @@
 //! - BF16 `h_page` matches an unfused oracle whose `h` is rounded to BF16 before `down`.
 //! - End-to-end `tt_models::moe::routed_experts_swiglu` on `Tt` (Fusion) eager and traced replay
 //!   with two distinct inputs/routings.
-//! - Negative controls: `probe_moe_fused(true, false)`, `probe_moe_fused(false, true)`, swapped
+//! - Negative controls: each `MoeFault` (`probe_moe_fused`), swapped
 //!   `page_rows`, and L1-overflow refusal (`Err(TensorError::Shape)` / `None`).
 //! - Silicon Qwen4 shape (`H=2048, ff=512, T=1024, E=16, k=8`, BFP8 `ByColumn`, 120 units).
 
@@ -24,12 +24,12 @@ use burn::tensor::{Int, Tensor, TensorData};
 use tensix_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::Fidelity;
-use tt_kernels::moe_fused::probe_moe_fused;
+use tt_kernels::moe_fused::{probe_moe_fused, MoeFault};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::kind_sfpu;
-use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Layout, Routed, TensorError};
+use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Grouped, Layout, Routed, TensorError};
 use tt_models::moe::{
-    routed_experts_swiglu, set_grouped_rows, DenseExperts, ExpertLayout, Routing,
+    probe::set_grouped_rows, routed_experts_swiglu, DenseExperts, ExpertLayout, Routing,
 };
 use tt_tests::kept::runs_again;
 use tt_ttsim::fork_scope;
@@ -157,7 +157,7 @@ struct Case {
 
 fn check_session_case(
     c: &Case,
-    probe: (bool, bool),
+    fault: Option<MoeFault>,
     swap_rows: bool,
     expect_equal: bool,
     label: &str,
@@ -224,24 +224,26 @@ fn check_session_case(
         if c.h_elem == Elem::BF16 {
             tt_kernels::tensor::probe_bf16_result(tt_kernels::matmul::Out::Bf16AsFp32);
         }
-        probe_moe_fused(probe.0, probe.1);
+        probe_moe_fused(fault);
         let d_fused = runs_again(s, "the experts", |s| {
             s.moe_grouped_fused(
                 &x,
-                &page_rows,
-                &wp,
-                &gate,
-                &up,
-                &down,
-                &pages.page_ids,
-                block,
+                tt_kernels::moe_fused::Experts {
+                    page_rows: &page_rows,
+                    wp: &wp,
+                    pid: &pages.page_ids,
+                    gate: &gate,
+                    up: &up,
+                    down: &down,
+                    block,
+                    skip,
+                },
                 Fidelity::HiFi4,
                 c.h_elem,
-                skip,
             )
             .unwrap()
         });
-        probe_moe_fused(false, false);
+        probe_moe_fused(None);
         #[cfg(not(feature = "silicon"))]
         if c.h_elem == Elem::BF16 {
             tt_kernels::tensor::probe_bf16_result(tt_kernels::matmul::Out::Bf16);
@@ -254,27 +256,31 @@ fn check_session_case(
         // --- Unfused oracle ---
         let xp = s.select_rows(&x, &pages.page_rows).unwrap();
         let g = s
-            .matmul_grouped_skipping(
-                &xp,
-                &gate,
-                &pages.page_ids,
-                block,
-                Routed::Columns,
+            .matmul_grouped(
+                &Grouped {
+                    a: &xp,
+                    b: &gate,
+                    pid: &pages.page_ids,
+                    block,
+                    mode: Routed::Columns,
+                    skip,
+                },
                 Fidelity::HiFi4,
                 Elem::F32,
-                skip,
             )
             .unwrap();
         let u = s
-            .matmul_grouped_skipping(
-                &xp,
-                &up,
-                &pages.page_ids,
-                block,
-                Routed::Columns,
+            .matmul_grouped(
+                &Grouped {
+                    a: &xp,
+                    b: &up,
+                    pid: &pages.page_ids,
+                    block,
+                    mode: Routed::Columns,
+                    skip,
+                },
                 Fidelity::HiFi4,
                 Elem::F32,
-                skip,
             )
             .unwrap();
         let su = s
@@ -334,13 +340,15 @@ fn check_session_case(
         };
         let d_ref = s
             .matmul_grouped_dense(
-                &h,
-                &down,
-                &pages.page_ids,
-                block,
-                Routed::Rows,
+                &Grouped {
+                    a: &h,
+                    b: &down,
+                    pid: &pages.page_ids,
+                    block,
+                    mode: Routed::Rows,
+                    skip,
+                },
                 Fidelity::HiFi4,
-                skip,
             )
             .unwrap();
         let y_ref = s.combine_dense(&d_ref, &pages.slot_of).unwrap();
@@ -389,7 +397,7 @@ fn fused_moe_matches_unfused_bfp8_by_column() {
         h_elem: Elem::F32,
         units: 8,
     };
-    check_session_case(&c, (false, false), false, true, "BFP8 ByColumn fused MoE");
+    check_session_case(&c, None, false, true, "BFP8 ByColumn fused MoE");
 }
 
 #[test]
@@ -410,13 +418,7 @@ fn fused_moe_matches_unfused_f32_mixed_layouts() {
         h_elem: Elem::F32,
         units: 8,
     };
-    check_session_case(
-        &mixed,
-        (false, false),
-        false,
-        true,
-        "mixed layout BFP8 fused MoE",
-    );
+    check_session_case(&mixed, None, false, true, "mixed layout BFP8 fused MoE");
 
     // All Interleaved FP32 on the same second synthetic shape.
     let f32_case = Case {
@@ -428,13 +430,7 @@ fn fused_moe_matches_unfused_f32_mixed_layouts() {
         seed: 303,
         ..mixed
     };
-    check_session_case(
-        &f32_case,
-        (false, false),
-        false,
-        true,
-        "Interleaved F32 fused MoE",
-    );
+    check_session_case(&f32_case, None, false, true, "Interleaved F32 fused MoE");
 }
 
 #[test]
@@ -454,7 +450,7 @@ fn fused_moe_bf16_h_page_matches_quantized_oracle() {
         h_elem: Elem::BF16,
         units: 8,
     };
-    check_session_case(&c, (false, false), false, true, "BF16 h_page fused MoE");
+    check_session_case(&c, None, false, true, "BF16 h_page fused MoE");
 }
 
 #[test]
@@ -474,9 +470,9 @@ fn fused_moe_negative_controls_and_overflow() {
         h_elem: Elem::F32,
         units: 8,
     };
-    check_session_case(&base, (true, false), false, false, "skip_wp");
-    check_session_case(&base, (false, true), false, false, "drop_u");
-    check_session_case(&base, (false, false), true, false, "swapped page_rows");
+    check_session_case(&base, Some(MoeFault::SkipWeights), false, false, "skip_wp");
+    check_session_case(&base, Some(MoeFault::DropUp), false, false, "drop_u");
+    check_session_case(&base, None, true, false, "swapped page_rows");
 
     // Oversized shape must refuse cleanly with TensorError::Shape and `fits` returns false.
     assert!(!tt_kernels::moe_fused::fits(
@@ -501,16 +497,18 @@ fn fused_moe_negative_controls_and_overflow() {
         let err = s
             .moe_grouped_fused(
                 &x,
-                &pr,
-                &wp,
-                &g,
-                &u,
-                &d,
-                &pid,
-                ff / 32,
+                tt_kernels::moe_fused::Experts {
+                    page_rows: &pr,
+                    wp: &wp,
+                    pid: &pid,
+                    gate: &g,
+                    up: &u,
+                    down: &d,
+                    block: ff / 32,
+                    skip: None,
+                },
                 Fidelity::HiFi4,
                 Elem::F32,
-                None,
             )
             .expect_err("oversized shape must refuse");
         assert!(
@@ -582,7 +580,7 @@ fn fused_moe_routed_experts_swiglu_and_trace_replay() {
             .unwrap()
             .to_vec::<f32>()
             .unwrap();
-        let eager2 = routed_experts_swiglu(layout, &experts, x2.clone(), &r2)
+        let eager2 = routed_experts_swiglu(layout, &experts, x2, &r2)
             .expect("routed_experts_swiglu")
             .try_into_data()
             .unwrap()
@@ -662,7 +660,7 @@ fn fused_moe_qwen4_shape_f32_and_bf16() {
         };
         check_session_case(
             &c,
-            (false, false),
+            None,
             false,
             true,
             &format!("Qwen4 shape (h_elem={h_elem:?})"),

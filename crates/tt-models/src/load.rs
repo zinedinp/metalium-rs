@@ -14,7 +14,6 @@
 //! The dtype is the file's: `burn-store` builds each parameter with `Tensor::from_data(data,
 //! (device, snapshot.dtype))`, so a BF16 checkpoint becomes a BF16 model. Nothing here casts.
 
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -72,44 +71,51 @@ pub struct Loaded {
 }
 
 /// Why a load was refused.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum LoadError {
     /// The weights are not there; `cargo xtask fetch-weights` puts them in place.
+    #[error("{} does not exist: run `cargo xtask fetch-weights` first", .0.display())]
     NotFetched(PathBuf),
     /// The file could not be read; the text names it.
+    #[error("the checkpoint could not be read: {0}")]
     Store(String),
     /// The file and the module disagree; each entry names the tensor and the disagreement.
+    #[error("the checkpoint does not match the model ({} problems):{}", .0.len(), listed(.0))]
     Mismatch(Vec<String>),
+    /// A card refused `what` of the load, or builds were stopped before it
+    /// ([`burn_tt::stop_builds`]).
+    #[error("{what}: {error}")]
+    Device {
+        what: String,
+        error: burn_tt::TtError,
+    },
 }
 
-impl fmt::Display for LoadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            LoadError::NotFetched(p) => write!(
-                f,
-                "{} does not exist: run `cargo xtask fetch-weights` first",
-                p.display()
-            ),
-            LoadError::Store(e) => write!(f, "the checkpoint could not be read: {e}"),
-            LoadError::Mismatch(m) => {
-                write!(
-                    f,
-                    "the checkpoint does not match the model ({} problems):",
-                    m.len()
-                )?;
-                for line in m.iter().take(24) {
-                    write!(f, "\n  {line}")?;
-                }
-                if m.len() > 24 {
-                    write!(f, "\n  ... and {} more", m.len() - 24)?;
-                }
-                Ok(())
-            }
+impl LoadError {
+    /// A card's refusal of `what`.
+    pub(crate) fn device(what: impl Into<String>) -> impl FnOnce(burn_tt::TtError) -> Self {
+        move |error| LoadError::Device {
+            what: what.into(),
+            error,
         }
     }
 }
 
-impl std::error::Error for LoadError {}
+/// An error once builds were stopped ([`burn_tt::stop_builds`]): for a load to call between its slow
+/// steps.
+pub(crate) fn may_load() -> Result<(), LoadError> {
+    burn_tt::may_build().map_err(LoadError::device("loading the checkpoint"))
+}
+
+/// The first of a [`LoadError::Mismatch`]'s disagreements, a line each, and how many more there are.
+fn listed(all: &[String]) -> String {
+    const MOST: usize = 24;
+    let mut lines: String = all.iter().take(MOST).map(|l| format!("\n  {l}")).collect();
+    if all.len() > MOST {
+        lines += &format!("\n  ... and {} more", all.len() - MOST);
+    }
+    lines
+}
 
 /// A file of a checkpoint mapped into memory. An error to open or to read it names the file.
 #[derive(Debug)]
@@ -156,7 +162,7 @@ impl std::ops::Deref for MappedFile {
 pub fn load_safetensors<B: Backend, M: Module<B>>(
     model: &mut M,
     path: &Path,
-    layout: &Layout,
+    layout: &Layout<'_>,
 ) -> Result<Loaded, LoadError> {
     load_safetensors_shards(model, &[path.to_path_buf()], layout)
 }
@@ -168,19 +174,12 @@ pub struct ShardNames(Vec<(PathBuf, Vec<(String, u64)>)>);
 
 impl ShardNames {
     pub fn read(paths: &[PathBuf]) -> Result<Self, LoadError> {
-        if let Some(absent) = paths.iter().find(|p| !p.exists()) {
-            return Err(LoadError::NotFetched(absent.clone()));
-        }
         let names = paths
             .iter()
             .map(|path| {
-                let err =
-                    |e: &dyn fmt::Display| LoadError::Store(format!("{}: {e}", path.display()));
-                let file = std::fs::File::open(path).map_err(|e| err(&e))?;
-                // SAFETY: the checkpoint is read only and is not written while it is loaded.
-                let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| err(&e))?;
-                let st = safetensors::SafeTensors::deserialize(&map).map_err(|e| err(&e))?;
-                let names = st
+                let file = MappedFile::open(path)?;
+                let names = file
+                    .tensors()?
                     .tensors()
                     .into_iter()
                     .map(|(n, v)| (n, v.data().len() as u64))
@@ -218,7 +217,7 @@ impl ShardNames {
 pub fn load_safetensors_shards<B: Backend, M: Module<B>>(
     model: &mut M,
     paths: &[PathBuf],
-    layout: &Layout,
+    layout: &Layout<'_>,
 ) -> Result<Loaded, LoadError> {
     if let Some(absent) = paths.iter().find(|p| !p.exists()) {
         return Err(LoadError::NotFetched(absent.clone()));
@@ -228,7 +227,7 @@ pub fn load_safetensors_shards<B: Backend, M: Module<B>>(
     let mut missing = Vec::new();
     let mut unused = Vec::new();
     for path in paths {
-        burn_tt::may_build().map_err(|e| LoadError::Store(e.to_string()))?;
+        may_load()?;
         let mut store = SafetensorsStore::from_file(path);
         if layout.pytorch {
             store = store.with_from_adapter(crate::pytorch_adapter::PyTorchAdapter);
@@ -244,7 +243,7 @@ pub fn load_safetensors_shards<B: Backend, M: Module<B>>(
         let result = model
             .load_from(&mut store)
             .map_err(|e| LoadError::Store(format!("{}: {e}", path.display())))?;
-        problems.extend(result.errors.iter().map(|e| e.to_string()));
+        problems.extend(result.errors.iter().map(std::string::ToString::to_string));
         applied.extend(result.applied);
         missing.extend(result.missing);
         unused.extend(result.unused);
@@ -332,8 +331,12 @@ pub fn load_mapped_shards<B: Backend, M: Module<B>>(
         containers: Vec::new(),
         consumed: std::collections::HashSet::new(),
         problems: Vec::new(),
+        stopped: None,
     };
     let model = model.map(&mut mapper);
+    if let Some(stopped) = mapper.stopped {
+        return Err(stopped);
+    }
     let mut problems = mapper.problems;
     let mut ignored = Vec::new();
     for shard in &shards {
@@ -371,6 +374,8 @@ struct FromShards<'a> {
     containers: Vec<String>,
     consumed: std::collections::HashSet<String>,
     problems: Vec<String>,
+    /// Why the parameters from here on are left as they are.
+    stopped: Option<LoadError>,
 }
 
 /// `n` values, value `k` made by `value(k)`, in parallel over runs of `row` values.
@@ -408,12 +413,10 @@ impl<B: Backend> ModuleMapper<B> for FromShards<'_> {
             Source::Widened(name) => (name, true),
             Source::Model => return param,
         };
-        if let Err(e) = burn_tt::may_build() {
-            let e = e.to_string();
-            // Once, not for every tensor that is left.
-            if self.problems.last() != Some(&e) {
-                self.problems.push(e);
-            }
+        if self.stopped.is_none() {
+            self.stopped = may_load().err();
+        }
+        if self.stopped.is_some() {
             return param;
         }
         // The container a field is entered with is the struct that holds it.
@@ -464,7 +467,7 @@ impl<B: Backend> ModuleMapper<B> for FromShards<'_> {
             u16::from_le_bytes([bytes[at], bytes[at + 1]])
         };
         let data = if width == 2 && widened {
-            let wide = |k| f32::from_bits((half(k) as u32) << 16);
+            let wide = |k| f32::from_bits(u32::from(half(k)) << 16);
             TensorData::new(decode_par(bytes.len() / 2, r.max(1), wide), want)
         } else if width == 2 {
             let kept = |k| burn::tensor::bf16::from_bits(half(k));
@@ -768,7 +771,7 @@ mod tests {
 
     /// A file of `(name, dtype, shape, bytes)` tensors.
     fn write_raw(path: &Path, tensors: &[(&str, safetensors::Dtype, Vec<usize>, Vec<u8>)]) {
-        let views: Vec<(String, safetensors::tensor::TensorView)> = tensors
+        let views: Vec<(String, safetensors::tensor::TensorView<'_>)> = tensors
             .iter()
             .map(|(n, d, s, b)| {
                 let view = safetensors::tensor::TensorView::new(*d, s.clone(), b).unwrap();

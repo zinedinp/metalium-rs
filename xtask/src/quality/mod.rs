@@ -7,25 +7,28 @@
 //! - It has no types. `x.unwrap()` counts whatever `x` is; `x.expect(a, b)` does not, because a method with two arguments
 //!   is not the standard one.
 //! - Code behind any `cfg` other than `test` counts, compiled or not, and a macro's body counts once, not per use.
-//! - `clippy::undocumented_unsafe_blocks` is the model for `undocumented_unsafe`, and differs a little. Clippy sees only
-//!   what one build compiles. It accepts a comment above the statement for a block one expression deep, this for any
-//!   depth of parentheses. This asks for words after `SAFETY:`.
+//! - `clippy::undocumented_unsafe_blocks` is denied, and `undocumented_unsafe` counts beside it what it cannot see:
+//!   Clippy sees only what one build compiles, so not another architecture's code nor, on a machine without the pinned
+//!   specification, the tests against its models. It accepts a comment above the statement for a block one expression
+//!   deep, this for any depth of parentheses. This asks for words after `SAFETY:`.
 //!
-//! Inline `#[cfg(test)]` modules count toward a file's length: the remedy for a long file is to move them out.
+//! Functions over `clippy.toml`'s 120 lines are not counted. Many are a table, one `match` or one instruction sequence and
+//! read best whole, and a ceiling on their number is met most easily by cutting one at a line.
+//! `cargo clippy --workspace -- -W clippy::too_many_lines` lists them, for a person to judge.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::util::workspace_root;
+use crate::cmd;
+use crate::toml;
+use crate::util::{in_parallel, workspace_root};
 
 mod docs;
 mod lexer;
 mod modules;
 mod ratchet;
 mod source;
-mod toml;
 
 #[cfg(test)]
 mod tests;
@@ -80,8 +83,25 @@ const GENERATED: &[&str] = &[
     "crates/tt-firmware/src/ttinsn_programs.in",
 ];
 
-/// The manifests without external dependencies, and the crates of this repository each may use.
-const DEPENDENCY_FREE: &[(&str, &[&str])] = &[("crates/tt-firmware/Cargo.toml", &["tensix-isa"])];
+/// What a crate that is built for the card may depend on, and nothing else.
+struct MayUse {
+    manifest: &'static str,
+    /// Crates of this stack, by path.
+    own: &'static [&'static str],
+    /// Crates of the registry, at the version `[workspace.dependencies]` gives.
+    external: &'static [&'static str],
+    /// The same, for its tests alone: the card's build has no `[dev-dependencies]`.
+    dev: &'static [&'static str],
+}
+
+/// The crates built for the card (docs/adr/0011-tensix-isa-takes-bitflags-and-nothing-else.md). `tensix-isa`, which
+/// takes `bitflags`, is a repository of its own.
+const FEW_DEPENDENCIES: &[MayUse] = &[MayUse {
+    manifest: "crates/tt-firmware/Cargo.toml",
+    own: &["tensix-isa"],
+    external: &[],
+    dev: &[],
+}];
 
 /// The crates whose input comes from outside: requests, the driver and the card.
 const OUTSIDE_INPUT_CRATES: &[&str] = &["crates/tt-device/", "crates/tt-kmd/", "crates/tt-serve/"];
@@ -338,16 +358,8 @@ fn is_source(path: &str) -> bool {
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("could not run git: {e}"))?;
-    if !out.status.success() {
-        let why = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("git {}: {}", args.join(" "), why.trim()));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    cmd::text(Command::new("git").args(args).current_dir(root))
+        .map_err(|e| format!("git {}: {e}", args.join(" ")))
 }
 
 /// The commit this branch started from.
@@ -380,37 +392,9 @@ fn repository_files(root: &Path) -> Result<BTreeSet<String>, String> {
         .collect())
 }
 
-/// Run `f` on each item, on every core, in order.
-fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let next = AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(16));
-    let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
-        let work = || {
-            let mut done = Vec::new();
-            while let Some((i, item)) = {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                items.get(i).map(|item| (i, item))
-            } {
-                done.push((i, f(item)));
-            }
-            done
-        };
-        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
-        workers
-            .into_iter()
-            .flat_map(|w| match w.join() {
-                Ok(done) => done,
-                Err(panic) => std::panic::resume_unwind(panic),
-            })
-            .collect()
-    });
-    done.sort_by_key(|(i, _)| *i);
-    done.into_iter().map(|(_, r)| r).collect()
-}
-
 fn read<'a>(root: &Path, files: impl Iterator<Item = &'a String>) -> Result<Texts, String> {
     let files: Vec<&String> = files.collect();
-    in_parallel(&files, |path| {
+    in_parallel(None, &files, |path| {
         std::fs::read_to_string(root.join(path))
             .map(|text| ((*path).clone(), text))
             .map_err(|e| format!("reading {path}: {e}"))
@@ -437,7 +421,7 @@ fn survey(texts: &Texts, exists: impl Fn(&str) -> bool) -> Result<Survey, String
     }
 
     let sources: Vec<(&String, &String)> = texts.iter().filter(|(p, _)| is_source(p)).collect();
-    let scanned = in_parallel(&sources, |(path, text)| {
+    let scanned = in_parallel(None, &sources, |(path, text)| {
         let is_config = path.ends_with("/config.rs") || path.contains("/config/");
         source::scan(text, is_config).map_err(|e| format!("{path}: {e}"))
     });
@@ -510,10 +494,11 @@ fn survey(texts: &Texts, exists: impl Fn(&str) -> bool) -> Result<Survey, String
             line,
         }));
     }
-    for (path, own) in DEPENDENCY_FREE {
-        for (line, dependency) in external_dependencies(&manifest(texts, path)?, own) {
+    for may in FEW_DEPENDENCIES {
+        let path = may.manifest;
+        for (line, dependency) in dependencies_past(&manifest(texts, path)?, may) {
             out.problems.push(format!(
-                "{path}:{line}: depends on {dependency}, and this crate stays without dependencies"
+                "{path}:{line}: depends on {dependency}, which this crate may not (docs/adr/0011-tensix-isa-takes-bitflags-and-nothing-else.md)"
             ));
         }
     }
@@ -527,8 +512,7 @@ fn manifest(texts: &Texts, path: &str) -> Result<toml::Document, String> {
     toml::parse(text).map_err(|e| format!("{path}: {e}"))
 }
 
-/// The lines of a manifest's `[lints]` tables that allow a Clippy lint, `undocumented_unsafe_blocks` aside: Clippy has it
-/// off by default, and [`Metric::UndocumentedUnsafe`] counts what it would find.
+/// The lines of a manifest's `[lints]` tables that allow a Clippy lint.
 fn allowed_lints(manifest: &toml::Document) -> Vec<usize> {
     manifest
         .entries
@@ -536,55 +520,70 @@ fn allowed_lints(manifest: &toml::Document) -> Vec<usize> {
         .filter(|e| {
             let path = e.path();
             let lint = path.strip_prefix(&["workspace"]).unwrap_or(&path);
-            let is_clippy = match lint {
-                ["lints", "clippy", name, ..] => *name != "undocumented_unsafe_blocks",
-                ["lints", "rust", "warnings", ..] => true,
-                _ => false,
-            };
+            let is_clippy = matches!(
+                lint,
+                ["lints", "clippy", _, ..] | ["lints", "rust", "warnings", ..]
+            );
             is_clippy && e.value.contains("\"allow\"")
         })
         .map(|e| e.line)
         .collect()
 }
 
-/// The dependencies a manifest declares, of any kind and for any target, other than `own` by path.
-fn external_dependencies(manifest: &toml::Document, own: &[&str]) -> Vec<(usize, String)> {
+/// The dependencies a manifest declares, of any kind and for any target, that `may` does not name for it: each with its first
+/// line, in order.
+fn dependencies_past(manifest: &toml::Document, may: &MayUse) -> Vec<(usize, String)> {
     let is_kind = |s: &str| {
         matches!(
             s.replace('_', "-").as_str(),
             "dependencies" | "dev-dependencies" | "build-dependencies"
         )
     };
-    let tables = manifest.tables.iter().map(|t| (t.path(), t.line, None));
-    let entries = manifest
-        .entries
-        .iter()
-        .map(|e| (e.path(), e.line, Some(e.value.as_str())));
+    let inside = |path: Vec<&str>| match path[..] {
+        ["target", _, ref rest @ ..] => rest.iter().map(|s| (*s).to_string()).collect(),
+        ref all => all.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
+    };
     let mut out = Vec::new();
+    // Each dependency's place (its table, then its name), first line and what is said of it, without spaces: one may be
+    // `name = {..}`, `name.key = ..` or a table `[dependencies.name]` whose keys follow.
+    let mut declared: BTreeMap<Vec<String>, (usize, String)> = BTreeMap::new();
+    let tables = manifest.tables.iter().map(|t| (t.path(), t.line, None));
+    let entries = manifest.entries.iter();
+    let entries = entries.map(|e| (e.path(), e.line, Some(e.value.as_str())));
     for (path, line, value) in tables.chain(entries) {
-        let inside = match path[..] {
-            ["target", _, ref rest @ ..] => rest,
-            ref all => all,
-        };
-        match (inside, value) {
+        let place = inside(path.clone());
+        match (&place[..], value) {
             ([kind], Some(table)) if is_kind(kind) && table != "{}" => {
                 out.push((line, table.to_string()));
             }
-            // `[dependencies.name]`, whose keys follow.
-            ([kind, name], None) if is_kind(kind) && !own.contains(name) => {
-                out.push((line, (*name).to_string()));
-            }
-            ([kind, name], Some(value))
-                if is_kind(kind)
-                    && !(own.contains(name)
-                        && value.contains("path")
-                        && !value.contains("version")) =>
-            {
-                out.push((line, (*name).to_string()));
+            ([kind, _, keys @ ..], _) if is_kind(kind) => {
+                let place = path[..path.len() - keys.len()].iter();
+                let place = place.map(|s| (*s).to_string()).collect();
+                let (first, said) = declared.entry(place).or_insert((line, String::new()));
+                *first = line.min(*first);
+                if let Some(value) = value {
+                    let key: String = keys.iter().map(|k| format!("{k}=")).collect();
+                    said.push_str(&format!("{key}{value};").replace(' ', ""));
+                }
             }
             _ => {}
         }
     }
+    for (place, (line, said)) in declared {
+        let name = place.last().expect("a place ends in the dependency's name");
+        let own = may.own.contains(&name.as_str())
+            && said.contains("path=")
+            && !said.contains("version=");
+        let dev = may.dev.contains(&name.as_str())
+            && inside(place.iter().map(String::as_str).collect())[0].replace('_', "-")
+                == "dev-dependencies";
+        let external =
+            (dev || may.external.contains(&name.as_str())) && said.contains("workspace=true");
+        if !own && !external {
+            out.push((line, name.clone()));
+        }
+    }
+    out.sort();
     out
 }
 

@@ -1,11 +1,12 @@
 //! Element-wise ops, over whole buffers and over blocks.
 
 use crate::error::TtError;
-use crate::server::{unsupported, BlockArg, BufferId, DramBuffers, PowArg};
+use crate::server::{unsupported, BlockArg, BufferId, DramBuffers, Float, PowArg, Rounding};
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::matrix_eltwise::{ElementwiseMode, MatrixEltwiseOp, SrcPrecision};
 use tt_kernels::session::Session;
-use tt_kernels::tensor::Elem;
+use tt_kernels::sfpu::SfpuOp;
+use tt_kernels::tensor::{Elem, Numbers};
 
 impl DramBuffers {
     fn matrix_eltwise<T: tt_device::Transport>(
@@ -73,11 +74,7 @@ impl DramBuffers {
             (PowArg::Scalar(v), _) => PowExponent::Scalar(v),
             _ => unreachable!(),
         };
-        let c = s.pow(&tx, exp).map_err(TtError::from)?;
-        let dims = [c.rows, c.cols];
-        self.next += 1;
-        self.live.insert(self.next, c);
-        Ok((self.next, dims))
+        Ok(self.insert(s.pow(&tx, exp).map_err(TtError::from)?))
     }
 
     pub fn eltwise_spread<T: tt_device::Transport>(
@@ -101,7 +98,7 @@ impl DramBuffers {
     pub fn eltwise<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
-        kind: u32,
+        kind: SfpuOp,
         scalar: f32,
         a: BufferId,
         b: Option<BufferId>,
@@ -216,6 +213,74 @@ impl DramBuffers {
         Ok(self.insert_any(made))
     }
 
+    /// `values` in one tensor, for the ops of a trace to read each its own.
+    pub fn numbers<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        values: &[f32],
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let made = s.numbers(values).map_err(TtError::from)?;
+        self.newest = self.newest.next();
+        self.numbers.insert(self.newest, made);
+        Ok((self.newest, Numbers::dims(values.len())))
+    }
+
+    fn numbers_of(&self, id: BufferId) -> Result<&Numbers, TtError> {
+        self.numbers
+            .get(&id)
+            .ok_or_else(|| TtError::Device(format!("no numbers {id}")))
+    }
+
+    pub fn write_numbers<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        id: BufferId,
+        values: &[f32],
+    ) -> Result<(), TtError> {
+        s.write_numbers(self.numbers_of(id)?, values)
+            .map_err(TtError::from)
+    }
+
+    /// [`DramBuffers::eltwise_blocks_as`] of a `kind` with a number, which it reads: number `n.1` of those of `n.0`.
+    /// A BF16 `a` is widened first, and its result rounded once: bit for bit the op with the number built in.
+    pub fn eltwise_with_number<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        kind: SfpuOp,
+        a: BlockArg,
+        n: (BufferId, usize),
+        round: Rounding,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let number = self.numbers_of(n.0)?.at(n.1).map_err(TtError::from)?;
+        let narrow = self.is_bf16(a.id);
+        let out = match narrow {
+            true => Some(Elem::BF16),
+            false => round.elem(),
+        };
+        let wide = match narrow {
+            true => Some(self.cast_block(s, a, Float::F32)?.0),
+            false => None,
+        };
+        let block = match wide {
+            Some(id) => BlockArg {
+                id,
+                at: [0, 0],
+                dims: a.dims,
+            },
+            None => a,
+        };
+        let operand = tt_kernels::tensor::BlockOperand {
+            tensor: self.get(block.id)?,
+            at: block.at,
+            dims: block.dims,
+        };
+        let made = s.eltwise_with_number(kind, operand, &number, out);
+        if let Some(id) = wide {
+            self.free(s, id);
+        }
+        Ok(self.insert_any(made?))
+    }
+
     pub fn rope_blocks<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
@@ -223,7 +288,7 @@ impl DramBuffers {
         cos: BlockArg,
         sin: BlockArg,
         head: usize,
-        bf16: bool,
+        out: Float,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let block = |b: BlockArg| -> Result<tt_kernels::tensor::BlockOperand<'_>, TtError> {
             Ok(tt_kernels::tensor::BlockOperand {
@@ -232,13 +297,9 @@ impl DramBuffers {
                 dims: b.dims,
             })
         };
-        let elem = match bf16 {
-            true => tt_kernels::tensor::Elem::BF16,
-            false => tt_kernels::tensor::Elem::F32,
-        };
-        let out = s
-            .rope_as(block(x)?, block(cos)?, block(sin)?, head, elem)
+        let made = s
+            .rope_as(block(x)?, block(cos)?, block(sin)?, head, out.elem())
             .map_err(TtError::from)?;
-        Ok(self.insert_any(out))
+        Ok(self.insert_any(made))
     }
 }

@@ -25,7 +25,8 @@ Standards enforced by every workstream live in
 - **Full workspace scope:** Cover all runtime/library crates (`tt-isa`, `tt-firmware`, `tt-firmware-images`,
   `tt-device`, `tt-kmd`, `tt-layout`, `tt-kernels`, `burn-tt`, `tt-models`, `tt-serve`, `tt-quant`, `tt-mnist`,
   `tt-dummy`), plus `xtask` and `tt-tests` binary consolidation.
-- **Dependency policy:** Keep `tt-isa` and `tt-firmware` strictly dependency-free (`no_std`). Lightweight standard
+- **Dependency policy:** `tensix-isa` takes `bitflags`, its tests `proptest`, and `tt-firmware` nothing
+  ([ADR 0011](../adr/0011-tensix-isa-takes-bitflags-and-nothing-else.md)). Lightweight standard
   helper crates (`thiserror`, `bitflags`) are permitted in host crates where they cleanly eliminate boilerplate. Keep
   shared versions centralized in `[workspace.dependencies]` and preserve `check-no-sim-in-ship` and
   `check-no-flex-in-backend`.
@@ -38,12 +39,28 @@ Baseline measured across **591,276 LOC** (18 workspace crates + excluded `tt-fir
 | Category | Current state |
 |---|---|
 | **God files** | Files that do several jobs: `cargo xtask check-quality --list` names every file over 1,000 lines, and `xtask/quality-ratchet.toml` holds those over 2,500 with a reason each. |
-| **Soundness & safety (P0)** | One gap: a mesh group's `CardBuffers` points into engines that are also used through `&mut` (`W3.D`). Undocumented `unsafe`: 25 on the host. |
-| **Structural perf debt** | `Session::replay_inner` clones ~120 `Vec`s (~123 heap allocs/replay) to fight borrow-checker conflicts on the 145-field struct. |
-| **Trait deficit & duplication** | `tt-kernels` has **2 traits in 157.5k LOC** (`OpPadding`, `Microkernel`); `burn-tt` repeats 6× per-op `Engine` boilerplate and **35× `fn cast` (`Box<dyn Any>`)**; `tt-models` has 4 parallel traced runners (~8.6k LOC) with no shared trait, 6–7× duplicated `Mlp`/`RmsNorm`/`ToF32`/mmap-loader/KV-cache blocks, and two 400+ LOC copies of `ExpertBank`; `tt-serve` has 13+ `enum Model` switch tables. |
-| **Lints & CI gaps** | Three lints of `[workspace.lints]` still at `allow`, by sites on the host: `elided_lifetimes_in_paths` (90), `undocumented_unsafe_blocks` (25), `unsafe_op_in_unsafe_fn` (0, denied there); **330 allowed Clippy lints** (252 `too_many_arguments` up to 18 params, which the ratchet counts by themselves outside tests; 37 `type_complexity`); 245 functions over the 120 lines of `clippy.toml` (`too_many_lines`, off). |
-| **Panics, config & globals** | 1,208 non-test `.unwrap()`s, 25 non-test `.expect()`s and 5 `panic!()`s and their kin where outside input is read (`cargo xtask check-quality --list`); **151 non-test `env::var` reads** (56 `tt-kernels`, 36 `burn-tt`, 16 `xtask`, 43 in the other crates that have any); ~240+ non-test statics/thread-locals across `tt-kernels` (~185) and `burn-tt` (~57+); 132 unconditional `pub fn probe_*` hooks in `tt-kernels`. |
+| **Soundness & safety (P0)** | No known gap. Every `unsafe` has its proof, which Clippy (`undocumented_unsafe_blocks`, denied) and `check-quality` hold. |
+| **Duplication** | `tt-models` has an `Mlp` in four files (`vit.rs`, `llama/layer.rs`, `nn/mlp.rs`, `qwen35/layer.rs`). |
+| **Lints & CI gaps** | The lints that single places allow, by crate, are in `xtask/quality-ratchet.toml` (30 functions of host crates and firmware ask for more than seven arguments, tests not counted); 245 functions over the 120 lines of `clippy.toml` (`too_many_lines`, off). |
+| **Panics, config & globals** | Outside tests, 572 `.unwrap()`s (319 in `tt-kernels`, 150 in `tt-tests`, 75 in `xtask`), 16 `.expect()`s and no `panic!()` where outside input is read, and 53 `env::var` reads outside `config.rs` (none in `burn-tt`, 3 in `tt-kernels`); ~240+ non-test statics/thread-locals across `tt-kernels` (~185) and `burn-tt` (~57+); 132 unconditional `pub fn probe_*` hooks in `tt-kernels`. |
 | **Tests & tooling drag** | `tt-tests` builds **459 standalone integration test binaries** (208k LOC; 41–107 GB `target/debug`, forcing CI to delete ~20 GB of runner SDKs) with **169 copy-pasted `with_session` helpers**; `xtask` (19.9k LOC) has 8 manual CLI parsers, 3 JSON parsers (one with a UTF-8 slice panic), 27 `Command::new` sites, and missing card lock in `conformance --silicon`. |
+
+## Clippy's lints
+
+`[workspace.lints.clippy]` in `Cargo.toml`, and its copy in `crates/tt-firmware/Cargo.toml`, name those on beside
+Clippy's defaults. Of the stricter ones these are off, because following them would make the code worse:
+
+| Lint | Why it is off |
+|---|---|
+| `needless_pass_by_value` | A tensor passed by value is given up, and its GDDR with it ([ADR 0010](../adr/0010-a-tensor-holds-its-gddr-until-its-last-handle-drops.md)); Burn's operations take theirs so. Most findings are such handles, or things a function ends. |
+| `needless_collect` | Most findings start every thread before the first is joined, or end a borrow: without the `collect` the threads would run one after another. |
+| `match_same_arms` | Tables with one arm a case (formats, padding, opcodes) read better whole, each arm with its reason. |
+| `unused_self` | A method that takes a token by value shows that its holder may do the thing. |
+| `wildcard_imports` | The modules one file is split into use `super::*`, and see its private items through it. |
+| `borrow_as_ptr` | It wants `&raw const` where `ptr::eq(i.def(), &defs::MOP)` compares two references, and says less. |
+| `manual_assert` | An `if` with a `panic!` is as clear as an `assert!`. |
+| `default_trait_access` | `Default::default()` in a field says enough. |
+| `needless_for_each` | `for_each` at the end of a chain is as clear as a loop. |
 
 ## Order of work
 
@@ -56,8 +73,8 @@ number: each declares **disjoint Owned Files**, so agents work at once in worktr
    re-exports. A file stays as its module's root beside a folder of the same name (`dm.rs` beside `dm/`), so links to it
    and its history hold. Largest first.
 2. **Improve.** The rest of each scope: types, traits, errors, borrow splits, configuration, `unsafe` proofs. A
-   workstream starts this once its split is in and what it uses is there: `W1.D`'s primitives for `W2.*`, `W2.C`'s `SfpuOp`
-   for `W3.B` and `W3.E`, `W3.A`'s engine traits for `W3.C`, `W4.A` and `W4.B` for `W5.A`-`W5.D`.
+   workstream starts this once its split is in and what it uses is there: `W1.D`'s primitives for `W2.*`, `W3.A`'s
+   engine traits for `W3.C`, `W4.A` and `W4.B` for `W5.A`-`W5.D`.
 
 The numbers group the work by layer; the barrier at a layer's end lists the checks that all of it passes together.
 
@@ -72,7 +89,7 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
    - Byte-identical `TT_PROBE_TRACE_DIGEST=1` on `tt-kernels` and `burn-tt` moves.
    - Non-regression on `cargo xtask fw-size` (default and `--features profile`).
    - `<= 0.5%` regression on release silicon benches.
-4. Respect all 10 accepted ADRs ([0001](../adr/0001-llm-support-is-generic-across-architectures-not-model-specific.md)–[0010](../adr/0010-a-tensor-holds-its-gddr-until-its-last-handle-drops.md)) and `AGENTS.md` contracts.
+4. Respect all 11 accepted ADRs ([0001](../adr/0001-llm-support-is-generic-across-architectures-not-model-specific.md)–[0011](../adr/0011-tensix-isa-takes-bitflags-and-nothing-else.md)) and `AGENTS.md` contracts.
 5. **Open pull requests:** `#90`–`#94` are drafts from a contributor's fork. Where a split moved the code they change,
    the new places go to that fork as a pull request; do not make their changes here.
 
@@ -85,8 +102,8 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
 - **Scope**, each once `tt-firmware` takes the type:
   - `Descriptor::decode`, `record::Sink`, `record::expand*` and `PrefetchCursor`'s items refuse with a bare `u32`; give them `MoverError`, which is one word and compiles to the same code. The bare-word constants `dm::error::*` and `eth::mover::error::*` then go.
   - Remove the empty `profile` feature, which `tt-firmware` and `tt-firmware-images` still pass on.
-- **Left on purpose:** `expand_for` ([`dm/record/expand.rs`](https://github.com/zinedinp/tensix-isa/blob/master/crates/tensix-fw-abi/src/dm/record/expand.rs)) stays one function: a function a record, all `#[inline(always)]`, made both movers' images larger and moved their hot code. `L1Addr`, `MoverEntry` and enums for op and status words have no user that they would make safer: the words are matched beside raw list and L1 words. The `u32` encoders of `sfpu.rs` stay beside the typed layer in `tt-kernels/src/sfpu`. A `READ` or `WRITE` with words 6 or 7 set is not refused: the check would sit on the movers' hottest path.
-- **Gate:** `cargo test -p tt-isa`, `cargo clippy -p tt-isa --all-targets -- -D warnings`, `cargo xtask gen-isa --check`, `cargo xtask gen-cfg --check`, `cargo xtask fw-size`.
+- **Left on purpose:** `expand_for` ([`dm/record/expand.rs`](https://github.com/zinedinp/tensix-isa/blob/master/crates/tensix-fw-abi/src/dm/record/expand.rs)) stays one function: a function a record, all `#[inline(always)]`, made both movers' images larger and moved their hot code. `L1Addr`, `MoverEntry` and enums for op and status words have no user that they would make safer: the words are matched beside raw list and L1 words. The `u32` encoders of `sfpu.rs` stay beside the typed ones (`LReg::store`, `Destination`): a gate also encodes what they refuse. An entry stays `[u32; 8]` where it is stored, queued and sent, and word 0 is compared with `dm::op` as it is; its other words are read through its struct (`dm::words`, `dm::record`), except in `Entry::decode`'s arms for `READ`, `WRITE` and `WAIT`, where the struct changes the movers' code. A `READ` or `WRITE` with words 6 or 7 set is not refused: the check would sit on the movers' hottest path. The `KIND_*` bits of the mover's `op_kinds.rs` stay `u16` constants: one file packs and reads them, beside a length, and `tt-firmware` takes no `bitflags`. The flag words of `dm/record/` keep a few raw bit tests (`GatherWord::b_transpose_refused`, the refusals of `SelectRowsWord` and `ScatterRowsWord`): with `contains` there, `run_record` is laid out anew and some read loops grow, so compare each function's instructions with the base before changing one.
+- **Gate:** `cargo test -p tensix-isa`, `cargo clippy -p tensix-isa --all-targets -- -D warnings`, `cargo xtask gen-isa --check`, `cargo xtask gen-cfg --check`, `cargo xtask fw-size`.
 
 ### `W1.B` — `tt-firmware` & `tt-firmware-images`: `tt-isa`'s types in the mover
 - **Owned files:** `crates/tt-firmware/src/**`, `crates/tt-firmware-images/src/**`, `crates/tt-firmware-images/build.rs`.
@@ -100,13 +117,10 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
 
 ### `W1.D` — `tt-kernels` shared argument types: what is left
 - **Scope:**
-  - The shared argument types are there: `tensor::{Operand, Product, ProductJobs}`, `matmul::{Arithmetic, KernelForm}`,
-    `attention::{Operands, Rows}`, `link::LinkEnd`. 81 functions outside `sfpu/` still ask for more than seven
-    arguments. The owner of each file moves them: `route` with `fidelity` becomes an `Arithmetic`, a tensor with its
-    transpose flag an `Operand`, and the routed and grouped products (`tensor/matmul_dram/{routed,grouped}.rs`), which
-    repeat twelve arguments six times, a struct of what is asked.
-  - Two argument lists stay for `burn-tt`'s card server, until it takes the types: `Session::attention_rows_with` and
-    `Session::matmul_dram_as`. `prng::role::UNIT` too.
+  - The shared argument types are there: `tensor::{Operand, Product, ProductJobs, Routes, Grouped, RoutedProduct,
+    GroupedProduct, BatchedProduct}`, `matmul::{Arithmetic, KernelForm}`, `attention::{Operands, Rows, Partials,
+    OnlineHeads}`, `moe_fused::Experts`, `link::LinkEnd`. `burn-tt`'s server passes them on. No function outside `sfpu/`
+    asks for more than seven arguments.
   - Print `memo::counts()` with `TT_HOST_TIMES` at the end of a serving run. Those of kernel
     programs have a bound (`memo::MOST`); another gets one only if it keeps growing.
 - **Gate:** `cargo test -p tt-kernels`, clippy clean.
@@ -125,75 +139,36 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 
 ---
 
-## Wave 2 — `tt-kernels` god-file decomposition, borrow splitting & trait convergence (7 parallel agents)
+## Wave 2 — `tt-kernels` god-file decomposition, borrow splitting & trait convergence (4 parallel agents)
 
-### `W2.A` — `Session`'s fields by use + `replay_inner` borrow-split alloc fix
+### `W2.A` — `Session`'s states and long functions
 - **Owned files:** `crates/tt-kernels/src/session.rs` (the struct, its modules and re-exports) and `crates/tt-kernels/src/session/**`.
 - **Scope:**
-  - Split 145-field `Session<T>` into owned sub-structs: `SessionConfig`, `TraceStore`, `HostIo`, `ResidencyState`, `TwinCache`, `AutotuneState`, `ProfileState`, `Units`.
-  - **Perf fix:** refactor `replay_inner` (`session/replay.rs`) to borrow `&self.traces` disjointly from `&mut self.units`/`&mut self.dev`, eliminating **~123 heap allocations per token replay** (`ut.calls.clone()` loop); direct-index `HostTimes::add` by `stage as usize`.
-  - Introduce active-unit typestate replacing ~100+ `resident`/`mover`/`capture`/`staging` `.unwrap()`/`.expect()` calls; replace nested `Result<Result<f64, String>, TensorError>` with `MeasurementOutcome`; fix poison-panicking `PROGRAM_METER`/`OP_PROGRAMS` locks.
-  - Migrate 24 `env::var` reads to `KernelConfig`; gate 52 `probe_*` fault injectors behind `#[cfg(any(test, feature = "test-probes"))]`.
-  - Replace 43 `too_many_arguments` with `*Params` structs; break up `store_trace` (357L), `end_trace_inner` (353L), `enqueue_work_inner` (344L), and `Session::open` (320L).
+  - Gate the `probe_*` fault injectors behind `#[cfg(any(test, feature = "test-probes"))]`.
+  - `ProgramCache::fingerprint` (`crates/tt-kernels/src/program_cache/transitions.rs`) is computed twice for a unit of a replay after another trace's, once to find the record and once to check it, which is 8 of the 12 allocations such a unit costs (`crates/tt-dummy/tests/replay_allocations.rs`).
 - **Gate:** Byte-identical `TT_PROBE_TRACE_DIGEST=1`, `cargo test -p tt-kernels`, silicon decode bench confirming reduced replay host time.
 
-### `W2.B` — `tensor/`: `DramTensor` encapsulation & cache cleanup
-- **Owned files:** `crates/tt-kernels/src/tensor.rs`, `crates/tt-kernels/src/tensor/**` (split; the products are in `tensor/matmul_dram/`).
+### `W2.B` — `tensor/`: its probes
+- **Owned files:** `crates/tt-kernels/src/tensor.rs`, `crates/tt-kernels/src/tensor/**` (the products are in `tensor/matmul_dram/`).
 - **Scope:**
-  - Encapsulate `DramTensor` fields (`rows`, `cols`, `elem`, `placement`) behind accessors + validated constructors and add RAII `ScopedDramTensor` guard.
-  - Adopt `free_list::IntervalFreeList`, `memo::MemoCache` (replacing 5 unbounded caches), and `KernelConfig` (removing panics on `TT_OPERAND_REUSE`/`TT_MATMUL_BLOCK`).
-  - Introduce `MatmulPrefetchSpec`/`RowStatSpec` removing 22 `too_many_arguments`.
-  - Split `softmax_short_rows` (`softmax_short.rs`, 369L), `row_statistic_apply_from` (`row_normalize.rs`, 364L), `gather_rows` (`gather.rs`, 336L), and `matmul_dram` (`matmul_dram.rs`, 316L).
-  - Gate 18 `PROBE_*` statics behind `test-probes`; wrap global `MEASURED`/`DISK` condvar state (`matmul_dram/{measured,thin,choices_file}.rs`) in `BlockChoiceStore`.
+  - Gate the `PROBE_*` statics behind `test-probes`.
 - **Gate:** `cargo test -p tt-kernels` + byte-identical `TT_PROBE_TRACE_DIGEST=1`.
 
-### `W2.C` — `sfpu/` (`SfpuOp` outside it, builder context)
+### `W2.C` — `sfpu/`: its negative controls
 - **Owned files:** `crates/tt-kernels/src/sfpu/**`.
 - **Scope:**
-  - Outside `sfpu/` an operation is still a `u32`: `tensor::Eltwise`, `tensor/padding.rs` (`zero_at_zero` and `produces`, both with a wildcard) and burn-tt. Move them to `sfpu::op_kind::SfpuOp`, then drop the `u32` functions of `sfpu/ops.rs` and `sfpu/ops/dispatch.rs`, which only convert.
-  - The gates' negative controls in `sfpu/solve.rs` and `sfpu/reduce/math.rs` (`probe_*`) are `thread_local!` flags a gate sets around a `Session` call: pass them down with the typed probes of `W2.E`.
+  - The two negative controls in `sfpu/reduce/math.rs` (`probe_*`) are `thread_local!` flags that `step324_route` sets around a `Session` call: make each a program of its own, as the unit-lower solve's wrong lane is.
 - **Gate:** `cargo test -p tt-kernels` + SFPU simulator gates.
 
 ### `W2.D` — `matmul/` + `tile_op/` convergence + encoder hygiene
 - **Owned files:** `crates/tt-kernels/src/{matmul.rs,matmul_order.rs,matmul/**,tile_op/**,datapath.rs,datapath/**,fpu.rs,source_banks.rs}`.
 - **Scope:**
-  - Break up `block_stream_kernel_subblocked` (`matmul/subblocked.rs`), `jobs` (`matmul/weight_stream/jobs.rs`) and `whole_pair_code` (`matmul/pair_order.rs`); deduplicate host tilize/detilize (`matmul/host_tilize.rs`) onto `tt-layout`.
-  - Adopt `MemoCache` (5 caches) and `KernelConfig` (removing `TT_PAIR_ORDER` panic and raw `u8` `PairOrder`/`DstMutation`/`DST_SUBBLOCKS`).
-  - Remove 13 `too_many_arguments` + `type_complexity` allows; replace `tile_op/reuse.rs` raw `u32` credit indices with `CreditSlot` enum.
-  - Replace ~330 repetitive encoder `.unwrap()` chains in `datapath/`, `fpu.rs` and `source_banks.rs` with a single infallible internal emit helper.
+  - `matmul/host_tilize.rs` knows FP32's face order beside `tensix-layout`, whose own path goes datum by datum: move the fast path (`tilize_serial`, `detilize_band`) there, and leave the threads here.
   - Converge matmul entry onto `TileOp`/`Microkernel` (retiring `matmul_on`'s host-staged path per `roadmap.md`).
 - **Gate:** `cargo test -p tt-kernels` + matmul simulator/silicon gates.
 
-### `W2.E` — Attention & fused-op family
-- **Owned files:** `crates/tt-kernels/src/{attention.rs,attention_bounded.rs,chosen_attention.rs,moe_fused.rs,hyper_fused.rs,delta_rule.rs,delta_blocks.rs,causal_conv.rs,softmax.rs,index.rs,sandwich.rs,block_cache.rs,matrix_eltwise.rs}` and the folders of the same names.
-- **Scope:**
-  - Unify the duplicated `Slots`/`plan_slots`/`fits`/`deal`/`kv_route` of `attention/plan.rs`, `attention_bounded.rs`, `attention_bounded/shape.rs` and `chosen_attention.rs`, and the 8 `shape_error`/`error`, which differ in their prefix.
-  - The split is in: `attention/{probe,plan,kernels,rows,partials,online}.rs`, `attention_bounded/{exp,shape,roles,share,merge,reference}.rs`, `delta_blocks/{raw,raw_kernels,split}.rs`, `hyper_fused/{norm_kernels,stream_norm,read_mix}.rs`, `index/{pick,select,dense,scatter}.rs`, `sandwich/{programs,boundary,reference}.rs`. The other owned files do one job each and stay whole.
-  - Decompose `moe_grouped_fused` (704L, 18 params), `build_kernels` (613L), `block_roles` (461L), `attention_rows_into` (456L, 16 params), `attention_partials` (393L, 14 params), `stream_norm` (334L), `hyper_read_mix` (328L), `attention_bounded` (286L, 14 params), `attention_online` (284L), and `delta_blocks_split` (261L).
-  - Replace all `too_many_arguments`/`type_complexity` allows and 3-`bool` `mix_accum_roles` with typed `*Spec` structs; replace raw `u8`/`u32` probe bitmasks with typed probes.
-- **Gate:** `cargo test -p tt-kernels` + attention/MoE/delta simulator gates.
-
-### `W2.F` — Compiler, graph, residency, barriers & program cache
-- **Owned files:** `crates/tt-kernels/src/{residency.rs,barriers.rs,program_cache.rs,graph.rs,plan_store.rs,trace.rs,trace_snapshot.rs,startup.rs}`.
-- **Scope:**
-  - `residency.rs` (split into `residency/{from_capture,index,repeats,planner,fit,check,applied,verify,delivery,report,text,reference}.rs`): replace `mod access` raw `u16` + `NAMES` with `bitflags!`.
-  - `barriers.rs` (split into `barriers/{access,footprint,memory,analysis,checks,prune,reference}.rs`): replace `NONE = u32::MAX` sentinel (`barriers.rs`), 6 `BTreeMap::get_mut().unwrap()` (`barriers/memory.rs`), thread `join().expect()` (`barriers/analysis.rs`, `barriers/footprint.rs`), and `Box::leak` interner (`barriers/prune.rs`, also in `plan_store.rs`).
-  - `program_cache.rs` (split into `program_cache/{allocator,restore,transitions,log}.rs`): adopt `IntervalFreeList` in `program_cache/allocator.rs`.
-  - `trace.rs` is split into `trace/{capture,op_record,compress,encode,error,sections}.rs`.
-  - Unify parallel mappers onto `parallel::par_map`; migrate 20 `env::var` reads to `KernelConfig`; replace `Result<_, String>` with `KernelError`.
-- **Gate:** `cargo test -p tt-kernels` + residency/barrier/trace-snapshot simulator gates.
-
-### `W2.G` — `profile_mode`, `mesh` & `dm`/`link`/`channel`/`shard`/`runtime`
-- **Owned files:** `crates/tt-kernels/src/{profile_mode.rs,profile_mode/**,mesh.rs,mesh/**,mesh_trace.rs,dm.rs,dm/**,link.rs,link/**,shard.rs,channel.rs,channel/**,runtime.rs,runtime/**}`.
-- **Scope:**
-  - `profile_mode.rs` is split by subject into `profile_mode/` (`attribute`, `barriers`, `reads`, `pipes`, `samples`, `profiler`, `report`, ...): encapsulate ~90 raw `pub` fields on `ProfileReport`/`TraceSamples`/`OpInfo` (`profile_mode.rs`, `profile_mode/samples.rs`); replace stringly `CounterTable::named(&str)` (`profile_mode/counters.rs`) with an enum; cut `unit_pipes` (`profile_mode/pipes.rs`, 298L).
-  - `mesh.rs` is split into `mesh/{diagnose,error,exchange,lane,proof,stream,trace,transfers,workers}.rs`: fix `len_without_is_empty` (`mesh.rs`) and `mesh/meter.rs` `#![allow(clippy::needless_range_loop)]`.
-  - Box `Session<T>` inside `shard::Owner<T>` to eliminate `#[allow(clippy::large_enum_variant)]`.
-  - Remove 14 `too_many_arguments` (`link/{start,ring,queue}.rs` 11, `shard.rs` 3); migrate the `env::var` reads of `dm/{start,check,stall}.rs` and `mesh/stream.rs` to `KernelConfig`; replace `channel.rs`/`shard.rs` library `panic!` with `KernelError`.
-- **Gate:** `cargo test -p tt-kernels`, `cargo xtask profile` smoke test on existing profile capture.
-
 ### Wave 2 Barrier
-Merge `W2.A`–`W2.G`; tighten `crates/tt-kernels/src/lib.rs` (cut 55/57 `pub mod` down to minimal public surface +
+Merge `W2.A`–`W2.D`; tighten `crates/tt-kernels/src/lib.rs` (cut 55/57 `pub mod` down to minimal public surface +
 `pub(crate)`); update `xtask/quality-ratchet.toml`; verify byte-identical `TT_PROBE_TRACE_DIGEST=1`, `clippy`
 (host + silicon), `check-quality`, `cargo test --workspace`, `cargo xtask silicon --smoke --release --device 0`, and
 release silicon bench non-regression.
@@ -204,46 +179,27 @@ release silicon bench non-regression.
 
 ### `W3.A` — ids & argument groups of the device server
 - **Owned files:** `crates/burn-tt/src/{config.rs,error.rs,numerics.rs,matmul_mode.rs,scope.rs,registry.rs,topology.rs,report.rs,traffic.rs,profile.rs,probe.rs}`, `crates/burn-tt/src/server.rs` and `crates/burn-tt/src/server/**`.
-- **Scope:**
-  - `BufferId` is a `u64` with two meanings: the caller's process-wide number, and the engine's own that `server::Ids` turns it into. A type for the caller's would make a missed translation a compile error. The arguments both sides use (`BlockArg`, `RowGroup`, `BoundedSegment` in `server/args.rs`) must first say whose numbers they hold.
-  - `crates/burn-tt/src/config.rs` has the variables a device is opened, served and reported with. Ten more are read where they are used: `TT_CHAIN_REACH` and `TT_CHAIN_FUSION` (`fusion/mod.rs`), `TT_TRACE_FALLBACK` (`tensor/transfer.rs`), `TT_SCRATCH_SHARING` (`trace/inference.rs`), `TT_ROW_PRODUCTS`, `TT_RMS_NORM_SCALED` and `TT_SOFTMAX_ROWS` (`ops/`), `TT_ROW_PARALLEL`, `TT_TP_EXCHANGES` and `TT_TP_RESERVE_TILES` (`tp.rs`, `tp/layout.rs`): each moves there with its owner's workstream.
-  - Take the shared types of `tt-kernels` for how a product runs and for attention's operands, once they are there: `server/buffers/{matmul,moe,attention}.rs` and the same methods of `server/engine/{matmul,moe,attention}.rs`, `server/client/` and the three engines. They hold 26 of the 31 `too_many_arguments` left here, and the `a_transposed`/`b_transposed` flags.
-  - With `W3.B`, whose calls pass them: an element type for the `bf16`, `h_bf16` and `to_f16` flags, and named choices for `store`, `column` and `in_place`.
+- **Scope:** done.
 - **Gate:** `cargo test -p burn-tt` + `cargo xtask conformance --release` + the queue's cost (`queue_cost_medians`, `crates/burn-tt/src/server/queue/tests.rs`).
 
 ### `W3.B` — `ops/*` cleanup
 - **Owned files:** `crates/burn-tt/src/ops.rs` (the root: device results, module list, re-exports) and `crates/burn-tt/src/ops/**`.
-- **Scope:**
-  - Adopt `SfpuOp` (`W1.D`) instead of `kind: u32`.
-  - Remove the 8 `too_many_arguments` allows of `sink_attention.rs`, `grouped_matmul.rs`, `delta_rule.rs` and
-    `module/biased_attention.rs` with `W1.D`'s shared argument types, and `sandwich.rs`'s `type_complexity`, which needs
-    its callers in `tt-models` changed. The ninth, `max_pool2d_with_indices_backward`, has Burn's own signature.
+- **Scope:** done. The one `too_many_arguments` left, `max_pool2d_with_indices_backward`, has Burn's own signature.
 - **Gate:** `cargo test -p burn-tt` + `cargo xtask conformance --release`.
 
 ### `W3.C` — `tp.rs`: compact `Placed` enum & feature-gated probes
 - **Owned files:** `crates/burn-tt/src/tp.rs`, `crates/burn-tt/src/tp/{engine,experts,gather,heads,layout,place,probes,product,reserve,run,split_ops}.rs`.
-- **Scope:**
-  - Break up 184-LOC `row_product` (`crates/burn-tt/src/tp/product.rs`).
-  - Box cold variants of `tp::Placed` (shrinking 95%-case `Rep` from ~80B to 24B).
-  - Gate 15+ fault-injection `probe_*` hooks/statics behind `#[cfg(any(test, feature = "test-probes"))]`.
-  - Replace `ROW_PARALLEL: AtomicU8`, `dim: usize`, `PartDims` tuple, 4× `try_into().map_err(|_| unreachable!()).unwrap()`, `Box::leak` interner, `#![allow(clippy::needless_range_loop)]`, and 5 `too_many_arguments`.
+- **Scope:** done but for the `needless_range_loop` allow over the loops by card.
 - **Gate:** `cargo test -p burn-tt` + `step292_tp_engine` (sim).
 
 ### `W3.D` — `trace.rs` + `mesh_group.rs`: unified trace orchestration
-- **Owned files:** `crates/burn-tt/src/trace.rs`, `crates/burn-tt/src/trace/{device,inference,shared_state,training}.rs`, `crates/burn-tt/src/mesh_group.rs`, `crates/burn-tt/src/mesh_group/{card,collectives,state_traces,trace}.rs`, `crates/burn-tt/src/snapshot.rs`.
-- **Scope:**
-  - Extract a shared capture/retry orchestrator unifying `TracedInference`/`SharedStateTraces` with `GroupTrace`/`GroupStateTraces`.
-  - Replace raw `EngineSend` tuple, `out: bool`/`write: bool`, and 5 `type_complexity` allows; move `TT_SCRATCH_SHARING` to `BurnTtConfig`.
-  - `CardBuffers` (`crates/burn-tt/src/mesh_group/card.rs`) points into `CardEngine::buffers` (`server/card.rs`) while the engines are also reached by `&mut`: let the group own the cards' buffers, or share them, so that no pointer into an engine is kept.
+- **Owned files:** `crates/burn-tt/src/trace.rs`, `crates/burn-tt/src/trace/{capture,device,inference,passes,shared_state,training}.rs`, `crates/burn-tt/src/mesh_group.rs`, `crates/burn-tt/src/mesh_group/{card,collectives,state_traces,trace}.rs`, `crates/burn-tt/src/snapshot.rs`.
+- **Scope:** done but for `trace/training.rs`, whose step still checks and copies its updates by itself: `trace/capture.rs`'s `replacing` and `write_back` do the same for the other captures.
 - **Gate:** `cargo test -p burn-tt` + trace/mesh-group sim tests.
 
 ### `W3.E` — `fusion/`, `tensor.rs`, `views.rs`, `storage.rs` & `generated/ops.rs` cleanup
 - **Owned files:** `crates/burn-tt/src/{fusion/**,tensor.rs,tensor/**,views.rs,storage.rs,random.rs,unsupported.rs,lib.rs}`, `xtask/src/gen_burn.rs`, `crates/burn-tt/src/generated/ops.rs` (regenerated via `cargo xtask gen-burn-ops`).
-- **Scope:**
-  - Box `Dag(Box<DagMatch>)` and `Chain(Box<ChainMatch>)` in `TtOptimization`/`TtOptimizationState`; break up `execute_dag` (206L) and `execute_chain` (171L) (both in `crates/burn-tt/src/fusion/execute.rs`), and `ChainFuser::step` (201L); adopt `SfpuOp` in `DagLink`.
-  - Deduplicate 2× `fn transposed<T>` in `crates/burn-tt/src/tensor/transfer.rs`; replace stringly `Cell::derived` `String` keys with `enum DerivedKey`; remove unused `_v` param and `#[allow(dead_code)]` on `Buffer::parent` (`crates/burn-tt/src/tensor/buffer.rs`); move `TT_TRACE_FALLBACK` to `BurnTtConfig`.
-  - Replace `storage.rs` bare `assert!` with `unsupported::fail`.
-  - Update `xtask/src/gen_burn.rs` to eliminate all 30 `#[allow(unused_imports)]` in `generated/ops.rs`.
+- **Scope:** done.
 - **Gate:** `cargo xtask gen-burn-ops --check`, `cargo xtask burn-coverage --check`, `cargo test -p burn-tt`.
 
 ### Wave 3 Barrier
@@ -254,11 +210,6 @@ Merge `W3.A`–`W3.E`; update `xtask/quality-ratchet.toml`; run `gen-burn-ops --
 ---
 
 ## Wave 4 — `tt-models` shared abstractions & independent upper crates (5 parallel agents)
-
-### `W4.A` — `tt-models` shared parts: what is left
-- **Owned files:** `crates/tt-models/src/{moe.rs,attention_sinks.rs,delta_bound.rs,fp8.rs,parallel.rs}`.
-- **Scope:** Replace the 5 process-wide atomics in `moe.rs` with `MoeConfig` (gates set them between models of one process); 7 `too_many_arguments` (`attention_sinks.rs` 2, `delta_bound.rs` 4, `fp8.rs` 1); `parallel.rs` `single_range_in_vec_init`.
-- **Gate:** `cargo test -p tt-models --lib`.
 
 ### `W4.C` — `tt-quant` on the shared loader
 - **Owned files:** `crates/tt-quant/src/**`.
@@ -279,28 +230,20 @@ Merge `W4.A`–`W4.E`; update `xtask/quality-ratchet.toml`; verify workspace bui
 
 ### `W5.A` — `tt-models` (`inkling`, `llama`, `gemma4`, `moss_image`, `vit`)
 - **Owned files:** `crates/tt-models/src/{inkling.rs,inkling/**}`, `inkling_dspark.rs`, `llama.rs`, `llama/**`, `gemma4.rs`, `moss_image/**`, `vit.rs`.
-- **Scope:** Replace `Mutex::lock().unwrap()` and the `.expect()`s and `panic!`s of the storing paths (`Llama::for_inference`, a dense layer dealt over two cards) with `LoadError`/`GenerateError`; remove the `static ROUTED` global (`inkling/moe.rs`) and 5 `too_many_arguments` (`inkling` 3, `llama/layer.rs`, `gemma4.rs`).
-- **Gate:** `cargo test -p tt-models --lib` + model unit checks.
+- **Left on purpose:** the two panics on a card's refusal that remain, in `RingLink::all` (`parallel.rs`) and where a KV cache is placed by heads (`kv_cache.rs`): both are called amid Burn ops, which panic on the same refusals and return no `Result`, so a typed error in these two would not make a pass fallible.
 
 ### `W5.B` — `tt-models` (`qwen35`, `qwen4`)
 - **Owned files:** `crates/tt-models/src/qwen35.rs`, `crates/tt-models/src/qwen35/**`, `crates/tt-models/src/qwen4/**`.
-- **Scope:** Break up `layers_pass` (359L, `qwen4/model/fixed.rs`) and `GatedDeltaNet::pass` (193L, `qwen35/delta_net.rs`); replace the `expect()`/`panic!()` on `Option`-field stage state with stage typestate enum (`FirstStage`/`MiddleStage`/`LastStage`); remove `static SAID` and 3 `too_many_arguments`.
-- **Gate:** `cargo test -p tt-models --lib` + Qwen3.5/Qwen4 unit checks.
+- **Left on purpose:** a stage's `Option` fields (`embed_tokens`, `norm`, `lm_head`, the n-gram layer). Their names are the paths of the checkpoint's tensors and of saved quantization plans, which an enum of the stage's role would change; the `expect()`s on them state what the loader made.
 
 ### `W5.C` — `tt-models` (`glimmer`)
 - **Owned files:** `crates/tt-models/src/glimmer.rs`, `crates/tt-models/src/glimmer/**`, `crates/tt-models/src/bin/glimmer_acceptance.rs`.
-- **Scope:** Make the sharded load (`glimmer/sharded`) end when builds are stopped; replace 17 prod `unwrap()`/`expect()` in `glimmer.rs` and 6 `too_many_arguments`/`type_complexity`.
-- **Gate:** `cargo test -p tt-models --lib` + Glimmer unit checks.
+- **Left on purpose:** `Weights::joined` and `Storage`'s embedding table have no error: a mapped checkpoint's tensors are checked when it is opened, and the table is uploaded as Burn uploads any tensor. The `expect()`s left state what the model itself made (its parts, its rings, a dtype it converted to).
 
-### `W5.D` — `tt-serve` `ModelSpec` trait, typed errors & unified protocol envelopes
+### `W5.D` — `tt-serve`: what was left
 - **Owned files:** `crates/tt-serve/src/**`.
-- **Scope:**
-  - Replace 13+ `enum Model` switch sites and 4 `unreachable!()` in `models.rs` and `models/load.rs` with a cohesive `ModelSpec` descriptor/trait; consume `W4.B` `TracedDecoder`, collapsing `engine.rs`'s duplicate `Decoder` wrappers.
-  - Replace 49 `Result<_, String>` functions with `ServeError` (`thiserror`, mapping cleanly to `ApiError` and removing `why.contains("contiguous bytes left on channel")` string matching).
-  - Replace raw stringly error codes and finish reasons (`"invalid_request_error"`, `"stop"`, etc.) with typed enums and unify OpenAI/Anthropic/Responses JSON + SSE envelopes across `api/{error,completions,messages,responses}.rs`, `switch.rs`, and `service.rs`.
-  - Replace untyped `serde_json::Value` indexing/cloning with typed serde structs; replace `Settings::given: [bool; 3]` with `Option<f32>`/`SamplingOverrides`.
-  - Remove remaining `expect()`/`unreachable!()` in `slots/admission.rs`/`switch.rs` and `dead_code`/`type_complexity` allows.
-- **Gate:** `cargo test -p tt-serve` + switch/API integration tests.
+- **Left on purpose:** A message's blocks and items (`api/messages.rs`, `api/responses.rs`) stay `serde_json::Value`: they are rewritten as JSON for the chat template, and one that is not served is refused in words of its own, where a typed one would be refused in serde's. Errors that are only printed (options, the settings file, a server that did not start) stay text. The scheduler keeps its `SlotDecoder` beside `TracedDecoder`: its tests serve from several staging caches, which no `TracedDecoder` has.
+- **Gate:** `cargo test -p tt-serve --features weights`, whose `wire.txt` holds every byte of the answers.
 
 ### `W5.E1` — `tt-tests` ISA, firmware, NoC & SFPU simulator gates
 - **Owned files:** `crates/tt-tests/tests/{isa_fw,sfpu,noc_dm}/**` + migrated `step*`/`probe_*` files in that domain.
@@ -333,7 +276,7 @@ Merge `W5.A`–`W5.E3`; tighten `xtask/quality-ratchet.toml` to final steady-sta
 | Wave | Max parallel agents | Workstreams | Barrier verification |
 |---|---:|---|---|
 | **1** | 5 | `W1.A`–`W1.E` | Shim cleanup, `gen-isa/cfg --check`, `fw-size`, `check-quality`, workspace tests, `step172`/`173`, `step12_mnist` |
-| **2** | 7 | `W2.A`–`W2.G` | Tighten `tt-kernels/src/lib.rs`, `TT_PROBE_TRACE_DIGEST=1`, `clippy`, `check-quality`, silicon smoke + bench |
+| **2** | 4 | `W2.A`–`W2.D` | Tighten `tt-kernels/src/lib.rs`, `TT_PROBE_TRACE_DIGEST=1`, `clippy`, `check-quality`, silicon smoke + bench |
 | **3** | 5 | `W3.A`–`W3.E` | `gen-burn-ops/coverage --check`, `conformance --release`, `check-quality`, silicon smoke |
 | **4** | 5 | `W4.A`–`W4.E` | Workspace build, `clippy`, `check-quality`, upper-crate tests |
 | **5** | 7 | `W5.A`–`W5.E3` | Full CI + `gen-isa --check` + `conformance --release` + silicon smoke + ratchet lock |

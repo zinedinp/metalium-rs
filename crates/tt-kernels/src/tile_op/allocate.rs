@@ -3,8 +3,7 @@
 //!
 //! A run is placed in the arena (`l1::arena`), or, staged in half `h` of it where its unit's runs
 //! are pipelined, planned in the first half (`l1::half_arena`) and moved `h` halves up; a
-//! buffer declared against the arena's end ([`l1::Requirements::against_end`]) lies against the
-//! ring's end (`l1::ring_end`). Each placement is checked independently of the planner
+//! buffer declared against the arena's end ([`l1::Requirements::against_end`]) lies there. Each placement is checked independently of the planner
 //! ([`l1::check`]) and noted as the op's (`l1::note_planned`), the same on every run whether or not
 //! it was planned before.
 
@@ -25,25 +24,17 @@ pub fn run(body: &dyn Microkernel, at: &At<'_>, half: Option<u8>) -> Result<RunC
 
 /// `req` placed: in the arena, or staged in `half` of it; noted as the op's.
 pub fn place(req: &Arc<Requirements>, half: Option<u8>) -> Result<Placed> {
-    static MEMO: PlannedMemo<(u64, Option<u8>, u64), Placed> = PlannedMemo::new("placed runs");
-    let ring_end = if req.has_end() { l1::ring_end() } else { 0 };
-    MEMO.get_or_try_build((req.id(), half, ring_end), || {
+    static MEMO: PlannedMemo<(u64, Option<u8>), Placed> = PlannedMemo::new("placed runs");
+    MEMO.get_or_try_build((req.id(), half), || {
         let (region, by) = match half {
-            Some(h) => (l1::half_arena(), h as u64 * l1::half()),
-            None if req.has_end() => (
-                tensix_isa::l1::Region {
-                    end: l1::ring_end(),
-                    ..l1::arena()
-                },
-                0,
-            ),
+            Some(h) => (l1::half_arena(), u32::from(h) * l1::half()),
             None => (l1::arena(), 0),
         };
         let (plan, planned) = l1::planned_by(|| req.plan(region));
         let plan = plan.map_err(|e| TensorError::Shape(e.to_string()))?;
         l1::check(req, &plan, region).map_err(TensorError::Shape)?;
         // Noted where the run lies: `by` up.
-        let up = |v: u64| if v == 0 { 0 } else { v + by };
+        let up = |v: u64| if v == 0 { 0 } else { v + u64::from(by) };
         let planned = Planned {
             top: up(planned.top),
             need: up(planned.need),
@@ -84,8 +75,8 @@ mod tests {
             second.semaphore("sfpu computed"),
             first.semaphore("sfpu computed")
         );
-        assert_eq!(p1.top, p0.top + by);
-        assert_eq!(p1.need, p0.need + by);
+        assert_eq!(p1.top, p0.top + u64::from(by));
+        assert_eq!(p1.need, p0.need + u64::from(by));
         let again = place(&req, Some(1)).unwrap();
         assert_eq!(l1::take_planned(), p1);
         assert_eq!(again.addr("sfpu A slots"), second.addr("sfpu A slots"));

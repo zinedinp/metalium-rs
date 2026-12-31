@@ -113,7 +113,7 @@ impl ProfileReport {
             .map(|(k, o)| {
                 let span = match whole[k] {
                     Some(w) => format!("{:.1} us", self.us(w)),
-                    None if !t.samples[k].is_empty() => "stamped in parts".to_string(),
+                    None if !t.by_op[k].times.is_empty() => "stamped in parts".to_string(),
                     None => "not yet timed".to_string(),
                 };
                 format!(
@@ -219,7 +219,7 @@ impl ProfileReport {
             );
         }
         let never: Vec<usize> = (0..t.ops.len())
-            .filter(|&i| t.samples[i].is_empty())
+            .filter(|&i| t.by_op[i].times.is_empty())
             .collect();
         if !never.is_empty() && t.segmented {
             let _ = writeln!(
@@ -237,7 +237,7 @@ impl ProfileReport {
                                 !r.overflowed.is_empty()
                                     && (r.lo as usize..r.hi as usize).contains(&i)
                             })
-                            .flat_map(|r| r.overflowed.iter().map(|u| u.to_string()))
+                            .flat_map(|r| r.overflowed.iter().map(ToString::to_string))
                             .collect();
                         format!(
                             "{i} `{}` ({}, {} stamps est.{})",

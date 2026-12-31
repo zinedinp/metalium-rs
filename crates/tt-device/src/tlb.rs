@@ -153,24 +153,12 @@ pub struct TlbConfig<N: NocId> {
 }
 
 /// Why a window configuration could not be encoded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TlbConfigError {
     /// `base_address` is not a multiple of the window size.
+    #[error("device address {address:#x} is not aligned to the {window_size:#x}-byte window size")]
     Unaligned { address: u64, window_size: u64 },
 }
-
-impl core::fmt::Display for TlbConfigError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            TlbConfigError::Unaligned { address, window_size } => write!(
-                f,
-                "device address {address:#x} is not aligned to the {window_size:#x}-byte window size"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for TlbConfigError {}
 
 /// Set `count` bits of `value` starting at `first_bit` within a 96-bit little-endian
 /// field, expressed as three dwords.
@@ -259,25 +247,25 @@ impl<N: NocId> TlbConfig<N> {
 
         match self.target {
             Target::Unicast(c) => {
-                place(&mut words, f_x_end, 6, c.x() as u64);
-                place(&mut words, f_y_end, 6, c.y() as u64);
+                place(&mut words, f_x_end, 6, u64::from(c.x()));
+                place(&mut words, f_y_end, 6, u64::from(c.y()));
             }
             Target::Multicast { start, end } => {
-                place(&mut words, f_x_end, 6, end.x() as u64);
-                place(&mut words, f_y_end, 6, end.y() as u64);
-                place(&mut words, f_x_start, 6, start.x() as u64);
-                place(&mut words, f_y_start, 6, start.y() as u64);
+                place(&mut words, f_x_end, 6, u64::from(end.x()));
+                place(&mut words, f_y_end, 6, u64::from(end.y()));
+                place(&mut words, f_x_start, 6, u64::from(start.x()));
+                place(&mut words, f_y_start, 6, u64::from(start.y()));
                 place(&mut words, f_mcast, 1, 1);
             }
         }
 
-        place(&mut words, f_noc, 1, N::INDEX as u64);
+        place(&mut words, f_noc, 1, u64::from(N::INDEX));
         place(&mut words, f_ord, 2, self.ordering as u64);
         match self.vc_mode {
             VcMode::Dynamic => {}
             VcMode::Static { class, buddy } => {
                 place(&mut words, f_svc, 1, 1);
-                place(&mut words, f_buddy, 1, buddy as u64);
+                place(&mut words, f_buddy, 1, u64::from(buddy));
                 place(&mut words, f_class, 2, class as u64);
             }
         }
@@ -303,9 +291,9 @@ pub fn write_config<T: Transport, N: NocId>(
     index: u16,
     config: &TlbConfig<N>,
 ) -> crate::Result<()> {
-    let kind = window_kind(index).ok_or(TransportError::OutOfBounds {
+    let kind = window_kind(index).ok_or_else(|| TransportError::OutOfBounds {
         bar: Bar::Bar0,
-        offset: index as u64,
+        offset: u64::from(index),
         len: 0,
     })?;
     let words = config
@@ -359,7 +347,7 @@ mod tests {
         // begins at 0x1FC0_09D8 and the whole structure ends at 0x1FC0_0A58 --
         // exactly the bounds ethdump.c:145-147 hardcodes.
         assert_eq!(window_config_offset(0), Some(0x1FC0_0000));
-        assert_eq!(CONFIG_BASE + NUM_WINDOWS as u64 * 12, 0x1FC0_09D8);
+        assert_eq!(CONFIG_BASE + u64::from(NUM_WINDOWS) * 12, 0x1FC0_09D8);
         assert_eq!(0x1FC0_09D8 + 32 * 4, 0x1FC0_0A58);
     }
 
@@ -466,7 +454,7 @@ mod tests {
             let w = TlbConfig::unicast(highest, c(1, 1)).encode(kind).unwrap();
             let shift = if kind == WindowKind::TwoMib { 21 } else { 32 };
             let bits = if kind == WindowKind::TwoMib { 43 } else { 32 };
-            let recovered = (w[0] as u64) | (((w[1] as u64) << 32) & ((1u64 << bits) - 1));
+            let recovered = u64::from(w[0]) | ((u64::from(w[1]) << 32) & ((1u64 << bits) - 1));
             assert_eq!(
                 recovered << shift,
                 highest,

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use tensix_isa::dm::{op, record};
+use tensix_isa::dm::{op, record, words};
 
 use crate::parallel::{par_shares, threads_for, OPS_A_THREAD};
 use crate::tensor::Slots;
@@ -11,39 +11,10 @@ use crate::trace::Capture;
 use super::applied::Applied;
 use super::from_capture::{freed_inside, op_alloc_prefixes, walk, UnitUses};
 use super::index::{Index, TimedIndex};
-use super::{access, Use};
+use super::{Kinds, Use};
 
-/// A plan applied to a capture of the same graph (`docs/guide/l1-residency.md`):
-/// what the planned capture's ops' lists become, op by op, so its resident tensors move between
-/// units' L1 and never through GDDR.
-///
-/// The planned capture allocates the same tensors in the same order as the plan pass, so a
-/// tensor is known by its place in the capture's allocations. Each resident tensor `t` holds, on
-/// every unit that reads it, the tiles that unit reads (over all its readers), in tile order,
-/// from `region_base + offset(t)`, a slot each. So:
-/// - a whole move that **reads** a resident tensor on unit `u` (a plain `READ`, or one a
-///   `READ_RUN` without flags expands to) becomes a read of `u`'s own region over the NoC
-///   (`op::READ_L1` of its own tile);
-/// - a whole move that **writes** one (a plain `WRITE`, or one a `WRITE_RUN` expands to) becomes,
-///   for each address the tile has on the units that read it, an `op::WRITE_L1` to the writing
-///   unit itself and one `op::WRITE_L1_MCAST` a rectangle of the others (a single tile, a
-///   `WRITE_L1`).
-///
-/// A dropped tensor's writes ([`Plan::dropped`]) go nowhere: removed from the list.
-///
-/// A held tensor ([`Plan::held`], [`Rows::Held`]) is held by its holders alone, each holding the
-/// tiles its readers read: a read becomes an `op::READ_L1` of the reader's holder's region, and a
-/// write one `op::WRITE_L1` to each holder of the tile, no multicast. Reads of consecutive slots from
-/// one tile into consecutive slots are one `READ_L1`, up to a request.
-///
-/// A record that touches a resident tensor is rewritten whole, so all its moves must; anything
-/// else is a planned capture that is not its plan's, refused by name.
 /// The prefix of `allocs` already verified by [`Applied::check_op`] for an ongoing capture, keyed
 /// by its boundary serials and op index so reusing an `Applied` across captures re-checks from 0.
-///
-/// [`Plan::dropped`]: super::Plan::dropped
-/// [`Plan::held`]: super::Plan::held
-/// [`Rows::Held`]: super::Rows::Held
 #[derive(Default, Debug)]
 pub(super) struct CheckedAllocs {
     first_serial: u64,
@@ -83,7 +54,7 @@ impl Applied {
             let guard = self
                 .checked_allocs
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if guard.len > 0
                 && guard.len <= allocs.len()
                 && k > guard.last_k
@@ -105,7 +76,7 @@ impl Applied {
             let mut guard = self
                 .checked_allocs
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let (Some(first), Some(last)) = (allocs.first(), allocs.last()) {
                 *guard = CheckedAllocs {
                     first_serial: first.serial(),
@@ -123,14 +94,12 @@ impl Applied {
         let mut cache = [None; 16];
         let mut unread = 0;
         for (u, steps) in queues.iter().enumerate() {
-            let mut access = |w: [u32; 8], whole: bool, kind: u16| {
-                let write = match w[0] {
-                    op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL => false,
-                    op::WRITE => true,
-                    _ => return,
+            let mut access = |w: [u32; 8], whole: bool, kind: Kinds| {
+                let Some(m) = words::Move::of(&w) else {
+                    return;
                 };
-                if let Some((t, tile)) = index.find_cached(w[1], w[3], &mut cache) {
-                    unit_uses.record(t, tile, write, u64::from(w[5]), whole, kind);
+                if let Some((t, tile)) = index.find_cached(m.channel, m.offset, &mut cache) {
+                    unit_uses.record(t, tile, m.op.writes(), u64::from(m.len), whole, kind);
                 }
             };
             for step in steps {
@@ -192,15 +161,18 @@ impl Applied {
             format!("{} tiles on {} units", tiles.len(), m.len())
         };
         let of = |u: Option<&Use>| {
-            u.map_or("not at all".into(), |u| {
-                format!(
-                    "reads {}, writes {}, {:?} bytes, kinds {:#b}",
-                    count(&u.reads),
-                    count(&u.writes),
-                    u.bytes,
-                    u.kinds
-                )
-            })
+            u.map_or_else(
+                || "not at all".into(),
+                |u| {
+                    format!(
+                        "reads {}, writes {}, {:?} bytes, kinds {:#b}",
+                        count(&u.reads),
+                        count(&u.writes),
+                        u.bytes,
+                        u.kinds.bits()
+                    )
+                },
+            )
         };
         let all: BTreeSet<usize> = want.iter().copied().chain(uses.keys().copied()).collect();
         for t in all {
@@ -403,16 +375,13 @@ impl Applied {
                     continue;
                 }
                 let rec = &c.ops[k];
-                let mut check_move = |w: [u32; 8], _whole: bool, _kind: u16| {
-                    if !matches!(
-                        w[0],
-                        op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL | op::WRITE
-                    ) {
+                let mut check_move = |w: [u32; 8], _whole: bool, _kind: Kinds| {
+                    let Some(m) = words::Move::of(&w) else {
                         return;
-                    }
-                    let ci = w[1] as usize;
+                    };
+                    let ci = m.channel as usize;
                     if let Some(&(min_b, max_e)) = bounds.get(ci) {
-                        let at = u64::from(w[3]);
+                        let at = u64::from(m.offset);
                         if at >= min_b && at < max_e {
                             if let Some((_, &(end, t))) = live_channels[ci].range(..=at).next_back()
                             {
@@ -442,12 +411,7 @@ impl Applied {
                             walk(&stream[i..(i + n).min(stream.len())], &mut check_move);
                             i += n;
                         } else {
-                            if matches!(
-                                head,
-                                op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL | op::WRITE
-                            ) {
-                                check_move(stream[i], true, access::PLAIN);
-                            }
+                            check_move(stream[i], true, Kinds::PLAIN);
                             i += 1;
                         }
                     }

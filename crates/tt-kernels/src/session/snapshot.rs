@@ -22,12 +22,14 @@ use tt_device::Transport;
 
 use super::host_dma::{advise_huge, HOST_SLOTS_TRIP};
 use super::host_io::copy_rows;
+use super::traces::Traces;
+use super::twins::Twins;
 use super::{Session, RESET_BUDGET};
 use crate::codec::{Reader, Writer};
 use crate::lease::Restored;
 use crate::scratch::Ranges;
-use crate::tensor::{self, DramTensor, FreeSnapshot, Placement, Slots, TensorError, WeakTensor};
-use crate::trace::{Composition, KeptSection, SectionKey, Trace, UnitTrace};
+use crate::tensor::{self, DramTensor, FreeSnapshot, Placement, Slots, TensorError};
+use crate::trace::{Composition, KeptSection, SectionKey, Trace, TraceId, UnitTrace};
 
 /// The format of what [`Session::take_snapshot`] gives: raise it whenever its bytes, or what they
 /// mean, change.
@@ -101,9 +103,7 @@ impl Programs {
 /// The session's own tensors and what it plans the next capture by: what a build changes beside the
 /// allocator, the caches and the traces.
 struct Tables {
-    twins: Vec<(Slots, DramTensor)>,
-    /// `constant_twins`, `stale_twins`, `volatile_twins`.
-    sources: [Vec<(WeakTensor, DramTensor)>; 3],
+    twins: Twins,
     zero_rows: Vec<(usize, tensor::Elem, DramTensor)>,
     attention_constants: Vec<(tensor::Elem, [DramTensor; 2])>,
     softmax_masks: Vec<([usize; 2], DramTensor)>,
@@ -112,17 +112,9 @@ struct Tables {
 }
 
 impl Tables {
-    fn read(r: &mut Reader, of: &Restored) -> Option<Tables> {
-        let pair =
-            |r: &mut Reader| Some((WeakTensor::read_from(r, of)?, DramTensor::read_from(r, of)?));
+    fn read(r: &mut Reader<'_>, of: &Restored) -> Option<Tables> {
         Some(Tables {
-            twins: r.all(|r| {
-                Some((
-                    Slots::read_from(r, of.channels())?,
-                    DramTensor::read_from(r, of)?,
-                ))
-            })?,
-            sources: [r.all(pair)?, r.all(pair)?, r.all(pair)?],
+            twins: Twins::read_from(r, of)?,
             zero_rows: r.all(|r| {
                 let (n, t) = (r.size()?, DramTensor::read_from(r, of)?);
                 Some((n, t.elem, t))
@@ -151,7 +143,7 @@ impl Tables {
 /// A free space's ranges and where the next narrow weight starts, as [`Session::snapshot_state`]
 /// begins.
 fn read_alloc(
-    r: &mut Reader,
+    r: &mut Reader<'_>,
     of: &[tensix_isa::dram::DramChannel],
 ) -> Option<(FreeSnapshot, usize)> {
     Some((FreeSnapshot::read_from(r, of)?, r.size()?))
@@ -208,7 +200,7 @@ impl<T: Transport> Session<T> {
     pub fn take_snapshot_beside(
         &mut self,
         start: &[u8],
-        meshed: &[crate::trace::TraceId],
+        meshed: &[TraceId],
     ) -> Result<Snapshot, TensorError> {
         self.quiet()?;
         let channels = self.dram_state()?.alloc.channels().to_vec();
@@ -228,7 +220,7 @@ impl<T: Transport> Session<T> {
             )));
         }
         // Scratch is written by each replay before it is read.
-        let scratch = Ranges::of(self.traces.values().flat_map(|t| t.scratch.iter()));
+        let scratch = Ranges::of(self.traces.iter().flat_map(|t| t.scratch.iter()));
         let contents = was.minus(&free).minus(&scratch);
         // The other card's beside it, and both once more where a pair's are joined into one file's.
         crate::trace_snapshot::memory_for(3 * contents.bytes()).map_err(refused)?;
@@ -245,11 +237,10 @@ impl<T: Transport> Session<T> {
             unit.programs
                 .write_to(&mut body, &mut |w, h| programs.number(w, h));
         }
-        let mut ids: Vec<u64> = self.traces.keys().copied().collect();
-        ids.sort_unstable();
+        let ids = self.traces.ids();
         body.len(ids.len());
         for id in ids {
-            let with_peer = meshed.iter().any(|m| m.raw() == id);
+            let with_peer = meshed.contains(&id);
             self.write_trace(id, with_peer, &mut body, &mut programs)?;
         }
 
@@ -291,15 +282,7 @@ impl<T: Transport> Session<T> {
     /// The owners of the tensors of a snapshot about to be read: those of `held`, its caller's, and of
     /// the session's own, for the allocations it finds here, and new ones for the rest.
     pub fn restoring(&mut self, held: &[&Placement]) -> Result<Restored, TensorError> {
-        let twins = [
-            &self.constant_twins,
-            &self.stale_twins,
-            &self.volatile_twins,
-        ];
-        let twins: Vec<DramTensor> = (self.twins.iter().map(|(_, t)| t))
-            .chain(twins.into_iter().flatten().map(|(_, t)| t))
-            .cloned()
-            .collect();
+        let twins: Vec<DramTensor> = self.twins.tensors().cloned().collect();
         let d = self.dram_state()?;
         let zeros = d.zero_rows.iter().map(|(_, _, t)| t);
         let masks = d.softmax_masks.iter().map(|(_, t)| t);
@@ -318,7 +301,7 @@ impl<T: Transport> Session<T> {
         held: &[&Placement],
         state: &[u8],
         bytes: usize,
-        meshed: &[crate::trace::TraceId],
+        meshed: &[TraceId],
         of: &Restored,
     ) -> Result<ReadSnapshot, TensorError> {
         if self.snapshot_state(held)? != start {
@@ -353,8 +336,11 @@ impl<T: Transport> Session<T> {
         for unit in &self.units {
             caches.push(unit.programs.read_from(r, &programs).ok_or_else(whole)?);
         }
-        let epoch = self.epoch;
-        let generations: Vec<u64> = caches.iter().map(|c| c.generation()).collect();
+        let epoch = self.health.epoch;
+        let generations: Vec<u64> = caches
+            .iter()
+            .map(super::super::program_cache::ProgramCache::generation)
+            .collect();
         let traces = r
             .all(|r| read_trace(r, of, &programs, &generations, epoch))
             .filter(|_| r.0.is_empty())
@@ -407,10 +393,8 @@ impl<T: Transport> Session<T> {
         d.attention_constants = tables.attention_constants;
         d.softmax_masks = tables.softmax_masks;
         self.twins = tables.twins;
-        [self.constant_twins, self.stale_twins, self.volatile_twins] = tables.sources;
-        self.planned_base = tables.planned_base;
-        [self.next_trace, self.captures_begun, self.captures] = tables.counts;
-        self.traces = traces.into_iter().collect();
+        self.plans.base = tables.planned_base;
+        self.traces = Traces::restore(tables.counts, traces);
         Ok(())
     }
 
@@ -426,15 +410,15 @@ impl<T: Transport> Session<T> {
         self.sync()?;
         self.units.iter_mut().for_each(|u| u.programs.unpin_all());
         let open = [
-            ("a capture is paused", !self.paused_protected.is_empty()),
+            ("a capture is paused", self.paused.any()),
             (
                 "tensors of refused captures are still held",
-                !self.left_in_scratch.is_empty(),
+                self.sharing.left() > 0,
             ),
-            ("scratch waits to be freed", self.scratch_due.bytes() > 0),
-            ("a capture shares scratch", self.lent),
-            ("the profile mode is on", self.profiler.is_some()),
-            ("a profile is on", self.profiling.is_some()),
+            ("scratch waits to be freed", self.sharing.owes()),
+            ("a capture shares scratch", self.sharing.lent),
+            ("the profile mode is on", self.profiling.mode.is_some()),
+            ("a profile is on", self.profiling.streams.is_some()),
         ];
         if let Some((why, _)) = open.iter().find(|o| o.1) {
             return Err(refused(*why));
@@ -463,82 +447,69 @@ impl<T: Transport> Session<T> {
             .map(|u| (u.tile.x(), u.tile.y()))
             .collect();
         let flags = [
-            self.pipeline,
-            self.thin_matmul_reads,
-            self.packed_thin_a,
-            self.stacked_a,
-            self.packed_rms,
-            self.rms_divide,
-            self.prefetch_keeps_units,
-            self.packed_twins_on,
-            self.barrier_release,
-            self.split_barriers,
-            self.barrier_prune,
-            self.streamed_k,
-            self.weight_prefetch,
-            self.stream_prefetch,
-            self.busy_prefetch,
-            self.column_weights,
-            self.even_deal,
-            self.read_ahead_early,
-            self.capture_reuse,
-            self.scratch_sharing,
-            self.mover_restore,
-            self.program_segments,
-            self.residency_fixed,
-            self.residency_drop,
-            self.trace_arena,
-            self.ttinsn,
-            self.resident_matmul_a,
-            self.unpack_transposed_b,
-            self.derived_fidelity,
-            self.thin_stream_units,
-            self.batching,
+            self.settings.pipeline,
+            self.settings.thin_matmul_reads,
+            self.settings.packed_thin_a,
+            self.settings.stacked_a,
+            self.settings.packed_rms,
+            self.settings.rms_divide,
+            self.settings.prefetch_keeps_units,
+            self.settings.packed_twins,
+            self.settings.barrier_release,
+            self.settings.split_barriers,
+            self.settings.barrier_prune,
+            self.settings.streamed_k,
+            self.settings.weight_prefetch,
+            self.settings.stream_prefetch,
+            self.settings.busy_prefetch,
+            self.settings.column_weights,
+            self.settings.even_deal,
+            self.settings.read_ahead_early,
+            self.settings.capture_reuse,
+            self.settings.scratch_sharing,
+            self.settings.mover_restore,
+            self.settings.program_segments,
+            self.settings.residency_fixed,
+            self.settings.residency_drop,
+            self.settings.trace_arena,
+            self.settings.ttinsn,
+            self.settings.resident_matmul_a,
+            self.settings.unpack_transposed_b,
+            self.settings.derived_fidelity,
+            self.settings.thin_stream_units,
+            self.settings.batching,
         ];
         let sizes = [
-            self.prefetch_units as u64,
-            self.stream_prefetch_units as u64,
-            self.thin_stream_count as u64,
-            self.thin_stream_count_bf16 as u64,
-            self.l1_region,
-            self.residency_region,
-            self.trace_piece_bytes.unwrap_or(0),
+            self.settings.prefetch_units as u64,
+            self.settings.stream_prefetch_units as u64,
+            self.settings.thin_stream_count as u64,
+            self.settings.thin_stream_count_bf16 as u64,
+            self.settings.l1_region,
+            self.settings.residency_region,
+            self.settings.trace_piece_bytes.unwrap_or(0),
         ];
         format!(
             "{tiles:?} {flags:?} {sizes:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
-            self.spread,
-            self.capture_spread,
-            self.matmul_k_block_limit,
-            self.softmax_mode,
-            self.block_stream,
-            self.reuse,
-            self.anchor_mode,
-            self.residency_rows,
-            self.mover_arena,
-            self.release_rects,
-            self.math,
-            self.tilize,
+            self.settings.spread,
+            self.settings.capture_spread,
+            self.settings.matmul_k_block_limit,
+            self.settings.softmax_mode,
+            self.settings.block_stream,
+            self.settings.reuse,
+            self.settings.prefetch_anchor,
+            self.settings.residency_rows,
+            self.bounds.arena,
+            self.barriers.release_rects,
+            self.settings.math,
+            self.settings.tilize,
         )
     }
 
     /// As [`Tables::read`] reads.
     fn write_tables(&mut self, w: &mut Writer) -> Result<(), TensorError> {
-        w.all(&self.twins, |w, (p, t)| {
-            p.write_to(w);
-            t.write_to(w);
-        });
-        for list in [
-            &self.constant_twins,
-            &self.stale_twins,
-            &self.volatile_twins,
-        ] {
-            w.all(list, |w, (a, b)| {
-                a.write_to(w);
-                b.write_to(w);
-            });
-        }
-        let planned = self.planned_base;
-        let counts = [self.next_trace, self.captures_begun, self.captures];
+        self.twins.write_to(w);
+        let planned = self.plans.base;
+        let counts = self.traces.counts();
         let d = self.dram_state()?;
         if d.zero_rows.iter().any(|(_, e, t)| *e != t.elem) {
             return Err(refused(
@@ -550,9 +521,8 @@ impl<T: Transport> Session<T> {
             t.write_to(w);
         });
         w.all(&d.attention_constants, |w, (elem, [a, b])| {
-            let mut keyed = a.clone();
-            keyed.elem = *elem;
-            [&keyed, a, b].iter().for_each(|t| t.write_to(w));
+            a.write_as(*elem, w);
+            [a, b].iter().for_each(|t| t.write_to(w));
         });
         w.all(&d.softmax_masks, |w, (shape, t)| {
             shape.iter().for_each(|&n| w.len(n));
@@ -569,14 +539,14 @@ impl<T: Transport> Session<T> {
     /// second.
     fn write_trace(
         &self,
-        id: u64,
+        id: TraceId,
         with_peer: bool,
         w: &mut Writer,
         programs: &mut Programs,
     ) -> Result<(), TensorError> {
         use tensix_isa::dm::op;
-        let t = &self.traces[&id];
-        let why = if t.epoch != self.epoch {
+        let t = self.traces.find(id)?;
+        let why = if t.epoch != self.health.epoch {
             Some("is stale")
         } else if t.unstored.is_some() {
             Some("is a plan pass's")
@@ -596,9 +566,9 @@ impl<T: Transport> Session<T> {
             None
         };
         if let Some(why) = why {
-            return Err(refused(format!("trace {id} {why}")));
+            return Err(refused(format!("trace {} {why}", id.raw())));
         }
-        w.u64(id);
+        w.u64(id.raw());
         w.flag(with_peer);
         w.u64(t.barriers.into());
         t.free_at_end.write_to(w);
@@ -678,11 +648,11 @@ impl<T: Transport> Session<T> {
         for trip in trips(&slots) {
             let bytes = trip.iter().map(|s| s.len()).sum::<u64>() as usize;
             let base = self.fill_staging(bytes, &mut |b| {
-                copy_rows(&from[at..at + bytes], bytes / 64, 64, b, 64)
+                copy_rows(&from[at..at + bytes], bytes / 64, 64, b, 64);
             })?;
             let units = self.spread_for(trip.len());
             let jobs = tensor::host_slot_jobs(trip, true, base, units);
-            self.staging_busy = true;
+            self.staging.busy = true;
             let desc = crate::graph::OpDesc::new("snapshot from host", [], []).writing_ranges(trip);
             self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
             at += bytes;
@@ -733,7 +703,7 @@ fn write_unit(t: &UnitTrace, generation: u64, w: &mut Writer, programs: &mut Pro
     w.all(&t.program_store, |w, p| p.write_to(w));
     entries(w, &t.restore_reads);
     w.all(&t.restore_calls, |w, c| {
-        c.iter().for_each(|&x| w.u64(x.into()))
+        c.iter().for_each(|&x| w.u64(x.into()));
     });
     for list in [&t.programs, &t.stream_programs] {
         w.all(list, |w, (at, words, hash)| {
@@ -760,15 +730,15 @@ fn write_unit(t: &UnitTrace, generation: u64, w: &mut Writer, programs: &mut Pro
 }
 
 fn read_unit(
-    r: &mut Reader,
+    r: &mut Reader<'_>,
     of: &Restored,
     known: &[(Arc<[u32]>, u64)],
     generation: u64,
 ) -> Option<UnitTrace> {
-    fn three(r: &mut Reader) -> Option<[u32; 3]> {
+    fn three(r: &mut Reader<'_>) -> Option<[u32; 3]> {
         Some([r.u32()?, r.u32()?, r.u32()?])
     }
-    let named = |r: &mut Reader| {
+    let named = |r: &mut Reader<'_>| {
         let at = r.u64()?;
         let (words, hash) = known.get(r.size()?)?.clone();
         Some((at, words, hash))
@@ -827,7 +797,7 @@ fn read_unit(
 /// A trace [`Session::write_trace`] wrote, on units of the cache `generations`, and whether it exchanges
 /// with the other card.
 fn read_trace(
-    r: &mut Reader,
+    r: &mut Reader<'_>,
     of: &Restored,
     known: &[(Arc<[u32]>, u64)],
     generations: &[u64],
@@ -838,7 +808,7 @@ fn read_trace(
     let barriers = r.u32()?;
     let free_at_end = FreeSnapshot::read_from(r, of.channels())?;
     let freed = r.all(|r| Slots::read_from(r, of.channels()))?;
-    let ranges = |r: &mut Reader| r.all(|r| Some((r.size()?, r.u64()?, r.u64()?)));
+    let ranges = |r: &mut Reader<'_>| r.all(|r| Some((r.size()?, r.u64()?, r.u64()?)));
     let (scratch, exchanged) = (ranges(r)?, ranges(r)?);
     if r.size()? != generations.len() {
         return None;

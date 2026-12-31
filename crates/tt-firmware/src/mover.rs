@@ -50,11 +50,11 @@ use roles::LAUNCHED;
 use stamps::{
     in_window, trace_mode, IN_CALL, READ_MARKED, STAMPS, TRACE_BARRIERS, TRACE_DEPTH, TRACE_WINDOW,
 };
-use totals::{nc_waited, publish_stalls};
-use tt_firmware::{l1_read32, l1_write32, mailbox_word, noc, publish};
 use tensix_isa::dm::{self, op, Descriptor};
 use tensix_isa::mailbox::offset;
 use tensix_isa::noc::niu::{Niu, TxnId};
+use totals::{nc_waited, publish_stalls};
+use tt_firmware::{l1_read32, l1_write32, mailbox_word, noc, publish};
 use writes::{run, Writes, WRITES};
 
 const TXN: TxnId = noc::txn(if IS_NC { dm::TXN_NC } else { dm::TXN_B });
@@ -62,7 +62,7 @@ const TXN: TxnId = noc::txn(if IS_NC { dm::TXN_NC } else { dm::TXN_B });
 const BARRIER_TXN: TxnId = noc::txn(3);
 /// A barrier release's multicasts: never waited on by ID (`noc::issue_multicast`).
 const RELEASE_TXN: TxnId = noc::txn(5);
-/// RISCV B's prefetch reads (`record::GATHER_PREFETCH`): drained only by a `WAIT` with
+/// RISCV B's prefetch reads (`record::GatherFlags::PREFETCH`): drained only by a `WAIT` with
 /// `dm::WAIT_PREFETCH`, and before a list is reported done.
 const PREFETCH_TXN: TxnId = noc::txn(dm::TXN_PREFETCH);
 
@@ -197,7 +197,7 @@ pub extern "Rust" fn firmware_main() -> ! {
         let done = rd(M.at(dm::QUEUE_DONE));
         if done != rd(M.at(dm::QUEUE_HEAD)) && rd(M.at(dm::QUEUE_ERROR)) == dm::error::NONE {
             list_settings();
-            let slot = rd(M.at(dm::QUEUE_SLOTS) + (done % dm::QUEUE_LEN) as u64 * 4);
+            let slot = rd(M.at(dm::QUEUE_SLOTS) + u64::from(done % dm::QUEUE_LEN) * 4);
             let result = settle_end(me, run_list_at(me, usable, slot & 0xffff, slot >> 16));
             // A list is done when everything it read has landed, prefetches too.
             let pumped = finish_prefetch();
@@ -221,14 +221,14 @@ pub extern "Rust" fn firmware_main() -> ! {
         }
         list_settings();
         let result = if nc_shared_taken() {
-            let address = rd(M.at(dm::L1_ADDR)) as u64;
+            let address = u64::from(rd(M.at(dm::L1_ADDR)));
             let count = rd(M.at(dm::LEN));
             if count == 0
                 || count > dm::LIST_MAX
                 || address % dm::ENTRY_BYTES != 0
                 || address < dm::LIST
-                || address + count as u64 * dm::ENTRY_BYTES
-                    > dm::LIST + dm::LIST_MAX as u64 * dm::ENTRY_BYTES
+                || address + u64::from(count) * dm::ENTRY_BYTES
+                    > dm::LIST + u64::from(dm::LIST_MAX) * dm::ENTRY_BYTES
             {
                 Err(dm::error::RANGE)
             } else {

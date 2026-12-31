@@ -1,6 +1,8 @@
 //! `tt-serve-replay`: what `tt-serve --record` kept, scored, and asked again of a running server
 //! (`tt_serve::score`): how well a model does as an agent, before a change and after.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -62,7 +64,10 @@ fn run() -> Result<(), String> {
     let (mut record, mut at, mut model, mut key, mut greedy) = (None, None, None, None, false);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
-        let mut value = || args.next().ok_or(format!("{a} needs a value\n\n{USAGE}"));
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| format!("{a} needs a value\n\n{USAGE}"))
+        };
         match a.as_str() {
             "--record" => record = Some(PathBuf::from(value()?)),
             "--at" => at = Some(value()?),
@@ -76,7 +81,7 @@ fn run() -> Result<(), String> {
             _ => return Err(format!("unknown argument {a}\n\n{USAGE}")),
         }
     }
-    let record = record.ok_or(format!("--record is required\n\n{USAGE}"))?;
+    let record = record.ok_or_else(|| format!("--record is required\n\n{USAGE}"))?;
     let (mut before, mut after, mut same) = (Sum::default(), Sum::default(), 0);
     let mut all = Exchange::read(&record)?;
     // Counting tokens is no reply.

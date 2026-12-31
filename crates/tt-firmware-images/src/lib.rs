@@ -5,6 +5,7 @@
 //! `tt_kernels::runtime::run` loads; the rest serve the gates in
 //! `tt-tests`, and live here so that the firmware is built in one place.
 
+#![forbid(unsafe_code)]
 #![no_std]
 
 use tensix_isa::tensix::Core;
@@ -263,7 +264,7 @@ mod tests {
                 .iter()
                 .zip(["guarded_t0", "guarded_t1", "guarded_t2"])
         {
-            assert_eq!(*at, core.default_reset_pc() as u64, "{name}");
+            assert_eq!(*at, u64::from(core.default_reset_pc()), "{name}");
             assert_eq!(entry(name).map(u64::from), Some(*at), "{name}");
             assert!(!image.is_empty() && image.len() <= 0x4000, "{name}");
         }
@@ -302,7 +303,7 @@ mod tests {
             ("dm_b_probe", DM_B_PROBE),
         ] {
             assert_eq!(entry(name).map(u64::from), Some(at));
-            assert_eq!(at, core.default_reset_pc() as u64);
+            assert_eq!(at, u64::from(core.default_reset_pc()));
             assert!(image.len() as u64 <= tensix_isa::dm::IMAGE_MAX);
             // Its first word jumps past the counter the ARC firmware keeps in L1, which no code
             // of the image shares: `j _start`, then `nop`s.

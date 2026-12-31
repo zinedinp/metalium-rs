@@ -538,11 +538,8 @@ fn a_product_with_a_bf16_result_is_its_f32_product_rounded() {
             let product = |s: &mut Session<_>, out: Elem| {
                 s.matmul_dram_as(
                     &a,
-                    false,
                     &b,
-                    false,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                     1 << 40,
                     out,
                 )
@@ -628,11 +625,8 @@ fn a_product_with_a_bf16_result_is_its_f32_product_rounded() {
         let refused = s
             .matmul_dram_as(
                 &a,
-                false,
                 &b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                 1 << 40,
                 Elem::BF16,
             )
@@ -707,11 +701,8 @@ fn a_bf16_row_keeps_a_bf16_twin() {
         let product = |s: &mut Session<_>, a: &DramTensor| {
             s.matmul_dram_as(
                 a,
-                false,
                 &w,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                 1 << 40,
                 Elem::BF16,
             )
@@ -818,7 +809,7 @@ fn f32_values(n: usize, salt: u32, special: bool) -> Vec<f32> {
                 p
             };
             let low = [0, 0x8000, 0x7fff, 0x1234, 0x18000][i % 5] & 0xffff;
-            f32::from_bits((p as u32) << 16 | low)
+            f32::from_bits(u32::from(p) << 16 | low)
         })
         .collect()
 }

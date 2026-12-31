@@ -10,6 +10,7 @@
 //!
 //! The models below are written from the page text and share nothing with
 //! `tensix_isa::scalar::atomic`.
+use tensix_isa::backend::Gpr;
 #[cfg(feature = "silicon")]
 use tensix_isa::scalar::atomic::Region16;
 use tensix_isa::{backend, isa::Instruction, scalar::atomic};
@@ -278,9 +279,9 @@ fn simulator_refuses_every_atomic_with_a_surviving_control() {
     for (name, atom) in atoms() {
         let setup = || {
             let mut p = Vec::new();
-            p.extend(backend::set_gpr(12, (base / 16) as u32).unwrap());
+            p.extend(backend::set_gpr(Gpr::R12, (base / 16) as u32));
             for r in 8..12 {
-                p.extend(backend::set_gpr(r, 0).unwrap());
+                p.extend(backend::set_gpr(Gpr::new(r).unwrap(), 0));
             }
             p
         };
@@ -352,8 +353,8 @@ mod silicon_gates {
             let reached = req.semaphore("producer reached", 0, 0..1);
             let plan = req.plan(tensix_isa::l1::DATA).unwrap();
             Mem {
-                arena: plan.addr(arena),
-                results: plan.addr(results),
+                arena: plan.addr(arena).into(),
+                results: plan.addr(results).into(),
                 go: plan.semaphore(go),
                 done: done.map(|s| plan.semaphore(s)),
                 reached: plan.semaphore(reached),
@@ -389,14 +390,14 @@ mod silicon_gates {
     }
 
     fn point(reg: u32, region: Region16) -> Vec<Instruction> {
-        backend::set_gpr(reg, region.gpr_value()).unwrap().to_vec()
+        backend::set_gpr(Gpr::new(reg).unwrap(), region.gpr_value()).to_vec()
     }
 
     /// Record GPR group `data` (one word, or four for a quadword) in `to`,
     /// then drain C0 so the host can read it.
     fn record(data: u32, quad: bool, to: Region16) -> Vec<Instruction> {
         let mut p = point(RESULT_ADDR, to);
-        p.extend(backend::set_gpr(ZERO, 0).unwrap());
+        p.extend(backend::set_gpr(Gpr::new(ZERO).unwrap(), 0));
         p.push(
             scalar::store_indirect_l1(
                 if quad { Width::Quadword } else { Width::Word },
@@ -459,7 +460,7 @@ mod silicon_gates {
 
     fn incget_program(m: &Mem, width: u32, word: u32, increment: u32) -> Vec<Instruction> {
         let mut p = point(ADDR, m.target());
-        p.extend(backend::set_gpr(8, increment).unwrap());
+        p.extend(backend::set_gpr(Gpr::R8, increment));
         p.push(
             atomic::increment_and_get(
                 FieldWidth::new(width).unwrap(),
@@ -554,7 +555,7 @@ mod silicon_gates {
                 .map(|t| {
                     let mut p = point(ADDR, m.target());
                     for k in 0..EACH {
-                        p.extend(backend::set_gpr(8, 1).unwrap());
+                        p.extend(backend::set_gpr(Gpr::R8, 1));
                         p.push(
                             atomic::increment_and_get(
                                 FieldWidth::new(32).unwrap(),
@@ -611,7 +612,7 @@ mod silicon_gates {
     fn swap_program(m: &Mem, mask: u8, group: u32, values: [u32; 4]) -> Vec<Instruction> {
         let mut p = point(ADDR, m.target());
         for (i, v) in values.iter().enumerate() {
-            p.extend(backend::set_gpr(8 + i as u32, *v).unwrap());
+            p.extend(backend::set_gpr(Gpr::new(8 + i as u32).unwrap(), *v));
         }
         p.push(atomic::masked_store(HalfwordMask(mask), group, ADDR).unwrap());
         p.push(atomic::consume());
@@ -736,11 +737,16 @@ mod silicon_gates {
                     let mask = 1u8 << bit;
                     let mut p = point(ADDR, m.target());
                     for r in seeded() {
-                        p.extend(backend::set_gpr(r, seed_value(r)).unwrap());
+                        p.extend(backend::set_gpr(Gpr::new(r).unwrap(), seed_value(r)));
                     }
                     p.push(
-                        tensix_isa::isa::generated::encode::atswap(single, mask as u32, reg, ADDR)
-                            .unwrap(),
+                        tensix_isa::isa::generated::encode::atswap(
+                            single,
+                            u32::from(mask),
+                            reg,
+                            ADDR,
+                        )
+                        .unwrap(),
                     );
                     p.push(atomic::consume());
                     let (arena, _) = run(dev, &m, 0, &p, BLOCK, 1);
@@ -929,7 +935,11 @@ mod silicon_gates {
             let text = payload
                 .downcast_ref::<String>()
                 .cloned()
-                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(std::string::ToString::to_string)
+                })
                 .unwrap_or_else(|| "(non-text panic)".into());
             panic!("[{label}] {text}");
         }
@@ -1053,7 +1063,7 @@ mod silicon_gates {
                 sync::wait_nonzero(m.go, Before::EVERYTHING),
                 sync::post(m.reached),
             ];
-            produce.extend(backend::set_gpr(8, 1).unwrap());
+            produce.extend(backend::set_gpr(Gpr::R8, 1));
             let producer = GuardedProgram::new(1, &produce, spec(), m.done[1]).unwrap();
             let launch = launch_two(dev, &m, &consumer, &producer, word_bytes([2, 0, 0, 0]));
             let word0 = m.target().word(Word::W0);

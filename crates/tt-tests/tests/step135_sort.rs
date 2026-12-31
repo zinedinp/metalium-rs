@@ -133,7 +133,7 @@ fn the_sort_kernel_is_stable_and_exact_on_the_device() {
                             descending,
                             indices,
                         };
-                        let cols = problems(elem, 70, n, lcg_word(&mut seed) as u64);
+                        let cols = problems(elem, 70, n, u64::from(lcg_word(&mut seed)));
                         let (bits, [rows, ncols]) = planes(&cols, n, 0xdead_beef);
                         let input = s.upload_bits(&bits, rows, ncols, elem).unwrap();
                         let out = s.sort_planes(&input, spec).unwrap();
@@ -259,13 +259,13 @@ mod swap_probe {
         unpack.extend(config_program(&words));
         unpack.extend(unpack_tile_to_dst(STAGE, 0));
         unpack.extend(unpack_tile_to_dst(STAGE_B, 64));
-        unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+        unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
         let mut m = vec![state_id()];
         m.extend_from_slice(math);
-        m.push(backend::wait_for_sfpu(Before::EVERYTHING).unwrap());
+        m.push(backend::wait_for_sfpu(Before::EVERYTHING));
         let mut pack = vec![state_id()];
         pack.extend(pack_tile_from_dst(OUT, 128));
-        pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+        pack.push(backend::wait_for_packer(Before::EVERYTHING));
         let (ia, ib) = (image(a), image(b));
         let out = harness::run(
             dev,

@@ -3,12 +3,14 @@
 
 use crate::datapath::{
     config_program, flat_descriptor, src_thread_config, state_id, thread_entry, unpack_src_config,
-    Unpacker,
+    Unpacker, CLEAR_DST,
 };
+use crate::emit;
 use tensix_isa::backend::ConfigWords;
 use tensix_isa::cfg::generated::{alu, thread};
+use tensix_isa::constant;
 use tensix_isa::isa::generated::encode;
-use tensix_isa::isa::Instruction;
+use tensix_isa::isa::{Bits, Instruction};
 use tensix_isa::tile::{L1Format, TileImage};
 
 /// Datums in one `Src` or `Dst` row.
@@ -33,7 +35,7 @@ pub fn stage_operand(src_row: usize, rows: &[[f32; 16]]) -> (Vec<u8>, u32) {
     let mut datums = vec![0u32; src_row * ROW];
     datums.extend(rows.iter().flatten().map(|v| v.to_bits()));
     let n = datums.len() as u32;
-    let image = TileImage::new(flat_descriptor(n), L1Format::Fp32).unwrap();
+    let image = emit::built(TileImage::new(flat_descriptor(n), L1Format::Fp32));
     let mut staged = vec![0u8; image.total_bytes()];
     for (i, d) in datums.iter().enumerate() {
         let off = image.datum_bit_offset(i) / 8;
@@ -45,9 +47,9 @@ pub fn stage_operand(src_row: usize, rows: &[[f32; 16]]) -> (Vec<u8>, u32) {
 /// Where the two operands of a block are staged, and how many datums each is.
 #[derive(Copy, Clone, Debug)]
 pub struct Operands {
-    pub a_addr: u64,
+    pub a_addr: u32,
     pub na: u32,
-    pub b_addr: u64,
+    pub b_addr: u32,
     pub nb: u32,
     /// `OutDataFormat` for both unpackers.
     pub out: u32,
@@ -73,10 +75,8 @@ pub fn unpack_prelude(op: Operands) -> Vec<Instruction> {
         op.b_addr,
         op.out,
     );
-    words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
-    words
-        .set(alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 0)
-        .unwrap();
+    emit::built(words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1));
+    emit::built(words.set(alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 0));
     p.extend(config_program(&words));
     p
 }
@@ -125,9 +125,7 @@ pub(crate) fn conversion_math(to_dst: bool, late: LateMath) -> Vec<Instruction> 
 /// the start of a run, and a math role a few cycles late clears what was just unpacked.
 pub fn math_prelude() -> Vec<Instruction> {
     let mut p = math_setup();
-    // All of `Dst`: mode 3 is `CLR_ALL` in LLK's encoding too (row 40).
-    // (mode, use_dst32b, addr_mod, imm10)
-    p.push(encode::zeroacc(3, 0, 0, 0).unwrap());
+    p.push(CLEAR_DST);
     p
 }
 
@@ -149,18 +147,15 @@ pub(crate) fn math_setup() -> Vec<Instruction> {
     // `SrcAVal` is four bits; a row of 16 or more would take a second
     // `SETRWC` with `SrcACr` (`SETRWC.md`: `if (SrcACr) SrcAVal += RWC.SrcA_Cr`).
     const _: () = assert!(SRC_A_ROW < 16 && SRC_B_ROW < 16);
-    p.push(
-        encode::Setrwc::ZERO
-            .src_a(1)
-            .src_a_val(SRC_A_ROW as u32)
-            .src_b(1)
-            .src_b_val(SRC_B_ROW as u32)
-            .dst(1)
-            .dst_val(0)
-            .fidelity(1)
-            .encode()
-            .unwrap(),
-    );
+    p.push(constant!(encode::Setrwc::ZERO
+        .src_a(1)
+        .src_a_val(SRC_A_ROW as u32)
+        .src_b(1)
+        .src_b_val(SRC_B_ROW as u32)
+        .dst(1)
+        .dst_val(0)
+        .fidelity(1)
+        .encode()));
     p
 }
 
@@ -178,95 +173,25 @@ pub(crate) fn math_setup() -> Vec<Instruction> {
 ///   `Dst` on 32 rows (two faces), the next `fi`'s base.
 ///
 /// 0 moves nothing, as before.
-pub const MATH_AM_PHASE: u32 = 1;
-pub const MATH_AM_HALF: u32 = 2;
-pub const MATH_AM_GROUP: u32 = 3;
-pub const MATH_AM_FI: u32 = 4;
+pub const MATH_AM_PHASE: Bits<3> = Bits::ONE;
+pub const MATH_AM_HALF: Bits<3> = Bits::of::<2>();
+pub const MATH_AM_GROUP: Bits<3> = Bits::of::<3>();
+pub const MATH_AM_FI: Bits<3> = Bits::of::<4>();
 
 fn math_addr_mods() -> Vec<Instruction> {
-    use tensix_isa::backend::ThreadConfigEntry as E;
-    let ab = |srcb_incr: u16,
-              srcb_clear: u16,
-              fields: (
-        tensix_isa::cfg::ThreadConfigField,
-        tensix_isa::cfg::ThreadConfigField,
-    )| {
-        E::zeroed(fields.0.addr32())
-            .set(fields.0, srcb_incr)
-            .unwrap()
-            .set(fields.1, srcb_clear)
-            .unwrap()
-            .encode()
-            .unwrap()
-    };
-    // (DestIncr, DestCR, FidelityClear)
-    let dst = |incr: u16,
-               cr: u16,
-               fclear: u16,
-               f: (
-        tensix_isa::cfg::ThreadConfigField,
-        tensix_isa::cfg::ThreadConfigField,
-        tensix_isa::cfg::ThreadConfigField,
-    )| {
-        E::zeroed(f.0.addr32())
-            .set(f.0, incr)
-            .unwrap()
-            .set(f.1, cr)
-            .unwrap()
-            .set(f.2, fclear)
-            .unwrap()
-            .encode()
-            .unwrap()
-    };
     use thread::*;
     vec![
-        // 2: end of a first half.
-        ab(
-            8,
-            0,
-            (ADDR_MOD_AB_SEC2_SrcBIncr, ADDR_MOD_AB_SEC2_SrcBClear),
-        ),
-        dst(
-            0,
-            0,
-            1,
-            (
-                ADDR_MOD_DST_SEC2_DestIncr,
-                ADDR_MOD_DST_SEC2_DestCR,
-                ADDR_MOD_DST_SEC2_FidelityClear,
-            ),
-        ),
-        // 3: end of a group.
-        ab(
-            0,
-            1,
-            (ADDR_MOD_AB_SEC3_SrcBIncr, ADDR_MOD_AB_SEC3_SrcBClear),
-        ),
-        dst(
-            0,
-            0,
-            1,
-            (
-                ADDR_MOD_DST_SEC3_DestIncr,
-                ADDR_MOD_DST_SEC3_DestCR,
-                ADDR_MOD_DST_SEC3_FidelityClear,
-            ),
-        ),
-        // 4: end of an `fi`, the base on two faces.
-        ab(
-            0,
-            1,
-            (ADDR_MOD_AB_SEC4_SrcBIncr, ADDR_MOD_AB_SEC4_SrcBClear),
-        ),
-        dst(
-            32,
-            0,
-            1,
-            (
-                ADDR_MOD_DST_SEC4_DestIncr,
-                ADDR_MOD_DST_SEC4_DestCR,
-                ADDR_MOD_DST_SEC4_FidelityClear,
-            ),
-        ),
+        // 2: the end of a first half.
+        emit::thread_entry(&[(ADDR_MOD_AB_SEC2_SrcBIncr, 8)]),
+        emit::thread_entry(&[(ADDR_MOD_DST_SEC2_FidelityClear, 1)]),
+        // 3: the end of a group.
+        emit::thread_entry(&[(ADDR_MOD_AB_SEC3_SrcBClear, 1)]),
+        emit::thread_entry(&[(ADDR_MOD_DST_SEC3_FidelityClear, 1)]),
+        // 4: the end of an `fi`, the base on two faces.
+        emit::thread_entry(&[(ADDR_MOD_AB_SEC4_SrcBClear, 1)]),
+        emit::thread_entry(&[
+            (ADDR_MOD_DST_SEC4_DestIncr, 32),
+            (ADDR_MOD_DST_SEC4_FidelityClear, 1),
+        ]),
     ]
 }

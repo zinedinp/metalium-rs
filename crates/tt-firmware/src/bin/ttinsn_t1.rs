@@ -26,11 +26,11 @@
 #![no_std]
 #![no_main]
 
+use tensix_isa::sfpu::dst32_address;
+use tensix_isa::tensix::{RiscvT1, Thread1};
 use tt_firmware::corpus::{self, experiment};
 use tt_firmware::ttinsn;
 use tt_firmware::{l1_read32, l1_write32, publish};
-use tensix_isa::sfpu::dst32_address;
-use tensix_isa::tensix::{RiscvT1, Thread1};
 
 /// The scratch block, in the probes' own L1 (`mailbox::PROBE_SCRATCH`).
 const SCRATCH: u64 = tensix_isa::mailbox::TTINSN_SCRATCH;
@@ -111,7 +111,7 @@ unsafe fn try_push(code: u64, code_len: u32, loops: &[(u32, u32, u32)]) -> bool 
 ///
 /// As [`try_push`].
 unsafe fn baked(code: u64, code_len: u32, loops: u32) -> bool {
-    for p in PROGRAMS.iter() {
+    for p in &PROGRAMS {
         if p.code_len != code_len || p.loops != loops || code_len == 0 {
             continue;
         }
@@ -216,7 +216,7 @@ fn after_retire() {
             }
         }
         // SAFETY: fixed aligned scratch words.
-        unsafe { l1_write32(CHECKSUMS + 4 * band as u64, sum) };
+        unsafe { l1_write32(CHECKSUMS + 4 * u64::from(band), sum) };
     }
     let cfg0: u32;
     // SAFETY: reads the custom CSR `cfg0`; no side effects.
@@ -252,7 +252,7 @@ pub extern "Rust" fn firmware_main() -> ! {
     unsafe {
         l1_write32(FUSED, 0);
         for band in 0..BANDS {
-            l1_write32(CHECKSUMS + 4 * band as u64, 0);
+            l1_write32(CHECKSUMS + 4 * u64::from(band), 0);
         }
         l1_write32(STAMP, STAMP_VALUE);
     }

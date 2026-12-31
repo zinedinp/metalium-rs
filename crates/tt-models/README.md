@@ -36,6 +36,7 @@ one; copy its layout. A new measurement replaces the old one, whose history is i
 
 | Module | What |
 |---|---|
+| `config` | What the environment says to this crate |
 | `load` | Strict safetensors loading. `burn-store` alone keeps a random value for a missing tensor and skips a wrong shape; here every missing, misshapen or unused tensor is an error that names it, unless the caller lists it. The file's dtype is kept. `load_mapped_shards` takes files that also hold FP8 tensors |
 | `nn` | What the language models are built of alike: projections, RMS norms, a gated feed-forward, the eager key/value buffers, and the mappers that widen a checkpoint to F32 |
 | `expert_bank` | A checkpoint's experts, packed in the mapped file and dequantised when needed, whatever the file packs them as |
@@ -43,13 +44,15 @@ one; copy its layout. A new measurement replaces the old one, whose history is i
 | `generate` | `FixedShapeDecoder`, `Shapes`, `TracedGenerator`, `Sampler`; `TracedDecoder`, by which a server drives every traced decoder; `EagerDecoder` for the growing-cache reference; `generate_fixed`, the traced schedule run eagerly |
 | `kv_cache`, `rope`, `short_conv` | A cache whose passes have the same shapes at every position; rotary tables; causal convolutions and their state |
 | `chosen_keys`, `attention_sinks` | Attention over chosen keys ([sparse attention](../../docs/guide/attention.md#sparse-attention-over-chosen-keys)); attention with a bias and sinks |
-| `moe` | Routing and experts ([guide](../../docs/guide/mixture-of-experts.md)) |
+| `moe` | Routing and experts ([guide](../../docs/guide/mixture-of-experts.md)); `moe::probe`, the switches its gates turn |
 | `pipeline` | `StagedDecoder`, `TracedPipeline`: a model's layers in stages, one a card ([guide](../../docs/guide/multi-card.md)) |
 | `batched` | `TracedBatch`: one step for up to 32 sequences |
 | `parallel` | A model dealt over cards: `Link` between shards, `ShardSpec`, `StageSpec`, `partition_layers`, and `StateTraces` over one card or several |
 | `speculative` | The rule every decoder of guessed tokens accepts by (`accept`), and greedy speculative decoding for any `Verifier` and `Drafter` |
 | `prefix_store`, `saved` | Earlier prompts kept on the card and in the host's memory |
 | `prompt_sets` | Prompts with the reference's continuations and top-5 logits, and `agreement` |
+| `acceptance` | How many guessed tokens a model accepts, measured (`glimmer-acceptance`) |
+| `delta_bound`, `image_input` | For the gates: a proven bound on the delta rule's error; the test photographs, decoded and normalised |
 
 **Traced generation.** A decoder whose passes have shapes that depend only on their token count implements
 `FixedShapeDecoder`: a chunk of `c` prompt tokens and a step of one, positions given as tensors, the cache's new state

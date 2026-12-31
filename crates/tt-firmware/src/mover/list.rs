@@ -15,9 +15,10 @@ use super::totals::{entry_begin, entry_spent, TOTALS_BUILT};
 use super::writes::settle_multicasts;
 use super::{rd, wr, IS_NC, TXN};
 use crate::M;
-use tt_firmware::{noc, LocalCell};
+use tensix_isa::dm::trace_mode::{TraceFlags, TraceWord};
 use tensix_isa::dm::{self, op, record};
 use tensix_isa::mailbox::offset;
+use tt_firmware::{noc, LocalCell};
 
 /// Read list entry `i` of the ring.
 pub(super) fn entry_at(at: u64) -> [u32; 8] {
@@ -46,7 +47,7 @@ pub(super) fn run_list_at(me: (u8, u8), usable: u32, first: u32, count: u32) -> 
         return Err(dm::error::LENGTH);
     }
     DEAD.set(false);
-    let base = M.list + first as u64 * dm::ENTRY_BYTES;
+    let base = M.list + u64::from(first) * dm::ENTRY_BYTES;
     // A `CALL` is a list of its own (a replay's), run here rather than from
     // the list loop: there it makes the loop recursive. `exec` checks it, as
     // it does every entry -- `Entry::decode` with a second caller is no longer
@@ -59,7 +60,7 @@ pub(super) fn run_list_at(me: (u8, u8), usable: u32, first: u32, count: u32) -> 
         }
         pair_shared(me, usable, base + dm::ENTRY_BYTES, head[1], head[2])?;
         if head[4] != 0 {
-            let trailer = base + (1 + head[1] as u64 + head[2] as u64) * dm::ENTRY_BYTES;
+            let trailer = base + (1 + u64::from(head[1]) + u64::from(head[2])) * dm::ENTRY_BYTES;
             if rd(trailer) != op::BARRIER {
                 return Err(dm::error::OP);
             }
@@ -108,13 +109,13 @@ pub(super) fn run_entries_based(
 ) -> Result<(), u32> {
     use tensix_isa::mailbox::trace as ev;
     let word = trace_word();
-    let mode = word & dm::trace_mode::MODE;
+    let mode = word.mode();
     let traced = mode != 0;
     // Records' own time in B's sums (`dm::b_totals::of_entry`), with the sums asked for; every
     // entry's with `ENTRIES` too, from before it is read out of the list.
-    let metered = TOTALS_BUILT && word & dm::trace_mode::TOTALS != 0;
-    let every = metered && word & dm::trace_mode::ENTRIES != 0;
-    let logged = STAMPS && IS_NC && word & dm::trace_mode::NC_LOG != 0;
+    let metered = TOTALS_BUILT && word.contains(TraceFlags::TOTALS);
+    let every = metered && word.contains(TraceFlags::ENTRIES);
+    let logged = STAMPS && IS_NC && word.contains(TraceFlags::NC_LOG);
     if logged {
         nc_log_begin();
     }
@@ -122,7 +123,7 @@ pub(super) fn run_entries_based(
     let outer = traced && list_begin(count);
     let result = (|| {
         let base32 = base as u32;
-        let at = |i: u32| entry_at((base32 + i * dm::ENTRY_BYTES as u32) as u64);
+        let at = |i: u32| entry_at(u64::from(base32 + i * dm::ENTRY_BYTES as u32));
         let mut dead = !IS_NC && DEAD.get();
         let mut i = 0u32;
         while i < count {
@@ -130,7 +131,7 @@ pub(super) fn run_entries_based(
             let mut head = at(i);
             match head[0] {
                 op::KERNEL | op::LAUNCH | op::KERNEL_WAIT => {
-                    head[1] = head[1].wrapping_add(bases[0])
+                    head[1] = head[1].wrapping_add(bases[0]);
                 }
                 op::BARRIER => head[1] = head[1].wrapping_add(bases[1]),
                 _ => {}
@@ -176,7 +177,7 @@ pub(super) fn run_entries_based(
             }
             let stamped = if !IS_NC {
                 entry_stamp(word, &head)
-            } else if STAMPS && word != 0 {
+            } else if STAMPS && word != TraceWord::default() {
                 // By value, as [`entry_stamp`]'s.
                 nc_entry_noted(word, head[0], head[1], head[2], head[3], head[6])?
             } else {
@@ -208,7 +209,7 @@ pub(super) fn run_entries_based(
                 if let Err(code) = run_record(
                     me,
                     usable,
-                    (base32 + i * dm::ENTRY_BYTES as u32) as u64,
+                    u64::from(base32 + i * dm::ENTRY_BYTES as u32),
                     n as usize,
                 ) {
                     wr(M.mailbox + offset::RESULT, head[0]);
@@ -275,13 +276,13 @@ fn run_loop(
     i: u32,
     count: u32,
     bases: [u32; 2],
-    word: u32,
+    word: TraceWord,
     metered: bool,
     every: bool,
 ) -> Result<u32, u32> {
     use tensix_isa::mailbox::trace as ev;
     const E: u32 = dm::ENTRY_BYTES as u32;
-    let header = entry_at((base + i * E) as u64);
+    let header = entry_at(u64::from(base + i * E));
     if header[5..].iter().any(|&v| v != 0) {
         return Err(dm::error::OP);
     }
@@ -306,7 +307,7 @@ fn run_loop(
         dm::LOOP_DELTA_ENTRIES_MAX as usize * dm::LOOP_DELTAS_PER_ENTRY];
     let mut n_active = 0usize;
     for d in 0..delta_entries {
-        let de = entry_at((delta_base + d * E) as u64);
+        let de = entry_at(u64::from(delta_base + d * E));
         for p in 0..dm::LOOP_DELTAS_PER_ENTRY {
             let (pos, step) = (de[2 * p], de[2 * p + 1]);
             if pos == 0 && step == 0 {
@@ -326,7 +327,7 @@ fn run_loop(
     // Validate body opcodes and record alignment.
     let mut k = 0u32;
     while k < body_len {
-        let op = rd((body_base + k * E) as u64);
+        let op = rd(u64::from(body_base + k * E));
         if loop_forbidden_in_body(op) {
             return Err(dm::error::OP);
         }
@@ -347,14 +348,14 @@ fn run_loop(
             for slot in &active[..n_active] {
                 // SAFETY: `active[..n_active]` was initialized during delta validation above.
                 let (addr, step) = unsafe { slot.assume_init() };
-                wr(addr as u64, rd(addr as u64).wrapping_add(step));
+                wr(u64::from(addr), rd(u64::from(addr)).wrapping_add(step));
             }
             gen_base = gen_base.wrapping_add(gen_step);
         }
         let mut k = 0u32;
         while k < body_len {
             let mut begun = if every { entry_begin() } else { (0, 0) };
-            let entry_addr = (body_base + k * E) as u64;
+            let entry_addr = u64::from(body_base + k * E);
             let mut head = entry_at(entry_addr);
             if matches!(head[0], op::KERNEL | op::LAUNCH | op::KERNEL_WAIT) {
                 head[1] = head[1].wrapping_add(gen_base);

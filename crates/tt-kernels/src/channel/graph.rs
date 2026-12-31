@@ -67,11 +67,11 @@ impl Graph {
                     c,
                     from,
                     to,
-                    channel.producer.tokens as u64,
-                    consumer.tokens as u64,
-                    channel.depth as u64,
+                    u64::from(channel.producer.tokens),
+                    u64::from(consumer.tokens),
+                    u64::from(channel.depth),
                 ));
-                initial.push(channel.initial as u64);
+                initial.push(u64::from(channel.initial));
             }
         }
         // Each process's edges in, out, and either way (in edge order, a self-loop once).
@@ -152,9 +152,8 @@ fn repetitions(
             continue;
         }
         rate[start] = Some((1, 1));
-        let mut queue = vec![start];
-        while let Some(p) = queue.pop() {
-            let (n, d) = rate[p].unwrap();
+        let mut queue = vec![(start, (1, 1))];
+        while let Some((p, (n, d))) = queue.pop() {
             for &(c, from, to, made, taken, _) in adjacent[p].iter().map(|&e| &edges[e]) {
                 // q[to] = q[from] x made / taken, and the reverse.
                 let (other, num, den) = if from == p {
@@ -169,7 +168,7 @@ fn repetitions(
                 match rate[other] {
                     None => {
                         rate[other] = Some(r);
-                        queue.push(other);
+                        queue.push((other, r));
                     }
                     Some(q) if q.0 * r.1 == r.0 * q.1 => {}
                     Some(_) => return Err(ChannelError::Unbalanced { channel: c }),

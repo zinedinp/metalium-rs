@@ -8,7 +8,8 @@ New here? Read [architecture.md](docs/guide/architecture.md), then the README of
 
 ## Find the right layer
 
-- `tensix-isa`: dependency-free `no_std` encodings, registers, numerics and protocols, shared by host and firmware.
+- `tensix-isa`: `no_std` encodings, registers, numerics and protocols, shared by host and firmware. No
+  dependency but `bitflags` ([ADR 0011](docs/adr/0011-tensix-isa-takes-bitflags-and-nothing-else.md)); `tt-firmware` has none.
 - `tt-device` / `tt-kmd`: `Transport`, device discovery and access, and the silicon driver binding.
 - `tensix-layout`: host tilize/detilize and format conversion.
 - `tt-kernels`: program builders, `Session`, GDDR tensors, L1 planning, caches, streaming, traces, mesh execution.
@@ -19,8 +20,9 @@ New here? Read [architecture.md](docs/guide/architecture.md), then the README of
   `tt-quant` (offline quantization to BFP8, BFP4 and BFP2),
   `tt-ttsim`, `tt-ttsim-sys`, `xtask`. `tt-mnist` (training) ships.
 
-Crates live under `crates/`; each has a README. Classify a new host crate in `xtask/src/ship.rs` as `SHIPPABLE` or
-`DEV_ONLY`, and give it `[lints] workspace = true`. Versions two crates share are in `[workspace.dependencies]`.
+[crates/README.md](crates/README.md) says which crate and file to open for a task; each crate has a README. Classify a
+new host crate in `xtask/src/ship.rs` as `SHIPPABLE` or `DEV_ONLY`, and give it `[lints] workspace = true`. Versions
+two crates share are in `[workspace.dependencies]`.
 
 ## Read on demand
 
@@ -50,7 +52,8 @@ For Blackhole itself use `vendor/tt-isa-documentation/`, `vendor/cfg_defines.h` 
 
 ## Keep the documentation true
 
-- A change updates the documents it makes wrong, in the same PR: the guide, the crate or model README.
+- A change updates the documents it makes wrong, in the same PR: the guide, the crate or model README. A module that is
+  added, moved or removed changes its crate's module table; a crate changes `crates/README.md`.
 - **Guides and READMEs describe what is.** No dates, phase names or history. **Learnings** hold measured facts: hardware in
   `silicon-operating-notes.md`, simulator differences in `ttsim-divergence.md` (rows are cited by number: never
   renumber), current performance in `performance-scoreboard.md` (rows replaced in place), every measurement with its
@@ -71,7 +74,8 @@ missing ones with `cargo xtask fetch-ttsim`, `fetch-spec`, `fetch-mnist`, `fetch
 `fetch-kmd` ([xtask/README.md](xtask/README.md)). `PINS.toml` owns revisions and hashes; do not bypass digest checks.
 
 Choose checks for the changed layer; CI and `prek.toml` define the full set. Lints are `[workspace.lints]` in `Cargo.toml`
-(`crates/tt-firmware/Cargo.toml` keeps a copy: change both), their thresholds `clippy.toml`:
+(`crates/tt-firmware/Cargo.toml` keeps a copy: change both), their thresholds `clippy.toml`, and those turned down in
+[code-quality.md](docs/plans/code-quality.md#clippys-lints):
 
 ```bash
 cargo fmt --all --check
@@ -80,6 +84,7 @@ cargo xtask sim                       # every test, on the simulator; --filter f
 cargo test --doc --workspace
 cargo test --workspace --features tt-tests/silicon --no-run
 cargo clippy --workspace --all-targets --features tt-tests/silicon -- -D warnings
+cargo xtask check-features            # clippy on the builds --workspace does not make; a new feature gets a line
 cargo xtask check-no-sim-in-ship
 cargo xtask check-no-flex-in-backend
 cargo xtask check-quality
@@ -93,6 +98,7 @@ dead references in the Markdown. A change that lowers a count lowers its ceiling
 | Firmware | `cargo clippy --manifest-path crates/tt-firmware/Cargo.toml --target riscv32im-unknown-none-elf --bins --lib -- -D warnings`, with and without `--features profile`; `cargo xtask fw-size` |
 | `mover.rs`, `mover/` | `cargo test -p tt-tests --test step172_encoded_reads --test step173_mover_differential` |
 | Arithmetic, routing, execution order | `cargo xtask silicon --release --device 0 --filter step12_mnist` |
+| `unsafe` code that keeps a pointer | `cargo xtask miri`, with a unit test of it in that task's list ([test-tiers.md](docs/learnings/test-tiers.md#miri)) |
 | `burn-tt` operations or routing | `cargo xtask conformance --release`; the result must match `crates/burn-tt-conformance/expected-failures.toml` (a fixed test leaves the list); `cargo clippy -p burn-tt-conformance --all-targets --features run -- -D warnings` |
 
 **Test tiers** ([test-tiers.md](docs/learnings/test-tiers.md)). ttsim validates encodings, single kernels and ops, firmware
@@ -105,9 +111,10 @@ entry in `xtask/src/silicon/smoke.rs`, its only routine run. burn-flex is the CP
 ```bash
 cargo xtask silicon --release --device 0 --filter <gate>
 cargo xtask silicon --smoke --release --device 0
+cargo xtask silicon --smoke --release --split        # the smoke set over both cards, under the lock of both
 ```
 
-Validate on **one card** (card 0). Use `--device all` only for work that needs both: mesh and multi-card ops, Ethernet,
+Validate on **one card** (card 0, or either through `--split`). Use `--device all` only for work that needs both: mesh and multi-card ops, Ethernet,
 models that span the two. `--list` inspects a selection without touching cards; logs are under `target/silicon/`. If
 hardware is unavailable, report the unrun gate: compilation and simulator results do not establish silicon correctness.
 

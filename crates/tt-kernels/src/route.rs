@@ -20,6 +20,7 @@ use crate::session::Session;
 use crate::sfpu::ops::kind_sfpu;
 use crate::sfpu::reduce::{Axis, ReduceOp};
 use crate::sfpu::scan::ScanOp;
+use crate::sfpu::SfpuOp;
 use crate::tensor::{BlockOperand, DramTensor, Elem, Eltwise, TensorError};
 use tt_device::Transport;
 
@@ -30,7 +31,7 @@ fn int(v: i64) -> f32 {
     f32::from_bits(v as i32 as u32)
 }
 
-fn op(kind: u32, scalar: f32) -> Eltwise {
+fn op(kind: SfpuOp, scalar: f32) -> Eltwise {
     Eltwise {
         kind,
         scalar,
@@ -142,7 +143,7 @@ impl RoutePlan {
     /// What [`RoutePlan::write_to`] wrote, on a chip of the channels `of`.
     #[doc(hidden)]
     pub fn read_from(
-        r: &mut crate::codec::Reader,
+        r: &mut crate::codec::Reader<'_>,
         of: &crate::lease::Restored,
     ) -> Option<RoutePlan> {
         let shape = RouteShape {
@@ -362,7 +363,7 @@ impl<T: Transport> Session<T> {
         // A page's expert: how many experts' pages end at or before it (expert `e`'s end is
         // expert `e + 1`'s first page), up to `E`; an unused page counts them all.
         let ends = self.eltwise(
-            op(kind_sfpu::INT_MASK_FILL, int(i32::MAX as i64)),
+            op(kind_sfpu::INT_MASK_FILL, int(i64::from(i32::MAX))),
             &starts,
             Some(&plan.uncounted),
         )?;

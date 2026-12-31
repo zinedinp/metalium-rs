@@ -5,10 +5,10 @@ use super::requests::{copy, drain, drain_id, endpoint, issue, issue_as, txn, BAT
 use super::ring_mode::COMMANDS_A_PASS;
 use super::transfer::{anomaly, check_piece, entry, legacy, piece, signalled};
 use super::{fail, rd, reached, stamp, wr, Nic, TXN};
-use tt_firmware::{noc, publish};
 use tensix_isa::eth::mover::{event, queue, ring};
 use tensix_isa::eth::{self, mover};
 use tensix_isa::noc::niu::{Command, Endpoint, TxnId, MAX_REQUEST_BYTES};
+use tt_firmware::{noc, publish};
 
 /// A transfer the sender holds in its slot: its bytes with the pieces after them, its data's bytes,
 /// its pieces and its signal.

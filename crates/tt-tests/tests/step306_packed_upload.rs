@@ -192,7 +192,7 @@ fn burn_storage_of_a_host_tensor_is_packed_on_the_host() {
             assert!(moved < (rows * cols * 4) as u64, "{f:?}");
             assert_native_model(&report);
             assert_eq!(host.storage_format(), f);
-            let card = source.clone().mul_scalar(1.0).with_storage(f);
+            let card = source.mul_scalar(1.0).with_storage(f);
             let (h, c) = (
                 host.into_data().to_vec::<f32>().unwrap(),
                 card.into_data().to_vec::<f32>().unwrap(),
@@ -252,7 +252,8 @@ fn a_matrix_given_by_the_block_is_the_matrix() {
             };
             let source = Arc::new(Rows::new(v.to_vec(), dims));
             let whole = Tensor::<B, 2>::from_data(TensorData::new(v.to_vec(), dims), d);
-            let (got, want) = (from_source::<B>(source, f, d), whole.with_storage(f));
+            let got = from_source::<B>(source, f, d).unwrap();
+            let want = whole.with_storage(f);
             assert!(bits(got) == bits(want), "{f:?}");
         }
         for f in [F::Bfp8, F::Bfp4, F::Bfp2, F::F32] {

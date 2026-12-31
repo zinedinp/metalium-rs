@@ -141,7 +141,7 @@ impl Reader {
             return Ok(None);
         }
         let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let total = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let total = file.metadata().map_or(0, |m| m.len());
         let mut file = BufReader::with_capacity(1 << 20, file);
         let mut magic = [0u8; 8];
         if file.read_exact(&mut magic).is_err() || &magic != MAGIC {
@@ -505,8 +505,7 @@ pub fn model_identity(paths: &[PathBuf]) -> Result<String, String> {
             .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+            .map_or(0, |d| d.as_secs());
         lines.push(format!("{} {} {}", path.display(), meta.len(), modified));
     }
     Ok(lines.join("\n"))

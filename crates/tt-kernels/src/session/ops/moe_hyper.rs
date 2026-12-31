@@ -3,29 +3,22 @@
 use tt_device::Transport;
 
 use crate::matmul::{Fidelity, SrcRoute};
+use crate::moe_fused::Experts;
 use crate::session::{Session, RESET_BUDGET};
 use crate::tensor::{self, DramTensor, TensorError};
 
 impl<T: Transport> Session<T> {
     /// Fused L1-resident grouped MoE expert-page stage (Slice 1): gathers each page's 32 token
-    /// rows from `x` via `dense_rows(x)` + `SELECT_ROWS_DENSE` + `op::TILIZE` directly into L1,
+    /// rows from `x` via `dense_rows(x)` + `SelectRowsWord::dense` + `op::TILIZE` directly into L1,
     /// runs `gate`, `up`, `silu(g) * u * wp` (F32 or BF16 `h_page`), and `down` wholly in L1
     /// with zero GDDR round-trips for `xp`, `g`, `u`, `h`, writing dense output rows consumed
     /// unchanged by [`Session::combine_dense`].
-    #[allow(clippy::too_many_arguments)]
     pub fn moe_grouped_fused(
         &mut self,
         x: &DramTensor,
-        page_rows: &DramTensor,
-        wp: &DramTensor,
-        gate: &DramTensor,
-        up: &DramTensor,
-        down: &DramTensor,
-        pid: &DramTensor,
-        block: usize,
+        of: Experts<'_>,
         fidelity: Fidelity,
         h_elem: tensor::Elem,
-        skip: Option<usize>,
     ) -> Result<crate::index::DenseRows, TensorError> {
         if x.cols % 32 != 0 && x.pad() != tensor::Pad::Zero {
             return Err(TensorError::Shape(format!(
@@ -35,45 +28,25 @@ impl<T: Transport> Session<T> {
             )));
         }
         let dense_x = self.dense_rows(x)?;
-        let res = self.moe_grouped_fused_from_dense(
-            &dense_x, page_rows, wp, gate, up, down, pid, block, fidelity, h_elem, skip,
-        );
+        let res = self.moe_grouped_fused_from_dense(&dense_x, of, fidelity, h_elem);
         let _ = self.free(dense_x.into_slots());
         res
     }
 
     /// [`Session::moe_grouped_fused`] reading `x` from an already-built [`crate::index::DenseRows`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn moe_grouped_fused_from_dense(
+    fn moe_grouped_fused_from_dense(
         &mut self,
         dense_x: &crate::index::DenseRows,
-        page_rows: &DramTensor,
-        wp: &DramTensor,
-        gate: &DramTensor,
-        up: &DramTensor,
-        down: &DramTensor,
-        pid: &DramTensor,
-        block: usize,
+        of: Experts<'_>,
         fidelity: Fidelity,
         h_elem: tensor::Elem,
-        skip: Option<usize>,
     ) -> Result<crate::index::DenseRows, TensorError> {
-        let h_out = match h_elem {
-            tensor::Elem::F32 => crate::matmul::Out::Fp32,
-            tensor::Elem::BF16 => tensor::bf16_result(),
-            other => {
-                return Err(TensorError::Elem {
-                    op: "moe_grouped_fused h_elem".into(),
-                    got: other,
-                    wants: tensor::Elem::F32,
-                })
-            }
-        };
-        let route_gu = SrcRoute::edges(tensix_isa::format::TileFormat::FP32, gate.format())
+        let h_out = tensor::product_out(h_elem, "moe_grouped_fused h_elem")?;
+        let route_gu = SrcRoute::edges(tensix_isa::format::TileFormat::FP32, of.gate.format())
             .ok_or_else(|| {
                 TensorError::Shape(format!(
                     "moe_grouped_fused gate format {:?}: no gather reads it",
-                    gate.format()
+                    of.gate.format()
                 ))
             })?;
         let down_a_fmt = match h_out {
@@ -85,48 +58,38 @@ impl<T: Transport> Session<T> {
                 tensix_isa::format::TileFormat::FP32
             }
         };
-        let route_down = SrcRoute::edges(down_a_fmt, down.format()).ok_or_else(|| {
+        let route_down = SrcRoute::edges(down_a_fmt, of.down.format()).ok_or_else(|| {
             TensorError::Shape(format!(
                 "moe_grouped_fused down formats ({down_a_fmt:?}, {:?}): no gather reads them",
-                down.format()
+                of.down.format()
             ))
         })?;
-        let fidelity_gu = self.arithmetic(route_gu, fidelity).fidelity;
-        let fidelity_down = self.arithmetic(route_down, fidelity).fidelity;
+        let how_gu = self.arithmetic(route_gu, fidelity);
+        let how_down = self.arithmetic(route_down, fidelity);
         let units = self.units.len().max(1);
         let how = self.rows_write();
         let tensor::Work { out: c, jobs, desc } = self.dram_state().and_then(|d| {
-            crate::moe_fused::moe_grouped_fused(
-                &mut d.alloc,
-                dense_x.slots(),
-                dense_x.rows,
-                page_rows,
-                wp,
-                gate,
-                up,
-                down,
-                pid,
-                block,
-                route_gu,
-                route_down,
-                fidelity_gu,
-                fidelity_down,
+            let asked = crate::moe_fused::GroupedMoe {
+                dense_x: dense_x.slots(),
+                x_rows: dense_x.rows,
+                of,
+                how_gu,
+                how_down,
                 h_out,
-                units,
-                skip,
-                how,
-            )
+                write: how,
+            };
+            crate::moe_fused::moe_grouped_fused(&mut d.alloc, &asked, units)
         })?;
-        let pages = page_rows.cols / 32;
+        let pages = of.page_rows.cols / 32;
         let rows = pages * 32;
-        let cols = down.cols;
+        let cols = of.down.cols;
         self.note_flops(
-            2 * rows as u64 * (2 * dense_x.cols as u64 * (block * 32) as u64),
-            Some(fidelity_gu),
+            2 * rows as u64 * (2 * dense_x.cols as u64 * (of.block * 32) as u64),
+            Some(how_gu.fidelity),
         );
         self.note_flops(
-            2 * rows as u64 * (block * 32) as u64 * cols as u64,
-            Some(fidelity_down),
+            2 * rows as u64 * (of.block * 32) as u64 * cols as u64,
+            Some(how_down.fidelity),
         );
         self.submit_jobs_on(jobs, desc, units.min(pages), RESET_BUDGET)?;
         c.set_pad(tensor::Pad::Undefined);
@@ -136,7 +99,6 @@ impl<T: Transport> Session<T> {
     /// Fused L1-resident hyper-connection write + grouped RMSNorm (`Slice 2`): computes
     /// `x_next = x + w_s * y` and `xn = rms_norm_grouped(x_next, scale, H, eps)` keeping `x_next`
     /// wholly in L1 between the two phases (zero GDDR read-back of `x_next`).
-    #[allow(clippy::too_many_arguments)]
     pub fn hyper_write_norm(
         &mut self,
         x: &DramTensor,
@@ -148,7 +110,8 @@ impl<T: Transport> Session<T> {
     ) -> Result<(DramTensor, DramTensor), TensorError> {
         let units = self.units.len().max(1);
         let work = self.dram_state().and_then(|d| {
-            crate::hyper_fused::hyper_write_norm(&mut d.alloc, x, y, w, scale, streams, eps, units)
+            let write = crate::hyper_fused::Residual { y, w };
+            crate::hyper_fused::hyper_write_norm(&mut d.alloc, x, write, scale, streams, eps, units)
         })?;
         let (x_next, xn) = self.submit_norm(work)?;
         Ok((x_next.expect("a write's streams"), xn))
@@ -174,7 +137,9 @@ impl<T: Transport> Session<T> {
                 crate::l1::note_planned(tail.planned);
                 queued = self.submit_jobs_on(tail.jobs, tail.desc, active, RESET_BUDGET);
             }
-            queued = queued.and(self.free(tail.stats));
+            // Freed also where the tail was not queued.
+            let freed = self.free(tail.stats);
+            queued = queued.and(freed);
         }
         queued?;
         for t in x_next.iter().chain([&xn]) {
@@ -211,8 +176,7 @@ impl<T: Transport> Session<T> {
                     w_up,
                     xn,
                     streams,
-                    route,
-                    fidelity,
+                    (route, fidelity).into(),
                     units,
                 )
             })?;

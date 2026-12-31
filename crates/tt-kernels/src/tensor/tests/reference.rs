@@ -3,36 +3,20 @@
 //! must expand to exactly the entries these built, with an `op::WAIT`
 //! wherever one of their lists ended inside a job.
 
-use tensix_isa::dm;
-use tensix_isa::dm::{TILE_DATA, TILE_SLOT};
+use tensix_isa::dm::{words, TILE_DATA, TILE_SLOT};
 
-use crate::matmul::{self, Fidelity, SrcRoute, Staging};
+use crate::matmul::{self, Arithmetic, Staging};
 use crate::tensor::alloc::DramAlloc;
 use crate::tensor::error::{Result, TensorError};
 use crate::tensor::work::{blocks, Step, Work};
-use crate::tensor::DramTensor;
+use crate::tensor::{DramTensor, Product};
 
-#[allow(clippy::too_many_arguments)]
-pub fn matmul_dram(
-    alloc: &mut DramAlloc,
-    a: &DramTensor,
-    a_transposed: bool,
-    b: &DramTensor,
-    b_transposed: bool,
-    route: SrcRoute,
-    fidelity: Fidelity,
-    units: usize,
-) -> Result<Work> {
-    let (m, ka) = if a_transposed {
-        (a.cols, a.rows)
-    } else {
-        (a.rows, a.cols)
-    };
-    let (kb, n) = if b_transposed {
-        (b.cols, b.rows)
-    } else {
-        (b.rows, b.cols)
-    };
+pub fn matmul_dram(alloc: &mut DramAlloc, product: Product<'_>, units: usize) -> Result<Work> {
+    let Product { a, b, how } = product;
+    let ([m, ka], [kb, n]) = (a.dims(), b.dims());
+    let Arithmetic { route, fidelity } = how;
+    let [a_transposed, b_transposed] = product.transposed();
+    let (a, b) = (a.tensor, b.tensor);
     if ka != kb {
         return Err(TensorError::Shape(format!(
             "[{m}, {ka}] @ [{kb}, {n}]: inner dimensions differ"
@@ -53,21 +37,20 @@ pub fn matmul_dram(
     // Tile (i, j) of op(X), as a list entry into L1 slot `to`.
     let fetch = |x: &DramTensor, transposed: bool, i: usize, j: usize, to: u64| -> [u32; 8] {
         let (slot, op) = if transposed {
-            (x.tile(j, i), dm::op::READ_TRANSPOSED)
+            (x.tile(j, i), words::MoveOp::ReadTransposed)
         } else {
-            (x.tile(i, j), dm::op::READ)
+            (x.tile(i, j), words::MoveOp::Read)
         };
         let ch = slot.channel();
-        [
+        words::Move {
             op,
-            ch.index() as u32,
-            (i + j) as u32 % tensix_isa::dram::PORTS as u32,
-            slot.offset() as u32,
-            to as u32,
-            TILE_SLOT as u32,
-            0,
-            0,
-        ]
+            channel: u32::from(ch.index()),
+            port: (i + j) as u32 % u32::from(tensix_isa::dram::PORTS),
+            offset: slot.offset() as u32,
+            l1: to as u32,
+            len: TILE_SLOT as u32,
+        }
+        .encode()
     };
     let c = DramTensor::alloc(alloc, m, n)?;
     let mut jobs = Vec::new();
@@ -99,7 +82,7 @@ pub fn matmul_dram(
             }
             for kk in 0..kt {
                 for j in 0..cols {
-                    let to = b_at + (kk * cols + j) as u64 * TILE_SLOT;
+                    let to = u64::from(crate::job::slot(b_at, kk * cols + j));
                     list.push(fetch(b, b_transposed, kk, j0 + j, to));
                 }
             }
@@ -125,16 +108,17 @@ pub fn matmul_dram(
                         .channel()
                         .range(slot.offset() + TILE_DATA, 4096)
                         .expect("inside the slot");
-                    back.push([
-                        dm::op::WRITE,
-                        data.channel().index() as u32,
-                        (i + j) as u32 % tensix_isa::dram::PORTS as u32,
-                        data.offset() as u32,
-                        out as u32,
-                        4096,
-                        0,
-                        0,
-                    ]);
+                    back.push(
+                        words::Move {
+                            op: words::MoveOp::Write,
+                            channel: u32::from(data.channel().index()),
+                            port: (i + j) as u32 % u32::from(tensix_isa::dram::PORTS),
+                            offset: data.offset() as u32,
+                            l1: out,
+                            len: 4096,
+                        }
+                        .encode(),
+                    );
                 }
             }
             jobs.push(vec![

@@ -1,7 +1,8 @@
 //! Element-wise SFPU ops: operands, broadcasts, formats and jobs.
 
-use tensix_isa::dm::record::TensorRef;
-use tensix_isa::dm::{record, TILE_DATA};
+use tensix_isa::dm::record;
+use tensix_isa::dm::record::{ReadRunFlags, TensorRef};
+use tensix_isa::l1::SLOT_DATA;
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
@@ -11,13 +12,14 @@ use super::work::{Step, Work};
 use super::{DramTensor, Elem};
 use crate::code::Programs;
 use crate::memo::{KeptPrograms, Scalar};
+use crate::sfpu::op_kind::SfpuOp;
 use crate::tile_op::distribute::Overlap;
 
-/// What an element-wise op ([`sfpu_eltwise`]) computes: a `crate::kind` or
-/// `sfpu::ops::kind_sfpu` op, and its scalar where it takes one.
+/// What an element-wise op ([`SfpuEltwise`]) computes: the operation (its constants are `crate::kind`'s,
+/// `sfpu::ops::kind_sfpu`'s and `sfpu::approx::kind`'s), and its scalar where it takes one.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Eltwise {
-    pub kind: u32,
+    pub kind: SfpuOp,
     pub scalar: f32,
     /// A second immediate, for the kinds that take two (`CLAMP`'s bounds,
     /// `HARD_SIGMOID`'s slope and offset); `0.0` for the rest.
@@ -26,7 +28,7 @@ pub struct Eltwise {
 
 impl Eltwise {
     /// The kind, and the numbers the caller gives it, as parts of a key.
-    pub(crate) fn key(self) -> (u32, Scalar, Scalar) {
+    pub(crate) fn key(self) -> (SfpuOp, Scalar, Scalar) {
         (self.kind, self.scalar.into(), self.scalar2.into())
     }
 }
@@ -36,28 +38,20 @@ impl Eltwise {
 /// shape, one row (`[1, cols]`), one column (`[rows, 1]`) or a block of whole
 /// tile rows repeated down `a`'s (`[R, cols]`, `R` a multiple of 32 dividing
 /// `a`'s rows), the last three only for the kinds that take one
-/// (`sfpu::ops::broadcasts`). Refuses anything else.
+/// ([`SfpuOp::broadcasts`]). Refuses anything else.
 pub fn broadcast_of(
     op: Eltwise,
     a: &DramTensor,
     b: Option<&DramTensor>,
-) -> Result<(u32, crate::sfpu::ops::Broadcast)> {
+) -> Result<(SfpuOp, crate::sfpu::ops::Broadcast)> {
     use crate::kind;
     use crate::sfpu::kernel::Operands;
-    use crate::sfpu::ops::{broadcasts, Broadcast};
+    use crate::sfpu::ops::Broadcast;
     eltwise_formats(
         op.kind,
         &[Some(a), b].into_iter().flatten().collect::<Vec<_>>(),
     )?;
-    let binary = match crate::sfpu::ops::operands(op.kind) {
-        Some(o) => o != Operands::Unary,
-        None => {
-            return Err(TensorError::Shape(format!(
-                "no element-wise op {:#x}",
-                op.kind
-            )))
-        }
-    };
+    let binary = op.kind.operands() != Operands::Unary;
     let shape = |t: &DramTensor| (t.rows, t.cols);
     if let Some(r) = crate::sfpu::chain::get(op.kind).and_then(|c| c.reduces()) {
         reduction_rows(&r, &[Some(a), b].into_iter().flatten().collect::<Vec<_>>())?;
@@ -77,13 +71,13 @@ pub fn broadcast_of(
             }
         }
         (true, Some(b)) if shape(b) == shape(a) => Ok((op.kind, Broadcast::None)),
-        (true, Some(b)) if broadcasts(op.kind) && shape(b) == (1, a.cols) => {
+        (true, Some(b)) if op.kind.broadcasts() && shape(b) == (1, a.cols) => {
             Ok((op.kind, Broadcast::Row))
         }
-        (true, Some(b)) if broadcasts(op.kind) && shape(b) == (a.rows, 1) => {
+        (true, Some(b)) if op.kind.broadcasts() && shape(b) == (a.rows, 1) => {
             Ok((op.kind, Broadcast::Col))
         }
-        (true, Some(b)) if broadcasts(op.kind) && block_repeats(a, b).is_some() => {
+        (true, Some(b)) if op.kind.broadcasts() && block_repeats(a, b).is_some() => {
             Ok((op.kind, Broadcast::Block))
         }
         (true, Some(b)) => Err(TensorError::Shape(format!(
@@ -121,8 +115,8 @@ pub fn block_repeats(a: &DramTensor, b: &DramTensor) -> Option<usize> {
 }
 
 /// The element type `kind`'s output has.
-pub(crate) fn output_elem(kind: u32) -> Elem {
-    crate::sfpu::ops::elems(kind).out
+pub(crate) fn output_elem(kind: SfpuOp) -> Elem {
+    kind.sig().out
 }
 
 /// How an element-wise op of `kind` holds its operands and its result, given them (roadmap W1,
@@ -132,12 +126,12 @@ pub(crate) fn output_elem(kind: u32) -> Elem {
 /// rounds its result once as `bf16::compress` does: bit for bit that composition. Refuses a BF16
 /// operand beside another type, and one for a kind that takes another type.
 pub(crate) fn eltwise_formats(
-    kind: u32,
+    kind: SfpuOp,
     operands: &[&DramTensor],
 ) -> Result<crate::sfpu::kernel::Formats> {
     use crate::sfpu::kernel::{Formats, Out};
     let name = || format!("element-wise op {kind:#x}");
-    let sig = crate::sfpu::ops::elems(kind);
+    let sig = kind.sig();
     if !operands.iter().any(|t| t.elem == Elem::BF16) {
         for (t, &want) in operands.iter().zip(sig.inputs) {
             t.expect(&name(), want)?;
@@ -170,7 +164,7 @@ pub(crate) fn eltwise_formats(
 /// for bit the F32 op and then `bf16::compress`'s narrowing, with no F32 result written between
 /// (a norm's or an activation's output that a product reads as its BF16 `A`). Refuses any other.
 pub(crate) fn eltwise_formats_as(
-    kind: u32,
+    kind: SfpuOp,
     operands: &[&DramTensor],
     out: Option<Elem>,
 ) -> Result<crate::sfpu::kernel::Formats> {
@@ -192,6 +186,24 @@ pub(crate) fn eltwise_formats_as(
     }
 }
 
+/// How the last kernel of `op`, which computes on FP32, makes its result where the caller asks for one
+/// of `out`: FP32, or rounded once in `Dst` before a BF16 pack ([`bf16_result`]).
+pub(crate) fn f32_result_formats(op: &str, out: Elem) -> Result<crate::sfpu::kernel::Formats> {
+    use crate::sfpu::kernel::{Formats, Input};
+    match out {
+        Elem::F32 => Ok(Formats::FP32),
+        Elem::BF16 => Ok(Formats {
+            input: Input::Fp32,
+            out: bf16_result(),
+        }),
+        other => Err(TensorError::Elem {
+            op: op.into(),
+            got: other,
+            wants: Elem::F32,
+        }),
+    }
+}
+
 /// How a result asked for as BF16 is made: [`Out::Bf16`](crate::sfpu::kernel::Out::Bf16), or
 /// what [`probe_bf16_result`] names for a gate.
 pub(crate) fn bf16_result() -> crate::sfpu::kernel::Out {
@@ -205,7 +217,7 @@ pub(crate) fn bf16_result() -> crate::sfpu::kernel::Out {
 }
 
 /// The element type of `kind`'s result held as `formats` says.
-pub(crate) fn result_elem(kind: u32, formats: crate::sfpu::kernel::Formats) -> Elem {
+pub(crate) fn result_elem(kind: SfpuOp, formats: crate::sfpu::kernel::Formats) -> Elem {
     use crate::sfpu::kernel::Out;
     match formats.out {
         Out::Bf16 | Out::Bf16Unrounded => Elem::BF16,
@@ -248,65 +260,72 @@ pub fn probe_bf16_result(out: crate::sfpu::kernel::Out) {
     PROBE_BF16_RESULT.store(v, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Element-wise `a (op) b` -- or `a (op) scalar`, or a ternary op's `c` --
-/// with everything in GDDR, on the SFPU: each run of tiles a job of three steps -- the
-/// mover gathers the run's operands into L1 (`record::READ_RUN`), the
-/// resident roles run the SFPU kernel over them (`crate::sfpu::kernel`), the
-/// mover scatters the outputs (`record::WRITE_RUN`). `None` when the op has no
-/// SFPU program.
-///
-/// The programs are kept by op, scalar and run length, so a
-/// model's repeated ops reuse them, and so does the program cache.
-#[allow(clippy::too_many_arguments)]
-pub fn sfpu_eltwise(
-    alloc: &mut DramAlloc,
-    op: Eltwise,
-    a: &DramTensor,
-    b: Option<&DramTensor>,
-    c: Option<&DramTensor>,
-    units: usize,
-    overlap: Overlap,
-    twin: Option<&DramTensor>,
-) -> Result<Option<Work>> {
-    sfpu_eltwise_as(alloc, op, a, b, c, units, overlap, twin, None)
+/// Element-wise `a (op) b` -- or `a (op) scalar`, or a ternary op's `c` -- over whole tensors in GDDR,
+/// on the SFPU.
+#[derive(Clone, Copy)]
+pub struct SfpuEltwise<'a> {
+    pub op: Eltwise,
+    pub a: &'a DramTensor,
+    pub b: Option<&'a DramTensor>,
+    pub c: Option<&'a DramTensor>,
+    /// A one-row result is written here too, packed `[cols / 32, 32]` (`tensor::row_twins`).
+    pub twin: Option<&'a DramTensor>,
+    /// The result's element type where one is asked for ([`eltwise_formats_as`]).
+    pub out: Option<Elem>,
 }
 
-/// [`sfpu_eltwise`] with its result's element type asked for ([`eltwise_formats_as`]).
-#[allow(clippy::too_many_arguments)]
-pub fn sfpu_eltwise_as(
-    alloc: &mut DramAlloc,
-    op: Eltwise,
-    a: &DramTensor,
-    b: Option<&DramTensor>,
-    c: Option<&DramTensor>,
-    units: usize,
-    overlap: Overlap,
-    twin: Option<&DramTensor>,
-    out: Option<Elem>,
-) -> Result<Option<Work>> {
-    let (kind, bcast) = broadcast_of(op, a, b)?;
-    if crate::sfpu::integer::divides(kind) {
-        if out.is_some_and(|e| e != output_elem(kind)) {
-            return Err(TensorError::Shape(
-                "integer division makes its own type alone".into(),
-            ));
+impl<'a> SfpuEltwise<'a> {
+    /// `op` of `a` alone, its result of the op's own type.
+    pub fn new(op: Eltwise, a: &'a DramTensor) -> Self {
+        SfpuEltwise {
+            op,
+            a,
+            b: None,
+            c: None,
+            twin: None,
+            out: None,
         }
-        return sfpu_divide(alloc, Eltwise { kind, ..op }, a, b, bcast).map(Some);
     }
-    match crate::tile_op::eltwise_as(
-        op,
-        BlockOperand::whole(a),
-        b.map(BlockOperand::whole),
-        c.map(BlockOperand::whole),
-        twin,
-        out,
-    )? {
-        Some(mut tile_op) => tile_op.build(alloc, units, overlap).map(Some),
-        None => Ok(None),
+
+    /// Each run of tiles a job of three steps: the mover gathers the run's operands into L1
+    /// (`record::READ_RUN`), the resident roles run the SFPU kernel over them
+    /// (`crate::sfpu::kernel`), the mover scatters the outputs (`record::WRITE_RUN`). `None` when the
+    /// op has no SFPU program.
+    ///
+    /// The programs are kept by op, scalar and run length, so a model's repeated ops reuse them, and
+    /// so does the program cache.
+    pub fn work(
+        self,
+        alloc: &mut DramAlloc,
+        units: usize,
+        overlap: Overlap,
+    ) -> Result<Option<Work>> {
+        let SfpuEltwise {
+            op,
+            a,
+            b,
+            c,
+            twin,
+            out,
+        } = self;
+        let (kind, bcast) = broadcast_of(op, a, b)?;
+        if kind.divides() {
+            if out.is_some_and(|e| e != output_elem(kind)) {
+                return Err(TensorError::Shape(
+                    "integer division makes its own type alone".into(),
+                ));
+            }
+            return sfpu_divide(alloc, Eltwise { kind, ..op }, a, b, bcast).map(Some);
+        }
+        let whole = BlockOperand::whole;
+        match crate::tile_op::eltwise_as(op, whole(a), b.map(whole), c.map(whole), twin, out)? {
+            Some(mut tile_op) => tile_op.build(alloc, units, overlap).map(Some),
+            None => Ok(None),
+        }
     }
 }
 
-/// One operand of [`sfpu_eltwise_blocks`]: the `dims` block of `tensor` whose
+/// One operand of an element-wise op over blocks (`Session::eltwise_blocks`): the `dims` block of `tensor` whose
 /// top-left element is `at`, read where it lies ([`block_fits`]: on tile
 /// boundaries, ragged only at the tensor's own edge) -- a gate's columns of a
 /// fused projection, a head's columns of `q`.
@@ -333,14 +352,9 @@ impl<'a> BlockOperand<'a> {
     /// where the block is ragged (only ever at the parent's edge), and none
     /// where it is whole tiles.
     pub fn shape_only(&self) -> DramTensor {
-        let t = DramTensor {
-            rows: self.dims[0],
-            cols: self.dims[1],
-            elem: self.tensor.elem,
-            placement: self.tensor.placement.view(),
-            pad: std::cell::Cell::new(self.tensor.claimed_pad()),
-        };
-        t.set_pad(self.tensor.claimed_pad());
+        let (view, claim) = (self.tensor.placement.view(), self.tensor.claimed_pad());
+        let t = DramTensor::over(view, self.dims, self.tensor.elem, claim);
+        t.set_pad(claim);
         t
     }
 
@@ -351,10 +365,10 @@ impl<'a> BlockOperand<'a> {
 
 /// The rows of each tile an element-wise op on a tensor of `rows` rows computes
 /// ([`crate::sfpu::ops::code_for_rows`]): a single tile row's own rows (a decode step's `[1, W]`
-/// activation is one of 32) where [`crate::sfpu::ops::row_limited_at`], else 32. Below 32 the
+/// activation is one of 32) where [`SfpuOp::row_limited_at`], else 32. Below 32 the
 /// output's padding rows are whatever `Dst` held: `Pad::Undefined`.
-pub fn eltwise_rows(kind: u32, rows: usize) -> u32 {
-    if rows < 32 && crate::sfpu::ops::row_limited_at(kind, rows as u32) {
+pub fn eltwise_rows(kind: SfpuOp, rows: usize) -> u32 {
+    if rows < 32 && kind.row_limited_at(rows as u32) {
         rows as u32
     } else {
         32
@@ -374,7 +388,7 @@ fn sfpu_divide(
         kernel,
         ops::{self, Broadcast},
     };
-    use tensix_isa::dm::op as mover;
+    use tensix_isa::dm::words;
     if bcast == Broadcast::Block {
         return Err(TensorError::Shape(format!(
             "integer division {:#x} by a block of rows repeated: not implemented",
@@ -385,10 +399,11 @@ fn sfpu_divide(
     // actual unary/binary role signature never gathers or unpacks a C input.
     let layout = kernel::plan_layout(1, kernel::Operands::Ternary)
         .map_err(|e| TensorError::Shape(e.to_string()))?;
-    static KEPT: KeptPrograms<(u32, Scalar, Scalar), Programs> =
+    static KEPT: KeptPrograms<(SfpuOp, Scalar, Scalar), Programs> =
         KeptPrograms::new("integer division programs");
     let programs = KEPT.get_or_build(op.key(), &layout, |keep, &(kind, a, b), layout| {
-        let (operands, code) = ops::code2(kind, [a.get(), b.get()]).expect("integer division");
+        let (operands, code) =
+            ops::code_for(kind, [a.get(), b.get()], Broadcast::None).expect("integer division");
         let formats = kernel::Formats::FP32;
         keep.programs(kernel::roles_code_validated(
             layout, operands, &code, true, formats,
@@ -403,47 +418,48 @@ fn sfpu_divide(
     let flags_at = layout.c_at.expect("declared domain status slots");
     let mut jobs = Vec::new();
     for tile in 0..rt * ct {
-        let read = |at: u64, flags: u32, reference: [[u32; 8]; 2]| {
+        let read = |at: u32, flags: ReadRunFlags, reference: [[u32; 8]; 2]| {
             vec![
-                [
-                    record::READ_RUN,
-                    tile as u32,
-                    1,
-                    at as u32,
+                record::ReadRun {
+                    first: tile as u32,
+                    count: 1,
+                    at,
                     flags,
-                    ct as u32,
-                    0,
-                    0,
-                ],
+                    ct: ct as u32,
+                    rt: 0,
+                }
+                .encode(),
                 reference[0],
                 reference[1],
             ]
         };
-        let mut gather = read(layout.a_at, 0, ra);
+        let mut gather = read(layout.a_at, ReadRunFlags::empty(), ra);
         if let Some(rb) = rb {
             let flags = match bcast {
-                Broadcast::None | Broadcast::Block => 0,
-                Broadcast::Row => record::READ_RUN_BROADCAST_ROW,
-                Broadcast::Col => record::READ_RUN_BROADCAST_COL,
+                Broadcast::None | Broadcast::Block => ReadRunFlags::empty(),
+                Broadcast::Row => ReadRunFlags::BROADCAST_ROW,
+                Broadcast::Col => ReadRunFlags::BROADCAST_COL,
             };
             gather.extend(read(b_at, flags, rb));
             if bcast == Broadcast::Row {
                 // Materialize this one row within its local tile so the
                 // long divide body can use the runner's compact row loop.
+                let datum = |r, c| b_at + SLOT_DATA + tensix_isa::dm::face_index(r, c) as u32 * 4;
                 for row in 1..32 {
                     for col in [0, 16] {
-                        gather.push([
-                            mover::COPY_WORDS,
-                            (b_at + TILE_DATA + tensix_isa::dm::face_index(0, col) as u64 * 4)
-                                as u32,
-                            (b_at + TILE_DATA + tensix_isa::dm::face_index(row, col) as u64 * 4)
-                                as u32,
-                            16,
-                            4,
-                            4,
-                            0,
-                            0,
-                        ]);
+                        gather.push(
+                            words::L1Copy {
+                                op: words::CopyOp::Words,
+                                src: datum(0, col),
+                                dst: datum(row, col),
+                                count: 16,
+                                src_stride: 4,
+                                dst_stride: 4,
+                                reps: 0,
+                                steps: words::RepSteps::NONE,
+                            }
+                            .encode(),
+                        );
                     }
                 }
             }
@@ -457,26 +473,19 @@ fn sfpu_divide(
             Step::List {
                 what: "checked integer division scatter",
                 entries: vec![
-                    [
-                        mover::CHECK_FLAGS,
-                        flags_at as u32,
-                        (a.rows - tile / ct * 32).min(32) as u32,
-                        (a.cols - tile % ct * 32).min(32) as u32,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ],
-                    [
-                        record::WRITE_RUN,
-                        tile as u32,
-                        1,
-                        layout.out_at as u32,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ],
+                    words::CheckFlags {
+                        slot: flags_at,
+                        rows: (a.rows - tile / ct * 32).min(32) as u32,
+                        cols: (a.cols - tile % ct * 32).min(32) as u32,
+                    }
+                    .encode(),
+                    record::WriteRun {
+                        first: tile as u32,
+                        count: 1,
+                        at: layout.out_at,
+                        ct: 0,
+                    }
+                    .encode(),
                     ro[0],
                     ro[1],
                 ],

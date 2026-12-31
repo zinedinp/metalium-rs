@@ -97,7 +97,11 @@ impl Event {
                 words,
                 held_too,
                 result,
-            } => format!("place\t{hash}\t{words}\t{}\t{}", *held_too as u8, o(result)),
+            } => format!(
+                "place\t{hash}\t{words}\t{}\t{}",
+                u8::from(*held_too),
+                o(result)
+            ),
             Event::Restore {
                 hash,
                 words,
@@ -106,7 +110,7 @@ impl Event {
                 result,
             } => format!(
                 "restore\t{hash}\t{words}\t{at}\t{}\t{}",
-                *evict as u8,
+                u8::from(*evict),
                 o(result)
             ),
             Event::RestoreQueued {
@@ -120,7 +124,7 @@ impl Event {
             Event::Protect { hash, at } => format!("protect\t{hash}\t{at}"),
             Event::UnprotectAll => "unprotect_all".into(),
             Event::UnpinAll => "unpin_all".into(),
-            Event::Reserving(on) => format!("reserving\t{}", *on as u8),
+            Event::Reserving(on) => format!("reserving\t{}", u8::from(*on)),
             Event::UnreserveAll => "unreserve_all".into(),
             Event::ClearUnheld => "clear_unheld".into(),
             Event::ClearUnprotected => "clear_unprotected".into(),
@@ -134,7 +138,8 @@ impl Event {
                 pinned,
             } => format!(
                 "resident\t{hash}\t{words}\t{at}\t{held}\t{}\t{}",
-                *protected as u8, *pinned as u8
+                u8::from(*protected),
+                u8::from(*pinned)
             ),
         }
     }
@@ -143,6 +148,7 @@ impl Event {
     pub fn parse(line: &str) -> Option<Event> {
         let f: Vec<&str> = line.split('\t').collect();
         let n = |i: usize| f.get(i)?.parse::<u64>().ok();
+        let count = |i: usize| f.get(i)?.parse::<u32>().ok();
         let b = |i: usize| Some(n(i)? != 0);
         let o = |i: usize| {
             let at = n(i + 1)?;
@@ -157,20 +163,20 @@ impl Event {
         Some(match *f.first()? {
             "place" => Event::Place {
                 hash: n(1)?,
-                words: n(2)? as u32,
+                words: count(2)?,
                 held_too: b(3)?,
                 result: o(4)?,
             },
             "restore" => Event::Restore {
                 hash: n(1)?,
-                words: n(2)? as u32,
+                words: count(2)?,
                 at: n(3)?,
                 evict: b(4)?,
                 result: o(5)?,
             },
             "restore_queued" => Event::RestoreQueued {
                 hash: n(1)?,
-                words: n(2)? as u32,
+                words: count(2)?,
                 at: n(3)?,
                 result: o(4)?,
             },
@@ -195,9 +201,9 @@ impl Event {
             "clear" => Event::Clear,
             "resident" => Event::Resident {
                 hash: n(1)?,
-                words: n(2)? as u32,
+                words: count(2)?,
                 at: n(3)?,
-                held: n(4)? as u32,
+                held: count(4)?,
                 protected: b(5)?,
                 pinned: b(6)?,
             },

@@ -640,10 +640,8 @@ fn run_model(s: &Scenario, mutant: Mutant) -> Option<Outcome> {
     model(&s.unit, r.to.addr, len_be, data, mutant)
 }
 
-fn check(s: &Scenario, got: &Option<Outcome>) -> Result<(), String> {
-    let got = got
-        .as_ref()
-        .ok_or_else(|| format!("{}: model refused", s.name))?;
+fn check(s: &Scenario, got: Option<&Outcome>) -> Result<(), String> {
+    let got = got.ok_or_else(|| format!("{}: model refused", s.name))?;
     if got.unit != s.expect_unit {
         return Err(format!(
             "{}: unit {:02x?}, expected {:02x?}",
@@ -662,7 +660,7 @@ fn check(s: &Scenario, got: &Option<Outcome>) -> Result<(), String> {
 #[test]
 fn model_reproduces_the_hand_computed_expectations() {
     for s in scenarios() {
-        check(&s, &run_model(&s, Mutant::None)).unwrap();
+        check(&s, run_model(&s, Mutant::None).as_ref()).unwrap();
     }
 }
 
@@ -678,7 +676,7 @@ fn mutants_are_caught() {
     ] {
         let caught = scenarios()
             .iter()
-            .any(|s| check(s, &run_model(s, m)).is_err());
+            .any(|s| check(s, run_model(s, m).as_ref()).is_err());
         assert!(caught, "{m:?} survived every expectation");
     }
 }
@@ -824,7 +822,7 @@ fn run_on_device(dev: &mut Dev<'_>, s: &Scenario) -> Result<(Outcome, noc_suppor
     let regs = request_of(s)
         .registers((me.x(), me.y()), TxnId::new(1).unwrap())
         .unwrap();
-    let res = run_probe(dev, me, &[unicast(&regs, 1, 0)], &[])?;
+    let res = run_probe(dev, me, &[unicast(&regs, 1, probe::Flags::empty())], &[])?;
     let unit: [u8; 16] = read_bytes(dev, target, u64::from(TARGET_BASE), 16)
         .try_into()
         .unwrap();

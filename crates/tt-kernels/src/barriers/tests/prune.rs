@@ -4,7 +4,7 @@ use super::*;
 
 use std::collections::BTreeSet;
 
-use tensix_isa::dm::op;
+use tensix_isa::dm::words;
 
 #[test]
 fn pruning_merges_a_run_and_renumbers_its_barriers() {
@@ -25,7 +25,10 @@ fn pruning_merges_a_run_and_renumbers_its_barriers() {
     assert_eq!(keep, [false, true, false, true]);
     // As the session sets them in the profile mode (F3): one op each.
     for (o, unread) in c.ops.iter_mut().zip(&a.unread) {
-        o.writes_unread = unread.iter().map(|(&u, &f)| (u, [f as u16, 1])).collect();
+        o.writes_unread = unread
+            .iter()
+            .map(|(&u, &f)| (u, [u16::from(f), 1]))
+            .collect();
     }
     let p = prune(&mut c, &keep).unwrap();
     assert_eq!(p.ops, [4, 2]);
@@ -55,6 +58,36 @@ fn pruning_merges_a_run_and_renumbers_its_barriers() {
     }
 }
 
+/// A wait is told from an arrival by word 4 alone: one that stands for no barrier yet has 0 in
+/// word 5, as an arrival has.
+#[test]
+fn a_wait_that_stands_for_nothing_is_no_arrival() {
+    let _probes = probes_read();
+    let ops = [
+        vec![Some(vec![local()]), Some(vec![local()])],
+        vec![Some(vec![local()]), None],
+        vec![Some(vec![local()]), Some(vec![local()])],
+    ];
+    let keep = [true, false, true];
+    let mut counted = capture(2, &ops);
+    let mut bare = capture(2, &ops);
+    let mut waits = 0;
+    for e in bare.units.iter_mut().flat_map(|u| &mut u.stream) {
+        words::Barrier::edit(e, |b| {
+            if !b.arrives() {
+                b.stands_for = 0;
+                waits += 1;
+            }
+        });
+    }
+    assert!(waits > 0);
+    let pruned = prune(&mut counted, &keep).unwrap();
+    assert_eq!(prune(&mut bare, &keep), Ok(pruned));
+    for u in 0..2 {
+        assert_eq!(bare.units[u].stream, counted.units[u].stream, "unit {u}");
+    }
+}
+
 #[test]
 fn a_wait_for_a_run_its_unit_arrives_at_later_is_refused() {
     let _probes = probes_read();
@@ -67,9 +100,18 @@ fn a_wait_for_a_run_its_unit_arrives_at_later_is_refused() {
             vec![Some(vec![local()]), Some(vec![local()])],
         ],
     );
-    c.units[1]
-        .stream
-        .insert(1, [op::BARRIER, 4, 1, 2, 1, 1, 1, 0]);
+    c.units[1].stream.insert(
+        1,
+        words::Barrier {
+            target: 4,
+            x: 1,
+            y: 2,
+            wait_only: 1,
+            stands_for: 1,
+            release: 1,
+        }
+        .encode(),
+    );
     for o in &mut c.ops {
         let r = &mut o.entries[1];
         *r = if r.start == 0 {

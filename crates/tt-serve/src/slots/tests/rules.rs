@@ -26,7 +26,7 @@ fn a_slot_holds_a_reply_held_to_rules_and_nothing_else() {
     let (mut other, _other) = ask(6, 8, 200).job();
     other.stops.clear();
     tx.send(other).unwrap();
-    let (tx, asked) = (Cell::new(Some(tx)), first.prompt.clone());
+    let (tx, asked) = (Cell::new(Some(tx)), first.prompt);
     // Its client stays for it.
     let (mut prompt, mut waits) = (asked, Vec::new());
     let goes_on = std::rc::Rc::new(RefCell::new(move || {
@@ -77,10 +77,7 @@ fn a_reply_held_to_rules_goes_on_only_as_they_allow() {
         let mut events = Vec::new();
         while events.len() < a.max_tokens && rows.len() <= max_len {
             let i = events.len();
-            let mut pick = Pick {
-                sampler: &a.sampler,
-                draws: &mut draws,
-            };
+            let mut pick = (&a.sampler, &mut draws);
             let mut t = next_token(&rows, &mut pick);
             if !allowed(i, t as usize) {
                 t = among(&rows, &|t| allowed(i, t), &mut pick);

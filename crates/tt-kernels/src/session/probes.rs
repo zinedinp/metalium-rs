@@ -38,11 +38,15 @@ pub enum ProbeWrites {
 /// Set [`ProbeBackground`] (or none), process-wide. Dev-facing: a timing probe, never a result.
 #[doc(hidden)]
 pub fn probe_background_stream(background: Option<ProbeBackground>) {
-    *PROBE_BACKGROUND.lock().unwrap_or_else(|e| e.into_inner()) = background;
+    *PROBE_BACKGROUND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = background;
 }
 
 pub(super) fn probing_background() -> Option<ProbeBackground> {
-    *PROBE_BACKGROUND.lock().unwrap_or_else(|e| e.into_inner())
+    *PROBE_BACKGROUND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub(super) static PROBE_NORM_TAIL: std::sync::atomic::AtomicBool =
@@ -368,23 +372,24 @@ impl<T: Transport> Session<T> {
         let total = rt * ct;
         let x = t.tensor_ref();
         let at = (tensix_isa::l1::DATA.end - PROBE_BACKGROUND_WINDOW as u64 * TILE_SLOT) as u32;
-        let c = self.capture.as_mut().expect("capturing");
+        let c = self.capture_mut()?;
         for (k, u) in units.enumerate() {
             let stream = &mut c.units[u].stream;
             let (mut first, mut left) =
                 ((k * 61 * PROBE_BACKGROUND_WINDOW) % total, b.tiles_per_unit);
             while left > 0 {
                 let count = PROBE_BACKGROUND_WINDOW.min(left).min(total - first);
-                stream.push([
-                    record::READ_RUN,
-                    first as u32,
-                    count as u32,
-                    at,
-                    0,
-                    ct as u32,
-                    0,
-                    0,
-                ]);
+                stream.push(
+                    record::ReadRun {
+                        first: first as u32,
+                        count: count as u32,
+                        at,
+                        flags: record::ReadRunFlags::empty(),
+                        ct: ct as u32,
+                        rt: 0,
+                    }
+                    .encode(),
+                );
                 stream.extend(x.encode());
                 left -= count;
                 first = (first + count) % total;

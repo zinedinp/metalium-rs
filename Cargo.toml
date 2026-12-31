@@ -69,9 +69,8 @@ burn-store = { version = "=0.21.0", default-features = false, features = ["std",
 image = { version = "=0.25.10", default-features = false }
 libloading = "0.8"
 libc = "0.2"
-# For host crates only: `tensix-isa` and `tt-firmware` take no dependencies, so they write their errors and flags by hand.
+# For host crates only: `tensix-isa` and `tt-firmware` write their errors by hand.
 thiserror = "2"
-bitflags = "2"
 rayon = "1.12"
 memmap2 = "0.9"
 safetensors = "0.7"
@@ -97,15 +96,14 @@ ctor = "=0.10.1"
 # `crates/tt-firmware`, a workspace of its own, keeps a copy: change both.
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+static_mut_refs = "deny"
 # `rust_2018_idioms` by its members, so that the one that fires does not hold the others back.
 explicit_outlives_requirements = "warn"
 unused_extern_crates = "warn"
-# Raise once the types with a hidden lifetime (`Formatter`, guards, leases) are written with `<'_>`.
-elided_lifetimes_in_paths = "allow"
+elided_lifetimes_in_paths = "warn"
 
 [workspace.lints.cargo]
-# Remove once a crate uses `thiserror` and one uses `bitflags`.
-unused_workspace_dependencies = "allow"
+unused_workspace_dependencies = "warn"
 
 [workspace.lints.clippy]
 mut_from_ref = "deny"
@@ -113,8 +111,26 @@ dbg_macro = "deny"
 large_enum_variant = "warn"
 todo = "warn"
 unimplemented = "warn"
-# Raise once every `unsafe` block and `unsafe impl` has its `// SAFETY:` comment.
-undocumented_unsafe_blocks = "allow"
+undocumented_unsafe_blocks = "deny"
+# Of Clippy's stricter ones, those whose findings are worth a change here; docs/plans/code-quality.md
+# ("Clippy's lints") says which were turned down and why.
+assigning_clones = "warn"
+cast_lossless = "warn"
+cast_ptr_alignment = "warn"
+explicit_iter_loop = "warn"
+manual_let_else = "warn"
+map_unwrap_or = "warn"
+match_wildcard_for_single_variants = "warn"
+option_option = "warn"
+or_fun_call = "warn"
+ptr_as_ptr = "warn"
+redundant_clone = "warn"
+redundant_closure_for_method_calls = "warn"
+ref_option = "warn"
+semicolon_if_nothing_returned = "warn"
+uninlined_format_args = "warn"
+unnecessary_wraps = "warn"
+unnested_or_patterns = "warn"
 
 # Host dev builds keep file and line for backtraces, not full debug info: `cargo test --workspace --no-run`'s
 # target/debug was 107 GB with full debug info, 41 GB without (2026-12-18). The firmware workspace (crates/tt-firmware)

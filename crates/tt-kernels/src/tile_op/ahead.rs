@@ -6,16 +6,20 @@
 //! A read ahead is recognised by the mover's record alone (`record::GATHER` and its four
 //! reference words); which reads may go ahead, and where the list goes, is the schedule's.
 
-use tensix_isa::dm::record;
+use tensix_isa::dm::record::{self, GatherFlags, RefMarks};
+use tensix_isa::dm::words;
 
 use crate::tensor::{Job, Step};
 
 /// A `GATHER` record and its two tensor references, two words each.
 pub(super) const GATHER_ENTRIES: usize = 5;
 
+/// Last in a list: its kernel waits for every read that went ahead of it.
+pub(super) const WAIT_FOR_READS_AHEAD: [u32; 8] = words::Wait::PREFETCH.encode();
+
 /// The first `n` gathers' contraction records split out of `job`'s lists, in order, each list
 /// keeping what came before its record (a packed operand's reads). With `prefetch`, each record
-/// reads ahead into its slots (`GATHER_PREFETCH` for `GATHER_STREAM`) for a later `WAIT_PREFETCH`.
+/// reads ahead into its slots (`GatherFlags::PREFETCH` for `GatherFlags::STREAM`) for a later `WAIT_PREFETCH`.
 pub fn take_reads(job: &mut Job, n: usize, prefetch: bool) -> Vec<[u32; 8]> {
     job.iter_mut()
         .filter_map(|step| match step {
@@ -28,7 +32,7 @@ pub fn take_reads(job: &mut Job, n: usize, prefetch: bool) -> Vec<[u32; 8]> {
 }
 
 /// [`take_reads`] with `prefetch`, pumped: the first `n` gathers' contraction records split out of
-/// `job`'s lists as `GATHER_PREFETCH` reads, and the first list that gave one ending with the
+/// `job`'s lists as `GatherFlags::PREFETCH` reads, and the first list that gave one ending with the
 /// `WAIT` that drains them (`dm::WAIT_PREFETCH`) before its kernel, as a unit's first run reads
 /// ahead (`tile_op::lower`). The mover queues a prefetch and issues its reads in its wait loops, so
 /// a list of these may run before a barrier without holding it (F4a.2, the idle units' lists).
@@ -50,16 +54,7 @@ pub fn take_reads_pumped(job: &mut Job, n: usize) -> Vec<[u32; 8]> {
         }
     }
     if let Some(Step::List { entries, .. }) = first.map(|i| &mut job[i]) {
-        entries.push([
-            tensix_isa::dm::op::WAIT,
-            tensix_isa::dm::WAIT_PREFETCH,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ]);
+        entries.push(WAIT_FOR_READS_AHEAD);
     }
     reads
 }
@@ -67,17 +62,20 @@ pub fn take_reads_pumped(job: &mut Job, n: usize) -> Vec<[u32; 8]> {
 /// One gather list's contraction record and what follows it, split out of `entries`, which keeps
 /// what came before; `None` where it has none. With `prefetch`, the record reads ahead
 /// ([`take_reads`]), and `None` where it may not: a `B` laid by column but read a tile at a time
-/// (no `record::REF_L1_BY_COLUMN`), which the mover reads ahead only by column, stays in place.
+/// (no `record::RefMarks::L1_BY_COLUMN`), which the mover reads ahead only by column, stays in place.
 pub fn split(entries: &mut Vec<[u32; 8]>, prefetch: bool) -> Option<Vec<[u32; 8]>> {
     let at = entries.iter().position(|e| e[0] == record::GATHER)?;
-    let b = entries.get(at + 3).map_or(0, |e| e[4]);
-    if prefetch && b & record::REF_BY_COLUMN != 0 && b & record::REF_L1_BY_COLUMN == 0 {
+    let b = entries.get(at + 3).map_or(RefMarks::empty(), RefMarks::of);
+    if prefetch && b.contains(RefMarks::BY_COLUMN) && !b.contains(RefMarks::L1_BY_COLUMN) {
         return None;
     }
     let mut reads = entries.split_off(at);
     debug_assert!(reads.len() >= GATHER_ENTRIES);
     if prefetch {
-        reads[0][1] = reads[0][1] & !record::GATHER_STREAM | record::GATHER_PREFETCH;
+        record::Gather::edit(&mut reads[0], |g| {
+            let whole = g.word.without(GatherFlags::STREAM);
+            g.word = whole.with(GatherFlags::PREFETCH);
+        });
     }
     Some(reads)
 }
@@ -86,13 +84,13 @@ pub fn split(entries: &mut Vec<[u32; 8]>, prefetch: bool) -> Option<Vec<[u32; 8]
 mod tests {
     use super::*;
 
-    /// A list: a packed operand's read, then a `GATHER` whose `B` reference's word 4 is `b_marks`.
-    fn list(b_marks: u32) -> Vec<[u32; 8]> {
+    /// A list: a packed operand's read, then a `GATHER` whose `B` reference carries `b_marks`.
+    fn list(b_marks: RefMarks) -> Vec<[u32; 8]> {
         let mut e = vec![[0u32; 8]; 1 + GATHER_ENTRIES];
         e[0][0] = tensix_isa::dm::op::READ;
         e[1][0] = record::GATHER;
-        e[1][1] = record::GATHER_STREAM;
-        e[4][4] = b_marks;
+        e[1][1] = GatherFlags::STREAM.bits();
+        b_marks.add_to(&mut e[4]);
         e
     }
 
@@ -100,20 +98,24 @@ mod tests {
     /// in its list (the mover refuses that read ahead, `record::gather_span`).
     #[test]
     fn a_weight_laid_by_column_is_read_ahead_only_by_column() {
-        let by_column = record::REF_BY_COLUMN;
-        let in_l1_by_column = by_column | record::REF_L1_BY_COLUMN;
-        for (marks, ahead) in [(0, true), (in_l1_by_column, true), (by_column, false)] {
+        let by_column = RefMarks::BY_COLUMN;
+        let in_l1_by_column = by_column | RefMarks::L1_BY_COLUMN;
+        for (marks, ahead) in [
+            (RefMarks::empty(), true),
+            (in_l1_by_column, true),
+            (by_column, false),
+        ] {
             let mut entries = list(marks);
             let early = split(&mut entries, true);
-            assert_eq!(early.is_some(), ahead, "marks {marks:#x}");
+            assert_eq!(early.is_some(), ahead, "{marks:?}");
             if let Some(early) = early {
                 assert_eq!(entries.len(), 1, "the operand's read stays");
-                assert_eq!(early[0][1], record::GATHER_PREFETCH, "marks {marks:#x}");
+                assert_eq!(early[0][1], GatherFlags::PREFETCH.bits(), "{marks:?}");
             } else {
                 assert_eq!(entries, list(marks), "left as it was");
             }
             // Split to run elsewhere in its turn (no read ahead), any layout moves.
-            assert!(split(&mut list(marks), false).is_some(), "marks {marks:#x}");
+            assert!(split(&mut list(marks), false).is_some(), "{marks:?}");
         }
     }
 }

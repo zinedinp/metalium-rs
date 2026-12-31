@@ -1,5 +1,6 @@
 //! Tensors to and from the host in BF16 and the block formats (BFP8, BFP4, BFP2), stored weights included.
 
+use tensix_isa::l1::SLOT_DATA;
 use tt_device::Transport;
 
 use super::host_dma::HOST_DMA_STAGING;
@@ -174,7 +175,7 @@ impl<T: Transport> Session<T> {
         let host = format.host();
         let row = |r: usize| &values[r * stride + col0..][..cols];
         self.upload_packed(rows, cols, format, layout, &|tiles, out, slot| {
-            crate::matmul::pack_bfp_into(&row, rows, cols, tiles, host, out, slot)
+            crate::matmul::pack_bfp_into(&row, rows, cols, tiles, host, out, slot);
         })
     }
 
@@ -189,7 +190,7 @@ impl<T: Transport> Session<T> {
         let layout = self.stored_layout([rows.div_ceil(32), cols.div_ceil(32)])?;
         let host = format.host();
         let t = self.upload_packed(rows, cols, format, layout, &|tiles, out, slot| {
-            crate::matmul::pack_source_into(source, tiles, host, out, slot)
+            crate::matmul::pack_source_into(source, tiles, host, out, slot);
         })?;
         Ok(DramTensor::from_bfp(t))
     }
@@ -236,11 +237,11 @@ impl<T: Transport> Session<T> {
     ) -> Result<crate::bfp::BfpTensor, TensorError> {
         let span = crate::startup::span(crate::startup::Stage::Upload);
         let stored = tensix_isa::format::TileFormat::new(format.l1_format());
-        let data = stored.data_bytes() as u64;
+        let data = stored.data_bytes() as u32;
         let grid = [rows.div_ceil(32), cols.div_ceil(32)];
         let tiles = grid[0] * grid[1];
         let slot = format.slot_bytes();
-        span.bytes(tiles as u64 * data);
+        span.bytes(tiles as u64 * u64::from(data));
         let placement = self
             .dram_state()?
             .alloc
@@ -264,29 +265,29 @@ impl<T: Transport> Session<T> {
         t: &crate::bfp::BfpTensor,
         pack: PackTiles<'_>,
         slot: usize,
-        data: u64,
+        data: u32,
     ) -> Result<(), TensorError> {
         let tiles = t.tile_count();
-        let values = tensix_isa::format::TileFormat::new(t.format().l1_format()).data_offset();
+        let values = tensix_isa::format::TileFormat::new(t.format().l1_format()).l1_data();
         if self.staging().is_some() && self.capture.is_none() {
             let per = HOST_DMA_STAGING / slot;
             for first in (0..tiles).step_by(per) {
                 let n = (tiles - first).min(per);
                 let base = self.fill_staging(n * slot, &mut |buf| {
                     let span = crate::startup::span(crate::startup::Stage::Tilize);
-                    span.bytes(n as u64 * data);
-                    pack(first..first + n, &mut buf[values as usize..], slot)
+                    span.bytes(n as u64 * u64::from(data));
+                    pack(first..first + n, &mut buf[values as usize..], slot);
                 })?;
                 let units = self.spread_for(n);
                 let jobs = tensor::host_packed_upload_jobs(
                     &t.placement,
-                    slot as u64,
+                    slot as u32,
                     [values, data],
                     first..first + n,
                     base,
                     units,
                 );
-                self.staging_busy = true;
+                self.staging.busy = true;
                 let desc = crate::graph::OpDesc::placed("upload packed", [], [&t.placement]);
                 self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
             }
@@ -302,7 +303,7 @@ impl<T: Transport> Session<T> {
             let to = t.slot(tile);
             let range = to
                 .channel()
-                .range(to.offset() + values, data)
+                .range(to.offset() + u64::from(values), data.into())
                 .ok_or_else(|| TensorError::Shape("packed upload range overflow".into()))?;
             let from = tile * slot + values as usize;
             dev.dram_write(&d.w4, range, &images[from..from + data as usize])?;
@@ -322,7 +323,7 @@ impl<T: Transport> Session<T> {
     ///
     /// [`WEIGHT_LAYOUT_PREFETCH_CAP`]: super::WEIGHT_LAYOUT_PREFETCH_CAP
     pub fn set_column_weights(&mut self, on: bool) -> Result<(), TensorError> {
-        self.column_weights = on;
+        self.settings.column_weights = on;
         self.push_prefetch_cap()
     }
 
@@ -335,13 +336,13 @@ impl<T: Transport> Session<T> {
     /// at open turns it off); a development probe's weights ([`tensor::probe_deal`]) take
     /// precedence.
     pub fn set_even_deal(&mut self, on: bool) {
-        self.even_deal = on;
+        self.settings.even_deal = on;
     }
 
     /// How a weight of `grid` tiles stored now is laid ([`Session::set_column_weights`];
     /// interleaved wherever by column would take more GDDR, [`tensor::Layout::for_weight`]).
     pub fn stored_layout(&mut self, grid: [usize; 2]) -> Result<tensor::Layout, TensorError> {
-        let wanted = match self.column_weights {
+        let wanted = match self.settings.column_weights {
             true => tensor::Layout::ByColumn,
             false => tensor::Layout::Interleaved,
         };
@@ -478,8 +479,7 @@ impl<T: Transport> Session<T> {
                         let row = t / cols.div_ceil(32) * 32 + r;
                         let col = t % cols.div_ceil(32) * 32 + c;
                         if row < rows && col < cols {
-                            let offset = tensix_isa::dm::TILE_DATA as usize
-                                + tensix_isa::dm::face_index(r, c) * 2;
+                            let offset = SLOT_DATA as usize + tensix_isa::dm::face_index(r, c) * 2;
                             image[offset..offset + 2]
                                 .copy_from_slice(&values[row * cols + col].to_le_bytes());
                         }
@@ -512,8 +512,7 @@ impl<T: Transport> Session<T> {
                     let row = t / ct * 32 + r;
                     let col = t % ct * 32 + c;
                     if row < tensor.rows && col < tensor.cols {
-                        let at = tensix_isa::dm::TILE_DATA as usize
-                            + tensix_isa::dm::face_index(r, c) * 2;
+                        let at = SLOT_DATA as usize + tensix_isa::dm::face_index(r, c) * 2;
                         values[row * tensor.cols + col] =
                             u16::from_le_bytes([image[at], image[at + 1]]);
                     }

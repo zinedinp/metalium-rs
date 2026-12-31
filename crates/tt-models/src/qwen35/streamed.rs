@@ -241,7 +241,7 @@ impl Qwen35<burn_tt::Tt> {
                 total: 0,
                 records: 0,
                 secs: 0.0,
-            })
+            });
         };
         match crate::weight_cache::Reader::open(cache, &identity).map_err(LoadError::Store)? {
             Some(reader) => {
@@ -263,7 +263,7 @@ impl Qwen35<burn_tt::Tt> {
                 }
             }
             None if cache.exists() => {
-                miss("made for another checkpoint, plan or format version".into())
+                miss("made for another checkpoint, plan or format version".into());
             }
             None => miss("no file yet".into()),
         }
@@ -274,7 +274,7 @@ impl Qwen35<burn_tt::Tt> {
             crate::weight_cache::Writer::create(cache, &identity).map_err(LoadError::Store)?;
         let records = model.write_cache(&mut writer)?;
         writer.finish().map_err(LoadError::Store)?;
-        let bytes = std::fs::metadata(cache).map(|m| m.len()).unwrap_or(0);
+        let bytes = std::fs::metadata(cache).map_or(0, |m| m.len());
         report(Progress::Cache {
             stage: CacheStage::Done { wrote: true },
             done: bytes,

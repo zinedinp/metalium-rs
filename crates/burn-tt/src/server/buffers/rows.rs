@@ -1,7 +1,7 @@
 //! Rows, columns and blocks moved between buffers, and views.
 
 use crate::error::TtError;
-use crate::server::{BlockArg, BufferId, DramBuffers};
+use crate::server::{BlockArg, BufferId, DramBuffers, IndexShape};
 use tt_kernels::index::Repeats;
 use tt_kernels::session::Session;
 use tt_kernels::tensor::BlockMove;
@@ -82,7 +82,7 @@ impl DramBuffers {
         table: BufferId,
         indices: BufferId,
         values: BufferId,
-        column: bool,
+        at: IndexShape,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.refuse_bfp_scatter([table, values])?;
         let (tt, ti, tv) = (
@@ -91,7 +91,7 @@ impl DramBuffers {
             self.operand(values)?,
         );
         let c = s
-            .scatter_rows(&tt, &ti, &tv, column)
+            .scatter_rows(&tt, &ti, &tv, at.is_column())
             .map_err(TtError::from)?;
         Ok(self.insert_any(c))
     }
@@ -114,7 +114,7 @@ impl DramBuffers {
         table: BufferId,
         indices: BufferId,
         values: BlockArg,
-        column: bool,
+        at: IndexShape,
         repeats: Repeats,
     ) -> Result<(), TtError> {
         self.refuse_bfp_scatter([table, values.id])?;
@@ -125,7 +125,7 @@ impl DramBuffers {
             at: values.at,
             dims: values.dims,
         };
-        s.scatter_rows_with(&tt, ti, block, column, repeats)
+        s.scatter_rows_with(&tt, ti, block, at.is_column(), repeats)
             .map_err(TtError::from)
     }
 
@@ -207,7 +207,7 @@ impl DramBuffers {
         indices: BufferId,
         block: usize,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        // A BF16 table's rows through `SELECT_ROWS_BF16` (the BF16 lookup); a BFP
+        // A BF16 table's rows through `SelectRowsFlags::BF16` (the BF16 lookup); a BFP
         // one's rows are not whole face-rows of their own.
         if self.is_bfp(table) {
             return Err(TtError::Device(

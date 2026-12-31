@@ -20,6 +20,7 @@ use tt_kernels::kind;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise};
 use tt_ttsim::fork_scope;
 
@@ -98,7 +99,7 @@ fn both<T: tt_device::Transport>(
     overlapped
 }
 
-fn ew(kind: u32) -> Eltwise {
+fn ew(kind: SfpuOp) -> Eltwise {
     Eltwise {
         kind,
         scalar: 0.0,
@@ -120,7 +121,7 @@ fn pipelined_element_wise_ops_and_reductions_are_the_plain_paths_bits() {
                 .upload_bits(
                     &floats(3, r * c)
                         .iter()
-                        .map(|&x| (x > 0.0) as u32)
+                        .map(|&x| u32::from(x > 0.0))
                         .collect::<Vec<_>>(),
                     r,
                     c,

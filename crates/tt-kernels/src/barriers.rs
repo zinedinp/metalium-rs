@@ -92,11 +92,11 @@ pub struct Analysis {
     deps: Vec<OpDeps>,
     /// Per op `k`: the latest unplaced move before it, as an index into `floors`, if any.
     floor_of: Vec<Option<u32>>,
-    /// Each unplaced move's floor: the latest op of every unit then ([`NONE`] for a unit that had
+    /// Each unplaced move's floor: the latest op of every unit then (`None` for a unit that had
     /// run none), the unit that moved it at its own op. Kept once and named by the ops after it,
     /// not merged into each of their units' dependencies (merged, it was most
     /// of a two-card Qwen4 build's 78 s of `Dependencies`).
-    floors: Vec<Vec<u32>>,
+    floors: Vec<Vec<Option<u32>>>,
     /// Per op `k > 0`, the class of the barrier between op `k - 1` and op `k` (index `k - 1`).
     pub classes: Vec<Class>,
     /// Moves that could not be placed (each a dependency on everything).
@@ -113,8 +113,11 @@ pub struct Analysis {
     pub unread: Vec<BTreeMap<u16, bool>>,
 }
 
-/// No op: a unit that had run none.
-const NONE: u32 = u32::MAX;
+/// The units that have run an op, by each unit's latest in `latest`, with that op.
+fn latest_of(latest: &[Option<u32>]) -> impl Iterator<Item = (u16, u32)> + '_ {
+    let units = (0u16..).zip(latest);
+    units.filter_map(|(u, &op)| Some((u, op?)))
+}
 
 impl Analysis {
     /// Op `k`'s dependencies, per unit it ran on: the latest op of each other unit it must follow,
@@ -126,13 +129,10 @@ impl Analysis {
             .collect();
         if let Some(f) = self.floor_of[k] {
             let floor = &self.floors[f as usize];
-            for (&u, d) in out.iter_mut() {
-                for (p, &j) in floor.iter().enumerate() {
-                    let p = p as u16;
-                    if j != NONE && p != u {
-                        let e = d.entry(p).or_insert(j);
-                        *e = (*e).max(j);
-                    }
+            for (&u, d) in &mut out {
+                for (p, j) in latest_of(floor).filter(|&(p, _)| p != u) {
+                    let e = d.entry(p).or_insert(j);
+                    *e = (*e).max(j);
                 }
             }
         }
@@ -165,7 +165,7 @@ impl Analysis {
                 Some(Class::Sparse) => "sparse",
                 Some(Class::Full) => "full",
             };
-            let units: Vec<String> = units.iter().map(|u| u.to_string()).collect();
+            let units: Vec<String> = units.iter().map(ToString::to_string).collect();
             let deps: Vec<String> = deps
                 .iter()
                 .map(|(u, d)| {
@@ -178,7 +178,7 @@ impl Analysis {
                 .get(k)
                 .into_iter()
                 .flatten()
-                .map(|(u, &free)| format!("{u}:{}", free as u8))
+                .map(|(u, &free)| format!("{u}:{}", u8::from(free)))
                 .collect();
             let _ = writeln!(
                 out,
@@ -243,7 +243,9 @@ static UNORDERED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Ve
 /// Process-wide; empty turns it off. Never for real work.
 #[doc(hidden)]
 pub fn probe_unorder(labels: &[&'static str]) {
-    *UNORDERED.lock().unwrap_or_else(|e| e.into_inner()) = labels.to_vec();
+    *UNORDERED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = labels.to_vec();
 }
 
 static IGNORE_DECLARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

@@ -2,17 +2,20 @@
 //! an F32 SFPU reduction implicitly. GMPOOL is not an IEEE max instruction.
 use crate::{
     code::Programs,
-    datapath::{self, Unpacker},
+    datapath::{self, Unpacker, UNPACK},
+    emit,
     matmul::SrcRoute,
     memo::KeptPrograms,
     sfpu::kernel::{self, Layout, LayoutKey},
     tensor::{DramAlloc, DramTensor, Elem, Pad, Placement, Result, Step, TensorError, Work},
 };
+use tensix_isa::dm::words;
+use tensix_isa::l1::SLOT_DATA;
 use tensix_isa::{
-    backend::{self, Before, ConfigWords},
+    backend::{Before, ConfigWords},
     cfg::generated::alu,
-    dm::{op, record},
-    isa::{generated::encode, Instruction},
+    dm::record,
+    isa::{generated::typed, Bits, Instruction},
     matrix::Banks,
     sync::{self, Unit},
 };
@@ -64,7 +67,7 @@ pub(crate) fn windows<T: tt_device::Transport>(
         let mut outputs = Vec::new();
         for (group_index, group) in windows.chunks(16).enumerate() {
             let mut acc: Option<DramTensor> = None;
-            for first in (0..group.iter().map(Vec::len).max().unwrap()).step_by(16) {
+            for first in (0..group.iter().map(Vec::len).max().unwrap_or(0)).step_by(16) {
                 let sources: Vec<_> = (0..256)
                     .map(|i| {
                         group
@@ -88,8 +91,9 @@ pub(crate) fn windows<T: tt_device::Transport>(
                     )?;
                     // Both are consumed. Trace holds and deferred frees retain
                     // their allocations until the scheduled reads finish.
-                    let _ = s.free(temps.pop().unwrap());
-                    let _ = s.free(temps.pop().unwrap());
+                    for spent in temps.drain(temps.len() - 2..).rev() {
+                        let _ = s.free(spent);
+                    }
                     temps.push(out.clone());
                     out
                 } else {
@@ -98,8 +102,8 @@ pub(crate) fn windows<T: tt_device::Transport>(
             }
             let counts: Vec<_> = (0..16)
                 .map(|i| divisors.get(group_index * 16 + i).copied().unwrap_or(1) as f32)
+                .map(f32::to_bits)
                 .collect();
-            let counts: Vec<_> = counts.into_iter().map(f32::to_bits).collect();
             let counts = s.metadata(&counts, [1, 16], Elem::F32)?;
             temps.push(counts.clone());
             let out = s.eltwise(
@@ -108,11 +112,12 @@ pub(crate) fn windows<T: tt_device::Transport>(
                     scalar: 0.0,
                     scalar2: 0.0,
                 },
-                &acc.unwrap(),
+                &acc.expect("no window is empty"),
                 Some(&counts),
             )?;
-            let _ = s.free(temps.pop().unwrap());
-            let _ = s.free(temps.pop().unwrap());
+            for spent in temps.drain(temps.len() - 2..).rev() {
+                let _ = s.free(spent);
+            }
             temps.push(out.clone());
             outputs.push(out);
         }
@@ -155,28 +160,7 @@ fn pool_roles(op: PoolOp, bf16: bool, layout: &Layout) -> [Vec<Instruction>; 3] 
     let mut up = datapath::src_thread_config();
     // Prior matmuls leave face/context counters at their last tile. A flat
     // pooling run must establish both unpackers' complete ADC state.
-    up.push(
-        encode::Setadcxy::ZERO
-            .u0(1)
-            .u1(1)
-            .x0(1)
-            .x1(1)
-            .y0(1)
-            .y1(1)
-            .encode()
-            .unwrap(),
-    );
-    up.push(
-        encode::Setadczw::ZERO
-            .u0(1)
-            .u1(1)
-            .z0(1)
-            .z1(1)
-            .w0(1)
-            .w1(1)
-            .encode()
-            .unwrap(),
-    );
+    up.extend(datapath::clear_unpackers_adcs());
     up.extend(sync::take(sems.free, Before::UNPACKER));
     let mut words = ConfigWords::new();
     datapath::unpack_src_config(
@@ -193,54 +177,48 @@ fn pool_roles(op: PoolOp, bf16: bool, layout: &Layout) -> [Vec<Instruction>; 3] 
         b_at + 16,
         5,
     );
-    words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
-    words
-        .set(alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 0)
-        .unwrap();
+    emit::built(words.set_all(&[
+        (alu::ALU_ACC_CTRL_Fp32_enabled, 1),
+        (alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 0),
+    ]));
     up.extend(datapath::config_program(&words));
     up.push(datapath::set_adc_x(Unpacker::SrcA, 0, 255));
     up.push(datapath::set_adc_x(Unpacker::SrcB, 0, 63));
-    let (i, banks) = Banks::after_reset()
-        .unpack_a(encode::UnpacrRegular::ZERO.multi_context_mode(1))
-        .unwrap();
+    let (i, banks) = Banks::after_reset().unpack_a(UNPACK);
     up.push(i);
-    let (i, mut banks) = banks
-        .unpack_b(encode::UnpacrRegular::ZERO.multi_context_mode(1))
-        .unwrap();
+    let (i, mut banks) = banks.unpack_b(UNPACK);
     up.push(i);
-    up.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    up.push(emit::wait_for_unpacker0(Before::EVERYTHING));
     up.extend(sync::post_after(Unit::Unpacker1, sems.unpacked));
 
     let mut math = crate::matmul::math_prelude();
     math.extend(sync::take(sems.unpacked, Before::MATRIX));
     match op {
         PoolOp::Max | PoolOp::MaxIndexProbe => {
-            let (i, next) = banks
-                .gmpool(encode::Gmpool::ZERO.arg_max(u32::from(op == PoolOp::MaxIndexProbe)))
-                .unwrap();
+            let (i, next) = banks.gmpool(typed::Gmpool {
+                arg_max: Bits::flag(op == PoolOp::MaxIndexProbe),
+                ..typed::Gmpool::ZERO
+            });
             math.push(i);
             banks = next;
         }
         PoolOp::Sum | PoolOp::Mean => {
             for _ in 0..4 {
-                let (i, next) = banks.gapool(crate::matmul::MATH_AM_PHASE, 0).unwrap();
+                let (i, next) = banks.gapool(crate::matmul::MATH_AM_PHASE, Bits::ZERO);
                 math.push(i);
                 banks = next;
             }
         }
     }
-    math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-    let (i, banks) = banks.release_a().unwrap();
+    math.push(emit::wait_for_matrix(Before::EVERYTHING));
+    let (i, banks) = banks.release_a();
     math.push(i);
-    let (i, _) = banks.release_b().unwrap();
+    let (i, _) = banks.release_b();
     math.push(i);
     math.extend(sync::post_after(Unit::Matrix, sems.computed));
     let mut pack = vec![datapath::state_id()];
     pack.extend(sync::take(sems.computed, Before::PACKER));
-    pack.extend(datapath::pack_tile_from_dst(
-        layout.out_at + tensix_isa::dm::TILE_DATA,
-        0,
-    ));
+    pack.extend(datapath::pack_tile_from_dst(layout.out_at + SLOT_DATA, 0));
     pack.extend(sync::post_after(Unit::Packer, sems.free));
     [up, math, pack]
 }
@@ -274,30 +252,34 @@ fn build(
     )?;
     out.set_pad(Pad::Undefined);
     let slot = placement.slot(0);
-    let mut gather = vec![[
-        op::READ,
-        slot.channel().index() as u32,
-        0,
-        slot.offset() as u32,
-        layout.a_at as u32,
-        slot.len() as u32,
-        0,
-        0,
-    ]];
+    let mut gather = vec![words::Move {
+        op: words::MoveOp::Read,
+        channel: u32::from(slot.channel().index()),
+        port: 0,
+        offset: slot.offset32(),
+        l1: layout.a_at,
+        len: slot.len32(),
+    }
+    .encode()];
     let weight: f32 = if op == PoolOp::Mean { 1.0 / 16.0 } else { 1.0 };
     // FILL preserves its valid 1x1 datum; the unpack starts four datums
     // later, in the filled region, with a 16-byte aligned base.
-    gather.push([
-        op::FILL,
-        weight.to_bits(),
-        1 | (1 << 8),
-        b_at as u32,
-        0,
-        0,
-        0,
-        0,
-    ]);
-    let mut scatter = vec![[record::WRITE_RUN, 0, 1, layout.out_at as u32, 0, 0, 0, 0]];
+    gather.push(
+        words::Fill {
+            op: words::FillOp::Words,
+            value: weight.to_bits(),
+            valid: 1 | (1 << 8),
+            dst: b_at,
+        }
+        .encode(),
+    );
+    let mut scatter = vec![record::WriteRun {
+        first: 0,
+        count: 1,
+        at: layout.out_at,
+        ct: 0,
+    }
+    .encode()];
     scatter.extend(out.tensor_ref().encode());
     Ok(Work {
         desc: crate::graph::OpDesc::placed("fpu pool", [placement], [&out.placement]),
@@ -330,28 +312,7 @@ fn transpose_programs(route: SrcRoute, layout: &Layout) -> Programs {
 fn transpose_roles(route: SrcRoute, layout: &Layout) -> [Vec<Instruction>; 3] {
     let sems = layout.sems;
     let mut up = datapath::src_thread_config();
-    up.push(
-        encode::Setadcxy::ZERO
-            .u0(1)
-            .u1(1)
-            .x0(1)
-            .x1(1)
-            .y0(1)
-            .y1(1)
-            .encode()
-            .unwrap(),
-    );
-    up.push(
-        encode::Setadczw::ZERO
-            .u0(1)
-            .u1(1)
-            .z0(1)
-            .z1(1)
-            .w0(1)
-            .w1(1)
-            .encode()
-            .unwrap(),
-    );
+    up.extend(datapath::clear_unpackers_adcs());
     up.extend(sync::take(sems.free, Before::UNPACKER));
     let mut words = ConfigWords::new();
     datapath::unpack_src_config(
@@ -361,35 +322,32 @@ fn transpose_roles(route: SrcRoute, layout: &Layout) -> [Vec<Instruction>; 3] {
         layout.a_at,
         route.formats().1,
     );
-    words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
+    emit::built(words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1));
     up.extend(datapath::config_program(&words));
     up.push(datapath::set_adc_x(Unpacker::SrcB, 0, 511));
-    let (i, banks) = Banks::after_reset()
-        .unpack_b(encode::UnpacrRegular::ZERO.multi_context_mode(1))
-        .unwrap();
+    let (i, banks) = Banks::after_reset().unpack_b(UNPACK);
     up.push(i);
     up.extend(sync::post_after(Unit::Unpacker1, sems.unpacked));
     let mut math = crate::matmul::math_prelude();
     math.extend(sync::take(sems.unpacked, Before::MATRIX));
-    let (i, mut banks) = banks.transpose_b().unwrap();
+    let (i, mut banks) = banks.transpose_b();
     math.push(i);
     for row in 0..16 {
-        let (i, next) = banks
-            .movb2d(encode::Movb2D::ZERO.src_row(16 + row).dst_row(row))
-            .unwrap();
+        let (i, next) = banks.movb2d(typed::Movb2D {
+            src_row: emit::src_row(16 + row),
+            dst_row: emit::dst_row(row),
+            ..typed::Movb2D::ZERO
+        });
         math.push(i);
         banks = next;
     }
-    math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-    let (i, _) = banks.release_b().unwrap();
+    math.push(emit::wait_for_matrix(Before::EVERYTHING));
+    let (i, _) = banks.release_b();
     math.push(i);
     math.extend(sync::post_after(Unit::Matrix, sems.computed));
     let mut pack = vec![datapath::state_id()];
     pack.extend(sync::take(sems.computed, Before::PACKER));
-    pack.extend(datapath::pack_tile_from_dst(
-        layout.out_at + tensix_isa::dm::TILE_DATA,
-        0,
-    ));
+    pack.extend(datapath::pack_tile_from_dst(layout.out_at + SLOT_DATA, 0));
     pack.extend(sync::post_after(Unit::Packer, sems.free));
     [up, math, pack]
 }
@@ -413,31 +371,39 @@ pub(crate) fn transpose_block(
     let out = DramTensor::alloc(alloc, 16, 16)?;
     out.set_pad(Pad::Undefined);
     let slot = input.placement.slot(0);
-    let mut gather = vec![[
-        op::READ,
-        slot.channel().index() as u32,
-        0,
-        slot.offset() as u32,
-        layout.a_at as u32,
-        slot.len() as u32,
-        0,
-        0,
-    ]];
+    let mut gather = vec![words::Move {
+        op: words::MoveOp::Read,
+        channel: u32::from(slot.channel().index()),
+        port: 0,
+        offset: slot.offset32(),
+        l1: layout.a_at,
+        len: slot.len32(),
+    }
+    .encode()];
     // TRNSPSRCB transposes only SrcB rows 16..32. Duplicate the first
     // physical face into that half of the flat unpack stream; rows 0..16
     // are a control copy and must never supply the transposed output.
-    gather.push([op::WAIT, 0, 0, 0, 0, 0, 0, 0]);
-    gather.push([
-        op::COPY_WORDS,
-        (layout.a_at + tensix_isa::dm::TILE_DATA) as u32,
-        (layout.a_at + tensix_isa::dm::TILE_DATA + 256 * 4) as u32,
-        256,
-        4,
-        4,
-        0,
-        0,
-    ]);
-    let mut scatter = vec![[record::WRITE_RUN, 0, 1, layout.out_at as u32, 0, 0, 0, 0]];
+    gather.push(words::Wait::MOVES.encode());
+    gather.push(
+        words::L1Copy {
+            op: words::CopyOp::Words,
+            src: layout.a_at + SLOT_DATA,
+            dst: layout.a_at + SLOT_DATA + 256 * 4,
+            count: 256,
+            src_stride: 4,
+            dst_stride: 4,
+            reps: 0,
+            steps: words::RepSteps::NONE,
+        }
+        .encode(),
+    );
+    let mut scatter = vec![record::WriteRun {
+        first: 0,
+        count: 1,
+        at: layout.out_at,
+        ct: 0,
+    }
+    .encode()];
     scatter.extend(out.tensor_ref().encode());
     Ok(Work {
         desc: crate::graph::OpDesc::new("src transpose", [input], [&out]),

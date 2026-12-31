@@ -1,5 +1,5 @@
 //! A routed product: only the blocks of a weight that indices on the card name are read
-//! (`Session::matmul_routed`, `tensor::matmul_routed`, `tensix_isa::dm::record::GATHER_INDEXED`;
+//! (`Session::matmul_routed`, `tensor::RoutedProduct`, `tensix_isa::dm::record::GATHER_INDEXED`;
 //! `docs/guide/mixture-of-experts.md`): a mixture-of-experts layer's `gate`/`up` (the chosen
 //! column blocks of `[K, experts block]`) and its `down` (the chosen row blocks of
 //! `[experts block, N]`), inside the mover, from the router's top-k ids where they lie.
@@ -13,7 +13,7 @@
 //! - For FP32, BF16, BFP8 and BFP4 weights, interleaved and laid by column (the decode layout), at
 //!   HiFi4 and LoFi (`Fidelity::Lo`); the ids from rows 0, 5 and 17 of an ids tensor (its face-row offsets).
 //!
-//! - **Several rows at once** (`tensor::matmul_routed_rows`, `docs/guide/mixture-of-experts.md`): row
+//! - **Several rows at once** (`tensor::RoutedProduct`, `docs/guide/mixture-of-experts.md`): row
 //!   `i` of one op over `t` rows is bit for bit the one-row product of row `i` with its own ids row
 //!   (and the dense oracle), at 2, 5, 8 and 20 rows, rows sharing experts and the zero block; a
 //!   planned trace of a toy layer's three routed products replays new ids as fresh runs, each
@@ -27,7 +27,7 @@ use tensix_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
-use tt_kernels::tensor::{DramTensor, Elem, Layout, Routed};
+use tt_kernels::tensor::{DramTensor, Elem, Layout, Routed, Routes};
 use tt_ttsim::fork_scope;
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
@@ -166,10 +166,13 @@ fn a_routed_product_s_column_blocks_are_the_dense_product_s_chosen_blocks() {
                         .matmul_routed(
                             &a,
                             &b,
-                            &di,
-                            [row, 3],
-                            block,
-                            Routed::Columns,
+                            &Routes {
+                                ids: &di,
+                                row,
+                                k: 3,
+                                block,
+                                mode: Routed::Columns,
+                            },
                             fidelity,
                             Elem::F32,
                         )
@@ -223,10 +226,13 @@ fn a_routed_product_s_row_blocks_are_the_dense_product_with_zeros_elsewhere() {
                         .matmul_routed(
                             &a,
                             &b,
-                            &di,
-                            [row, k],
-                            block,
-                            Routed::Rows,
+                            &Routes {
+                                ids: &di,
+                                row,
+                                k,
+                                block,
+                                mode: Routed::Rows,
+                            },
                             fidelity,
                             Elem::F32,
                         )
@@ -409,7 +415,19 @@ fn rows_and_alone<T: tt_device::Transport>(
     let kdim = av.len() / t;
     let product = |s: &mut Session<T>, a: &DramTensor, row: usize| -> Vec<u32> {
         let c = s
-            .matmul_routed(a, b, di, [row, 3], block, mode, Fidelity::HiFi4, Elem::F32)
+            .matmul_routed(
+                a,
+                b,
+                &Routes {
+                    ids: di,
+                    row,
+                    k: 3,
+                    block,
+                    mode,
+                },
+                Fidelity::HiFi4,
+                Elem::F32,
+            )
             .unwrap();
         assert_eq!(c.rows, a.rows, "{mode:?}: the result's rows");
         let v = s.download_bits(&c).unwrap();
@@ -431,12 +449,12 @@ fn rows_and_alone<T: tt_device::Transport>(
 }
 
 /// Several rows in one routed op (`Session::matmul_routed` of an `A` of `t` rows,
-/// `tensor::matmul_routed_rows`; `docs/guide/mixture-of-experts.md`): row `i` of the result is bit for
+/// `tensor::RoutedProduct`; `docs/guide/mixture-of-experts.md`): row `i` of the result is bit for
 /// bit the one-row product of `A`'s row `i` with ids row `row0 + i` (the same jobs), and the dense
 /// oracle's, in both modes, for FP32, BF16 and BFP8 weights, rows that choose the same experts and
 /// the zero block, at 2, 5 (ragged, across face-row 16 of the ids), 8 and 20 rows (results past row
 /// 16). `K` short (a block's columns whole) and long (`gate`/`up` streamed, its `A` held in a slot
-/// a job: a unit's next job from another row waits for it, `tensor::matmul_routed_rows`). F32 results
+/// a job: a unit's next job from another row waits for it, `tensor::RoutedProduct`). F32 results
 /// only: ttsim refuses the BF16 result's pack (mode `0x105`, ttsim-divergence.md). More jobs than the 8 units in every case: each unit runs several rows' jobs.
 #[test]
 fn several_rows_at_once_are_each_rows_product_alone_bit_for_bit() {
@@ -534,10 +552,13 @@ fn several_rows_into_a_few_columns_are_each_rows_product_alone_bit_for_bit() {
             s.matmul_routed(
                 &a,
                 &narrow,
-                &di,
-                [0, 3],
-                block,
-                Routed::Columns,
+                &Routes {
+                    ids: &di,
+                    row: 0,
+                    k: 3,
+                    block,
+                    mode: Routed::Columns
+                },
                 Fidelity::HiFi4,
                 Elem::F32
             )
@@ -605,8 +626,20 @@ fn routed_layer<T: tt_device::Transport>(
         scalar2: 0.0,
     };
     let routed = |s: &mut Session<T>, a: &DramTensor, b: &DramTensor, mode| {
-        s.matmul_routed(a, b, di, [0, 3], block, mode, Fidelity::HiFi4, Elem::F32)
-            .unwrap()
+        s.matmul_routed(
+            a,
+            b,
+            &Routes {
+                ids: di,
+                row: 0,
+                k: 3,
+                block,
+                mode,
+            },
+            Fidelity::HiFi4,
+            Elem::F32,
+        )
+        .unwrap()
     };
     let g = routed(s, x, gate, Routed::Columns);
     let u = routed(s, x, up, Routed::Columns);

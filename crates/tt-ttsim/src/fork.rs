@@ -15,57 +15,48 @@
 use std::io;
 
 /// Why a [`fork_scope`] child did not complete normally.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ForkError {
     /// `fork` itself failed.
+    #[error("fork failed: {0}")]
     Fork(io::Error),
     /// `waitpid` failed.
+    #[error("waitpid failed: {0}")]
     Wait(io::Error),
     /// The child ran to completion but exited non-zero — normally because the
     /// closure panicked, or because libttsim called `_Exit`.
+    #[error("{}", exited(*.0))]
     Exited(i32),
     /// The child was killed by a signal.
+    #[error("the forked child was killed by signal {0}")]
     Signalled(i32),
     /// The child ran past its limit (`TT_FORK_TIMEOUT_SECS`) and was aborted.
+    #[error(
+        "the forked child ran past {} s (TT_FORK_TIMEOUT_SECS; 0 waits forever) and was \
+         sent SIGABRT: with core dumps on, its core holds every thread's stack",
+        .0.as_secs()
+    )]
     TimedOut(std::time::Duration),
     /// Every child of every attempt inherited a lock no thread of its holds
     /// (see [`fork_scope`]), so none could start a thread.
+    #[error(
+        "{0} forked children in a row could not start a thread: each inherited \
+         a thread-start lock held by a parent thread at the fork"
+    )]
     Inherited(u32),
 }
 
-impl std::fmt::Display for ForkError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ForkError::Fork(e) => write!(f, "fork failed: {e}"),
-            ForkError::Wait(e) => write!(f, "waitpid failed: {e}"),
-            ForkError::Exited(PANIC_EXIT_CODE) => {
-                write!(f, "the forked child panicked; its message is above")
-            }
-            ForkError::Exited(code) => write!(
-                f,
-                "the forked child exited with status {code}. libttsim terminates the \
-                 process via _Exit on any contract violation, so its diagnostic is \
-                 above this line."
-            ),
-            ForkError::Signalled(sig) => {
-                write!(f, "the forked child was killed by signal {sig}")
-            }
-            ForkError::TimedOut(limit) => write!(
-                f,
-                "the forked child ran past {} s (TT_FORK_TIMEOUT_SECS; 0 waits forever) and was \
-                 sent SIGABRT: with core dumps on, its core holds every thread's stack",
-                limit.as_secs()
-            ),
-            ForkError::Inherited(attempts) => write!(
-                f,
-                "{attempts} forked children in a row could not start a thread: each inherited \
-                 a thread-start lock held by a parent thread at the fork"
-            ),
-        }
+/// What a child's non-zero exit `code` says.
+fn exited(code: i32) -> String {
+    if code == PANIC_EXIT_CODE {
+        return "the forked child panicked; its message is above".into();
     }
+    format!(
+        "the forked child exited with status {code}. libttsim terminates the \
+         process via _Exit on any contract violation, so its diagnostic is \
+         above this line."
+    )
 }
-
-impl std::error::Error for ForkError {}
 
 /// Exit code used when the closure panics, to distinguish that from a libttsim
 /// `_Exit` (which uses 1).
@@ -121,7 +112,9 @@ static GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 /// thread forks while it runs. Any number may run at once; a fork waits for all
 /// of them.
 pub fn outside_fork<R>(f: impl FnOnce() -> R) -> R {
-    let _shared = GATE.read().unwrap_or_else(|p| p.into_inner());
+    let _shared = GATE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     f()
 }
 
@@ -177,7 +170,9 @@ fn fork_once<F: FnOnce()>(
 
     // No thread is inside `outside_fork` while this is held, so no library
     // lock those threads take is held across the fork.
-    let exclusive = GATE.write().unwrap_or_else(|p| p.into_inner());
+    let exclusive = GATE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Nor is any thread printing (`GATE`'s note). Taken after `GATE`: work inside
     // `outside_fork` may print.
     let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());
@@ -288,7 +283,7 @@ fn wait_for(
             };
             let ms = left.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
             // SAFETY: `p` is one valid pollfd.
-            match unsafe { libc::poll(&mut p, 1, ms) } {
+            match unsafe { libc::poll(&raw mut p, 1, ms) } {
                 n if n > 0 => break true,
                 0 => continue,
                 _ => {
@@ -308,7 +303,7 @@ fn wait_for(
             unsafe { libc::kill(pid, libc::SIGABRT) };
             let mut status = 0;
             // SAFETY: as below.
-            unsafe { libc::waitpid(pid, &mut status, 0) };
+            unsafe { libc::waitpid(pid, &raw mut status, 0) };
             return Err(ForkError::TimedOut(limit));
         }
     }
@@ -316,7 +311,7 @@ fn wait_for(
     loop {
         // SAFETY: `pid` is a live (or exited, unreaped) child of this process;
         // `status` is a valid pointer to an int.
-        if unsafe { libc::waitpid(pid, &mut status, 0) } != -1 {
+        if unsafe { libc::waitpid(pid, &raw mut status, 0) } != -1 {
             return Ok(status);
         }
         let e = io::Error::last_os_error();
@@ -364,7 +359,7 @@ mod tests {
                 let _lock = LIBRARY.lock().unwrap();
                 held.send(()).unwrap();
                 std::thread::sleep(std::time::Duration::from_millis(200));
-            })
+            });
         });
         wait.recv().unwrap();
         let r = fork_scope(|| {
@@ -387,7 +382,7 @@ mod tests {
         static STOP: AtomicBool = AtomicBool::new(false);
         // Oversubscribed, as a loaded suite is: a thread preempted inside the
         // lock holds it for a time slice, not a microsecond.
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()) * 3;
+        let threads = std::thread::available_parallelism().map_or(4, std::num::NonZero::get) * 3;
         let churn: Vec<_> = (0..threads)
             .map(|_| {
                 std::thread::spawn(|| {
@@ -483,16 +478,20 @@ mod tests {
     fn hard_exit_in_child_is_reported() {
         // Stands in for libttsim's `_Exit` on a contract violation: no unwinding,
         // no destructors. The parent must survive and report it.
-        let err =
-            fork_scope(|| unsafe { libc::_exit(1) }).expect_err("a hard exit should be reported");
+        let err = fork_scope(|| {
+            // SAFETY: ends the forked child alone, with nothing of its own left to clean up.
+            unsafe { libc::_exit(1) }
+        })
+        .expect_err("a hard exit should be reported");
         assert!(matches!(err, ForkError::Exited(1)), "{err:?}");
         assert!(err.to_string().contains("libttsim"));
     }
 
     #[test]
     fn fatal_signal_in_child_is_reported() {
-        let err = fork_scope(|| unsafe {
-            libc::raise(libc::SIGKILL);
+        let err = fork_scope(|| {
+            // SAFETY: the signal goes to the calling thread's process, the forked child.
+            unsafe { libc::raise(libc::SIGKILL) };
         })
         .expect_err("a killed child should be reported");
         assert!(

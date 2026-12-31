@@ -2,18 +2,19 @@
 //! accident. Conversions run on Tensix; B/NC only copy the packed payload.
 //! Conversion rounds ties-even, quiets NaNs and flushes BF16 subnormals to
 //! signed zero, matching Blackhole late pack narrowing.
+use tensix_isa::dm::words;
+use tensix_isa::l1::{SLOT_BYTES, SLOT_DATA};
 use tensix_isa::{
     backend::{self, Before, ConfigWords},
     cfg::generated::{global, thcon},
-    dm::{op, TILE_DATA},
     dram::DramRange,
-    isa::Instruction,
+    isa::{generated::typed, Bits, Instruction},
     sync::{self, Unit},
 };
 
 use crate::{
     code::Programs,
-    datapath,
+    datapath, emit,
     matmul::{late_math, LateMath},
     memo::KeptPrograms,
     sfpu::{
@@ -25,6 +26,8 @@ use crate::{
 
 /// 1024 two-byte datums, a 16-byte header and 64-byte slot alignment.
 pub const TILE_SLOT: u64 = tensix_isa::dm::BF16_TILE_SLOT;
+/// [`TILE_SLOT`] as the length of a read.
+const SLOT: u32 = tensix_isa::format::TileFormat::BF16.l1_slot();
 
 /// A resident BF16 matrix, with an explicit physical allocation. It is
 /// intentionally distinct from `DramTensor`'s 32-bit datum contract.
@@ -47,7 +50,7 @@ impl Bf16Tensor {
     /// As `DramTensor::read_from`.
     #[doc(hidden)]
     pub fn read_from(
-        r: &mut crate::codec::Reader,
+        r: &mut crate::codec::Reader<'_>,
         of: &crate::lease::Restored,
     ) -> Option<Bf16Tensor> {
         Some(Bf16Tensor {
@@ -93,17 +96,20 @@ impl Bf16Tensor {
     }
 }
 
-pub(crate) fn transfer(range: DramRange, read: bool, l1: u64, bytes: u32) -> [u32; 8] {
-    [
-        if read { op::READ } else { op::WRITE },
-        range.channel().index() as u32,
-        0,
-        (range.offset() + if read { 0 } else { TILE_DATA }) as u32,
-        (l1 + if read { 0 } else { TILE_DATA }) as u32,
-        bytes,
-        0,
-        0,
-    ]
+pub(crate) fn transfer(range: DramRange, read: bool, l1: u32, bytes: u32) -> [u32; 8] {
+    words::Move {
+        op: if read {
+            words::MoveOp::Read
+        } else {
+            words::MoveOp::Write
+        },
+        channel: u32::from(range.channel().index()),
+        port: 0,
+        offset: range.offset32() + if read { 0 } else { SLOT_DATA },
+        l1: l1 + if read { 0 } else { SLOT_DATA },
+        len: bytes,
+    }
+    .encode()
 }
 
 /// Exact ties-even BF16 conversion on raw FP32 bits. Quiet NaNs retain their
@@ -160,12 +166,7 @@ pub(crate) fn quantize_code(row: u32, scope: Scope) -> crate::code::Code {
 /// chain is done (roadmap W1). From `Dst` row counter zero, as its row loops step it.
 pub(crate) fn quantize_items(row: u32, rows: u32) -> Vec<crate::loops::Item> {
     let code = quantize_code(row, Scope::rows(rows.min(32)));
-    let mut items = vec![crate::loops::Item::I(
-        tensix_isa::isa::generated::encode::Setrwc::ZERO
-            .dst(1)
-            .encode()
-            .unwrap(),
-    )];
+    let mut items = vec![crate::loops::Item::I(datapath::CLEAR_DST_RWC)];
     items.extend(crate::loops::items_of(&code));
     items
 }
@@ -205,38 +206,30 @@ fn roles(layout: &kernel::Layout, compress: bool, late: LateMath) -> [Vec<Instru
                 layout.a_at + chunk * 256,
                 5,
             );
-            words
-                .set(
+            emit::built(words.set_all(&[
+                (
                     tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled,
                     1,
-                )
-                .unwrap();
-            words
-                .set(
+                ),
+                (
                     tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Zero_Flag_disabled_src,
                     1,
-                )
-                .unwrap();
+                ),
+            ]));
             unpack.extend(datapath::config_program(&words));
             unpack.push(datapath::set_adc_x(datapath::Unpacker::SrcA, 0, 127));
-            let (i, banks) = empty
-                .unpack_a(
-                    tensix_isa::isa::generated::encode::UnpacrRegular::ZERO.multi_context_mode(1),
-                )
-                .unwrap();
+            let (i, banks) = empty.unpack_a(datapath::UNPACK);
             unpack.push(i);
             unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
             math.extend(sync::take(s.unpacked, Before::MATRIX));
-            let (i, banks) = banks
-                .mova2d(
-                    tensix_isa::isa::generated::encode::Mova2D::ZERO
-                        .move8_rows(1)
-                        .dst_row(chunk as u32 * 8),
-                )
-                .unwrap();
+            let (i, banks) = banks.mova2d(typed::Mova2D {
+                move8_rows: Bits::ONE,
+                dst_row: emit::dst_row(chunk * 8),
+                ..typed::Mova2D::ZERO
+            });
             math.push(i);
-            math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-            let (i, next) = banks.release_a().unwrap();
+            math.push(backend::wait_for_matrix(Before::EVERYTHING));
+            let (i, next) = banks.release_a();
             empty = next;
             math.push(i);
             math.extend(sync::post_after(
@@ -247,22 +240,18 @@ fn roles(layout: &kernel::Layout, compress: bool, late: LateMath) -> [Vec<Instru
     }
     let mut pack = vec![datapath::state_id()];
     pack.extend(sync::take(s.computed, Before::PACKER));
-    pack.push(backend::wait_for_packer(Before::CONFIG).unwrap());
+    pack.push(backend::wait_for_packer(Before::CONFIG));
     let mut words = ConfigWords::new();
-    datapath::pack_config(&mut words, layout.out_at + TILE_DATA);
+    datapath::pack_config(&mut words, layout.out_at + SLOT_DATA);
     if compress {
-        words
-            .set(thcon::THCON_SEC0_REG1_Out_data_format, 5)
-            .unwrap();
+        emit::built(words.set(thcon::THCON_SEC0_REG1_Out_data_format, 5));
     }
-    words
-        .set(global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, 0)
-        .unwrap();
+    emit::built(words.set(global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, 0));
     pack.extend(datapath::config_program(&words));
     pack.extend(datapath::pack_rows(64));
     pack.extend(sync::post_after(Unit::Packer, s.free));
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     [unpack, math, pack]
 }
 
@@ -284,11 +273,7 @@ fn jobs(input: &Placement, output: &Placement, compress: bool) -> Result<Vec<Job
                         input.slot(t),
                         true,
                         layout.a_at,
-                        if compress {
-                            tensix_isa::dm::TILE_SLOT as u32
-                        } else {
-                            TILE_SLOT as u32
-                        },
+                        if compress { SLOT_BYTES } else { SLOT },
                     )],
                 },
                 Step::kernel(programs.clone(), layout.init.clone(), None),
@@ -453,7 +438,7 @@ pub(crate) fn copy_into(
                 what: "BF16 tile copy",
                 depth: 1,
                 batches: vec![TransferBatch {
-                    read: vec![transfer(src.slot(tile), true, buf, TILE_SLOT as u32)],
+                    read: vec![transfer(src.slot(tile), true, buf, SLOT)],
                     write: vec![transfer(dst.slot(tile), false, buf, 2048)],
                 }],
             }]
@@ -521,7 +506,7 @@ fn repack_tiles(
                 what: "BF16 bit repack",
                 depth: 1,
                 batches: vec![TransferBatch {
-                    read: vec![transfer(from, true, dst, TILE_SLOT as u32)],
+                    read: vec![transfer(from, true, dst, SLOT)],
                     write: vec![transfer(output.slot(tile), false, dst, 2048)],
                 }],
             }]);
@@ -545,26 +530,24 @@ fn repack_tiles(
         let mut batches = Vec::new();
         let initialise = || {
             vec![
-                [
-                    op::FILL_HALFWORDS,
-                    padding as u32,
-                    1 | (1 << 8),
-                    constant as u32,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-                [
-                    op::COPY_HALFWORDS,
-                    (constant + TILE_DATA + 2) as u32,
-                    (dst + TILE_DATA) as u32,
-                    1024,
-                    0,
-                    2,
-                    0,
-                    0,
-                ],
+                words::Fill {
+                    op: words::FillOp::Halfwords,
+                    value: u32::from(padding),
+                    valid: 1 | (1 << 8),
+                    dst: constant,
+                }
+                .encode(),
+                words::L1Copy {
+                    op: words::CopyOp::Halfwords,
+                    src: constant + SLOT_DATA + 2,
+                    dst: dst + SLOT_DATA,
+                    count: 1024,
+                    src_stride: 0,
+                    dst_stride: 2,
+                    reps: 0,
+                    steps: words::RepSteps::NONE,
+                }
+                .encode(),
             ]
         };
         for ((source, source_tile), pairs) in by_tile {
@@ -583,21 +566,16 @@ fn repack_tiles(
             for chunk in copies.chunks(200) {
                 let mut read = Vec::new();
                 if !batches.is_empty() {
-                    read.push(transfer(out_range, true, dst, TILE_SLOT as u32));
+                    read.push(transfer(out_range, true, dst, SLOT));
                     rereads = true;
                 } else {
                     read.extend(initialise());
                 }
-                read.push(transfer(
-                    input.slot(source_tile),
-                    true,
-                    src,
-                    TILE_SLOT as u32,
-                ));
+                read.push(transfer(input.slot(source_tile), true, src, SLOT));
                 read.extend(
                     chunk
                         .iter()
-                        .map(|c| c.entry((src + TILE_DATA) as u32, (dst + TILE_DATA) as u32)),
+                        .map(|c| c.entry(src + SLOT_DATA, dst + SLOT_DATA)),
                 );
                 batches.push(TransferBatch {
                     read,
@@ -633,7 +611,7 @@ mod tests {
     fn a_math_role_whose_tile_is_unpacked_to_dst_does_not_clear_it() {
         let layout = crate::sfpu::kernel::plan_layout(1, crate::sfpu::kernel::Operands::Unary);
         let layout = layout.unwrap();
-        let clear = tensix_isa::isa::generated::encode::zeroacc(3, 0, 0, 0).unwrap();
+        let clear = crate::datapath::CLEAR_DST;
         assert!(!super::roles(&layout, true, Default::default())[1].contains(&clear));
     }
 
@@ -678,14 +656,10 @@ mod tests {
                 let b = batches(job);
                 assert_eq!(b.len(), 1, "tile {tile}");
                 assert_eq!([b[0].read.len(), b[0].write.len()], [1, 1], "tile {tile}");
-                assert_eq!(
-                    b[0].read[0][3],
-                    src.slot(tile).offset() as u32,
-                    "tile {tile}"
-                );
+                assert_eq!(b[0].read[0][3], src.slot(tile).offset32(), "tile {tile}");
                 assert_eq!(
                     b[0].write[0][3],
-                    (dst.slot(tile).offset() + tensix_isa::dm::TILE_DATA) as u32,
+                    dst.slot(tile).offset32() + tensix_isa::l1::SLOT_DATA,
                     "tile {tile}"
                 );
             } else {

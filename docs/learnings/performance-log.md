@@ -17538,3 +17538,24 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   programs were the norm's, stored before. The traced step stays at 7.4 ms.
 - **Every op's programs kept** (2026-12-30, SmolLM2-135M, card 0, reference contract, six pairs turn about, `1798621934`-`1798621993`):
   the eager step 35.63 -> 35.01 ms on top of the entry before, the traced replay 7.42 and 7.41 ms.
+- **A number read from GDDR against one built in** (2026-12-30, card 1, every unit, a traced run of 64 products by a
+  number, medians of 40 replays, one run each): with 8 tiles a number (`1798624405`) an op costs 0.84 us more at
+  `[32, 32]`, 1.41 at `[512, 768]` and 4.14 at `[2048, 2048]` (89.9 us built in); with one tile (`1798624515`) 0.84, 8.45 and
+  15.88, since every unit waits on one channel. Writing the number takes the host 40 us with 8 tiles, 13 with one.
+- **An eager operation with a new number each time, once the units' program caches are full** (2026-12-30, the dummy card,
+  120 units, host time of one operation and its wait, medians of 100): `x * number` at `[2048, 2048]` rose from 1.12 to
+  3.03 ms after about 1,000 numbers, and to about 7 ms for `x / number` after 3,600. Each new program evicts one on
+  every unit, and choosing it read all 2,046 resident programs, 14.8 us a unit. Off a list kept from one eviction to the
+  next (`ProgramCache::least_used`), with the same choice, it stays at 1.39 and 1.89 ms.
+- **What noting a traced training step costs the host** (2026-12-30, the dummy card, release build, medians of 57 replays,
+  forward, backward and optimizer): MNIST's 784-512-256-10 at a batch of 64, 0.18 ms with SGD at a falling rate and
+  0.25 with Adam; the CNN with Adam about 2.7; 100 linear layers of 64 (200 parameters) 3.8 and 6.8. `tt-mnist` notes a
+  step while the card runs the one before. Not measured on a card.
+- **`tt-mnist` through the noted step** (2026-12-30, card 0, main `b7949819` against `d82eef61`, turn about, six agents building on
+  the host): the MLP, 937 steps, five pairs, 1.19 (1.18-1.26) -> 0.89 ms a step after the capture (0.87-0.94); the transformer, 60 steps, four
+  pairs, 3.46 -> 2.89 (2.88-2.91). The host now prepares a step while the card runs the one before. The losses are the
+  same. Adam at a falling rate, 600 steps, one run each: 1.34 ms a step traced, 5.42 eager, with the same losses at every hundredth step.
+- **`tt-mnist` on a quiet host** (2026-12-31, card 0, `e0628a0c`, reference contract, `cargo xtask bench --filter bench_training`, three
+  runs of three each, `1798714659`, `1798714705`, `1798714740`; medians): 784-512-256-10 0.81, 0.80 and 0.80 ms a step, burn-flex 3.79, 3.77 and
+  3.83; 784-128-10 0.65, 0.64 and 0.63, burn-flex 0.49, 0.48 and 0.49; the transformer 2.86, 2.87 and 2.86, burn-flex 3.84, 3.85 and 3.84. The
+  rows this replaces had 1.14-1.15 and 3.75 on the card. burn-flex took 2.28-2.62 ms for the larger MLP on 2026-11-29; why it takes longer now was not looked into.

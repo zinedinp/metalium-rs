@@ -85,6 +85,7 @@ pub use tt_kernels::profile_mode::{
 
 use crate::error::TtError;
 use crate::{server, TtDevice};
+use tt_kernels::trace::op_name;
 
 /// What the profile mode recorded on one card: see the module documentation.
 #[derive(Clone, Debug)]
@@ -148,13 +149,16 @@ impl Profile {
                 let card = self
                     .device
                     .replay_wall_us(id)
-                    .map_or("-".to_string(), |us| format!("{:.3}", us / 1e3));
-                let drain = self.device.traces.get(&id).map_or("-".to_string(), |t| {
-                    let mut v: Vec<f64> = t.replay_records.iter().map(|r| r.drain_us).collect();
-                    v.sort_by(f64::total_cmp);
-                    v.get(v.len() / 2)
-                        .map_or("-".to_string(), |us| format!("{:.3}", us / 1e3))
-                });
+                    .map_or_else(|| "-".to_string(), |us| format!("{:.3}", us / 1e3));
+                let drain = self.device.traces.get(&id).map_or_else(
+                    || "-".to_string(),
+                    |t| {
+                        let mut v: Vec<f64> = t.replay_records.iter().map(|r| r.drain_us).collect();
+                        v.sort_by(f64::total_cmp);
+                        v.get(v.len() / 2)
+                            .map_or_else(|| "-".to_string(), |us| format!("{:.3}", us / 1e3))
+                    },
+                );
                 let _ = writeln!(
                     out,
                     "| {} | {} | {:.3} | {:.3} | {:.3} | {:.3} | {card} | {drain} |",
@@ -219,43 +223,23 @@ impl Profile {
         std::fs::write(dir.join("channels.tsv"), self.device.channels_tsv(&name))?;
         std::fs::write(dir.join("tails.tsv"), self.device.tails_tsv(&name))?;
         std::fs::write(dir.join("replays.tsv"), self.device.replays_tsv(&name))?;
-        if self
-            .device
-            .traces
-            .values()
-            .any(|t| t.entries.iter().any(|e| !e.is_empty()))
-        {
+        if self.device.has_entries() {
             std::fs::write(dir.join("entries.tsv"), self.device.entries_tsv(&name))?;
         }
-        if self
-            .device
-            .traces
-            .values()
-            .any(|t| t.pipes.iter().any(|p| !p.is_empty()))
-        {
+        if self.device.has_batches() {
             std::fs::write(dir.join("pipeline.tsv"), self.device.pipeline_tsv(&name))?;
             std::fs::write(dir.join("nc.tsv"), self.device.nc_tsv(&name))?;
         }
-        if self
-            .device
-            .traces
-            .values()
-            .any(|t| t.counters.iter().any(|c| c.pairs > 0))
-        {
+        if self.device.has_counters() {
             std::fs::write(dir.join("counters.tsv"), self.device.counters_tsv(&name))?;
         }
-        if self
-            .device
-            .traces
-            .values()
-            .any(|t| t.releases.iter().any(|r| !r.is_empty()))
-        {
+        if self.device.has_releases() {
             std::fs::write(dir.join("release.tsv"), self.device.release_tsv(&name))?;
         }
         if self.device.has_waits() {
             std::fs::write(dir.join("waits.tsv"), self.device.waits_tsv(&name))?;
         }
-        if self.device.traces.values().any(|t| !t.raw.units.is_empty()) {
+        if self.device.has_stamps() {
             std::fs::write(dir.join("stamps.tsv"), self.device.raw_tsv(&name))?;
         }
         std::fs::write(dir.join("trace.json"), self.device.chrome_trace(&name))
@@ -360,7 +344,7 @@ pub(crate) fn session_text<T: tt_device::Transport>(s: &tt_kernels::session::Ses
 /// (`ProfileOptions::totals`), `TT_PROFILE_ENTRIES=1` to have it time every list entry by kind
 /// (`ProfileOptions::entries`; ~94 cycles an entry, so ops bound by entries run slower),
 /// `TT_PROFILE_COUNTERS=<set>` for the tile counters RISCV NC reads at
-/// each op (`CounterTable::named`: `compute`, `pack`, `unpack` or `noc`), at the default detail
+/// each op (`CounterSet`: `compute`, `pack`, `unpack` or `noc`), at the default detail
 /// (B's stamps as without them, NC's entry log added) or the pipeline one, `TT_PROFILE_FROM=<op>`
 /// for the op each trace's windows start at (an index in `ops.tsv`, or a label or section:
 /// `ProfileOptions::from`).
@@ -444,22 +428,9 @@ pub(crate) fn current_section() -> &'static str {
     if !sections_on() {
         return "";
     }
-    *CURRENT.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// `name`, kept for the process's life: what labels a job, an op's record or a stamp window is
-/// `'static`, so that carrying one costs an op nothing. Each name is kept once, and a model has a
-/// few.
-pub(crate) fn intern(name: String) -> &'static str {
-    static NAMES: std::sync::Mutex<BTreeMap<String, &'static str>> =
-        std::sync::Mutex::new(BTreeMap::new());
-    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&n) = names.get(&name) {
-        return n;
-    }
-    let n: &'static str = Box::leak(name.clone().into_boxed_str());
-    names.insert(name, n);
-    n
+    *CURRENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Make `name` the section of the ops `B` queues from here on, in order with them: under
@@ -467,7 +438,11 @@ pub(crate) fn intern(name: String) -> &'static str {
 /// `TtBackend`, set it here; on any other backend, nothing (no burn-tt records to name).
 fn publish<B: burn_backend::Backend>(device: &B::Device, name: &'static str) {
     use std::any::{Any, TypeId};
-    let set = move || *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = name;
+    let set = move || {
+        *CURRENT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = name;
+    };
     let Some(device) = (device as &dyn Any).downcast_ref::<TtDevice>() else {
         return;
     };
@@ -511,7 +486,7 @@ where
     let opened = OPEN.with(|o| {
         let mut o = o.borrow_mut();
         o.push(name);
-        intern(o.join("."))
+        op_name(&o.join("."))
     });
     publish::<B>(device, opened);
     let device = device.clone();
@@ -523,7 +498,7 @@ where
                 if o.is_empty() {
                     ""
                 } else {
-                    intern(o.join("."))
+                    op_name(&o.join("."))
                 }
             });
             publish::<B>(&device, outer);
@@ -548,7 +523,7 @@ where
     if !sections_on() {
         return Section { close: None };
     }
-    let name = intern(tt_kernels::profile_mode::layers::name(kind, here, of));
+    let name = op_name(&tt_kernels::profile_mode::layers::name(kind, here, of));
     section::<B>(device, name)
 }
 

@@ -126,7 +126,7 @@ pub const ROW_STAT_APPLY_TILES: usize = 8;
 
 /// Whether rows of `[rows, cols]` take [`tensor::row_statistic_apply`] (with
 /// [`row_stat_apply`] on): one tile row (a decode step's heads, `rows <= 32`) of 2 to
-/// `32 ROW_STAT_APPLY_TILES` columns. A decode row of a packed width takes `tensor::rms_divide`
+/// `32 ROW_STAT_APPLY_TILES` columns. A decode row of a packed width takes `tensor::RmsDivide`
 /// first.
 ///
 /// [`tensor::row_statistic_apply`]: crate::tensor::row_statistic_apply
@@ -169,7 +169,7 @@ pub const WEIGHT_LAYOUT_PREFETCH_CAP: u32 = 1;
 pub(super) fn prefetch_cap(large_pieces: bool) -> Option<u32> {
     crate::config::mover_caps()
         .prefetch
-        .or(large_pieces.then_some(WEIGHT_LAYOUT_PREFETCH_CAP))
+        .or_else(|| large_pieces.then_some(WEIGHT_LAYOUT_PREFETCH_CAP))
 }
 
 /// The longest piece of a stored trace cut into pieces (`Session::place_pieces`): 8 MiB, so a

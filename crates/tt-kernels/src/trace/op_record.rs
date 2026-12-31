@@ -1,6 +1,24 @@
 //! What a capture keeps of each op, and what a trace is made of.
 
+use std::collections::BTreeSet;
+use std::sync::{Mutex, PoisonError};
+
 use tensix_isa::dm;
+
+/// `name`, kept for the process's life: what labels a job, an [`OpRecord`] or a stamp window is
+/// `'static`, so that carrying it costs an op nothing. Most are their code's constants; one read
+/// back from a file, made of others' (`crate::barriers::prune`) or made of an op's shape has none.
+/// Each name is kept once, so what is kept grows with the distinct names, not with the ops.
+pub fn op_name(name: &str) -> &'static str {
+    static NAMES: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+    let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(&kept) = names.get(name) {
+        return kept;
+    }
+    let kept: &'static str = Box::leak(name.into());
+    names.insert(kept);
+    kept
+}
 
 /// What one captured op was: the graph a later pass can optimize over.
 #[derive(Clone, Debug)]

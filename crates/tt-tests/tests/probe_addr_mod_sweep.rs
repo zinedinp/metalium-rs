@@ -91,9 +91,9 @@ fn fp32_format() -> DebugFormat {
 
 fn operands(na: u32, nb: u32) -> matmul::Operands {
     matmul::Operands {
-        a_addr: STAGE_A,
+        a_addr: tt_kernels::l1::address(STAGE_A),
         na,
-        b_addr: STAGE_B,
+        b_addr: tt_kernels::l1::address(STAGE_B),
         nb,
         out: TF32_CODE,
     }
@@ -107,18 +107,21 @@ fn loaded_program(
     body: impl FnOnce(Banks<Loaded, Loaded>, &mut Vec<Instruction>),
 ) -> Pair {
     let mut up = matmul::unpack_prelude(operands(na, nb));
-    let unpack = encode::UnpacrRegular::ZERO.multi_context_mode(1);
+    let unpack = encode::UnpacrRegular::ZERO
+        .multi_context_mode(1)
+        .checked()
+        .unwrap();
     up.push(set_adc_x(Unpacker::SrcA, 0, na - 1));
-    let (i, banks) = Banks::after_reset().unpack_a(unpack).unwrap();
+    let (i, banks) = Banks::after_reset().unpack_a(unpack);
     up.push(i);
     up.push(set_adc_x(Unpacker::SrcB, 0, nb - 1));
-    let (i, banks) = banks.unpack_b(unpack).unwrap();
+    let (i, banks) = banks.unpack_b(unpack);
     up.push(i);
-    up.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    up.push(backend::wait_for_unpacker1(Before::EVERYTHING).unwrap());
+    up.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    up.push(backend::wait_for_unpacker1(Before::EVERYTHING));
     let mut math = matmul::math_prelude();
     body(banks, &mut math);
-    math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+    math.push(backend::wait_for_matrix(Before::EVERYTHING));
     (up, math)
 }
 
@@ -183,8 +186,10 @@ fn emit(
                 .src_row(src)
                 .dst_row(dst)
                 .addr_mod(0)
-                .move8_rows(eight);
-            let (i, next) = banks.mova2d(base).unwrap();
+                .move8_rows(eight)
+                .checked()
+                .unwrap();
+            let (i, next) = banks.mova2d(base);
             p.push(Instruction::new(i.word() | bits, i.def()));
             next
         }
@@ -211,9 +216,9 @@ fn program(na: u32, nb: u32, probe: Probe) -> Pair {
             banks = emit(banks, math, probe.mover, second, 0);
         }
         // Hand both banks back, as step111 does.
-        let (i, banks) = banks.release_a().unwrap();
+        let (i, banks) = banks.release_a();
         math.push(i);
-        let (i, _) = banks.release_b().unwrap();
+        let (i, _) = banks.release_b();
         math.push(i);
     })
 }
@@ -610,7 +615,7 @@ fn simulator_checks_the_diagnostics_host_side() {
             assert_eq!(label(row, &src), "-", "row {r} without an advance");
         }
         // The decoder names a mis-ordered image as such.
-        let mut swapped = dst.clone();
+        let mut swapped = dst;
         swapped.swap(0, 1);
         assert_eq!(label(&swapped[0], &src), "s1");
     });

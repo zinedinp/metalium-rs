@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use crate::server::{self, BufferId};
+use crate::server::{self, BufferName, MatmulArg};
+use crate::storage::StorageFormat;
 use crate::TtDevice;
 
 /// A device buffer, read transposed or not.
@@ -17,19 +18,27 @@ pub(crate) struct DramRef {
     pub(crate) generation: u64,
 }
 
+/// As a product reads it: where it lies.
+impl From<&DramRef> for MatmulArg<BufferName> {
+    fn from(of: &DramRef) -> Self {
+        Self {
+            id: of.buffer.id,
+            transposed: of.transposed,
+        }
+    }
+}
+
 /// A row-major `[rows, cols]` matrix of stored device elements, freed when the last
 /// tensor using it goes.
 #[derive(Debug)]
 pub(crate) struct Buffer {
-    pub(crate) id: BufferId,
+    pub(crate) id: BufferName,
     pub(crate) device: TtDevice,
     pub(crate) rows: usize,
     pub(crate) cols: usize,
-    /// For a view: the buffer whose slots it reads. Held, never read: the
-    /// parent's slots are freed only once every view of them has gone.
-    #[allow(dead_code)]
+    /// For a view: the buffer whose slots it reads, freed only once every view of them has gone.
     pub(crate) parent: Option<Arc<Buffer>>,
-    pub(crate) storage: crate::storage::StorageFormat,
+    pub(crate) storage: StorageFormat,
     /// This buffer as a plain matrix of its transpose, for a matmul that reads it
     /// transposed as `B` ([`DramRef::plain_for_matmul`]).
     pub(crate) plain: std::sync::Mutex<PlainTranspose>,
@@ -46,6 +55,29 @@ pub(crate) struct PlainTranspose {
 }
 
 impl Buffer {
+    /// The engine's F32 buffer `id` of `dims`, with this its owner.
+    pub(crate) fn owned(device: TtDevice, id: BufferName, dims: [usize; 2]) -> Arc<Self> {
+        Self::stored(device, id, dims, StorageFormat::F32)
+    }
+
+    /// [`Buffer::owned`], of a buffer stored as `storage`.
+    pub(crate) fn stored(
+        device: TtDevice,
+        id: BufferName,
+        [rows, cols]: [usize; 2],
+        storage: StorageFormat,
+    ) -> Arc<Self> {
+        Arc::new(Buffer {
+            id,
+            device,
+            rows,
+            cols,
+            parent: None,
+            storage,
+            plain: Default::default(),
+        })
+    }
+
     /// The buffer whose slots this one reads: itself, or its parent's root for a view.
     pub(crate) fn root(&self) -> &Buffer {
         let mut b = self;
@@ -57,6 +89,15 @@ impl Buffer {
 }
 
 impl DramRef {
+    /// Drop the plain transpose kept beside the buffer ([`DramRef::plain_for_matmul`]).
+    pub(super) fn forget_plain(&self) {
+        *self
+            .buffer
+            .plain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = PlainTranspose::default();
+    }
+
     /// A handle over `buffer` (`transposed` as it is read) that names `generation` of its
     /// contents: the handle it was made from's ([`DramRef::generation`]).
     pub(crate) fn of(buffer: Arc<Buffer>, transposed: bool, generation: u64) -> Self {
@@ -78,14 +119,15 @@ impl DramRef {
         let root = self.buffer.root();
         if let Some(base) = server::donated_since(root.id) {
             let now = server::write_generation(root.id);
-            if self.generation.max(base) < now {
-                panic!(
-                    "burn-tt: a read of buffer {} ([{}, {}]) after this capture wrote it in place: \
-                     a state tensor (a cache) read after its own write, or a view of it taken \
-                     before the write. Read the tensor the write returned.",
-                    root.id, root.rows, root.cols
-                );
-            }
+            assert!(
+                self.generation.max(base) >= now,
+                "burn-tt: a read of buffer {} ([{}, {}]) after this capture wrote it in place: \
+                 a state tensor (a cache) read after its own write, or a view of it taken \
+                 before the write. Read the tensor the write returned.",
+                root.id,
+                root.rows,
+                root.cols
+            );
         }
         self
     }
@@ -97,11 +139,13 @@ impl DramRef {
     /// write the parameters), as `TtTensor::derived` decides.
     pub(crate) fn plain_for_matmul(&self, transpose: impl FnOnce() -> DramRef) -> DramRef {
         let b = &self.buffer;
-        if !self.transposed || b.parent.is_some() || b.storage != crate::storage::StorageFormat::F32
-        {
+        if !self.transposed || b.parent.is_some() || b.storage != StorageFormat::F32 {
             return self.clone();
         }
-        let mut plain = b.plain.lock().unwrap_or_else(|p| p.into_inner());
+        let mut plain = b
+            .plain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if server::is_written_in_place(b.id) || crate::trace::capturing_training(b.device) {
             *plain = PlainTranspose::default();
             return self.clone();

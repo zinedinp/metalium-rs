@@ -1,6 +1,7 @@
 //! B copies selected raw datums using checked resident indices; no arithmetic.
 
-use tensix_isa::dm::{op, TILE_DATA, TILE_SLOT};
+use tensix_isa::dm::{words, TILE_SLOT};
+use tensix_isa::l1::SLOT_DATA;
 
 use crate::tensor::{DramTensor, Elem, Job, Placement, Result, Step, TensorError, TransferBatch};
 
@@ -59,60 +60,71 @@ pub(crate) fn jobs(
         layout.addr(zero),
     );
     let transfer = |range: tensix_isa::dram::DramRange, at, read| {
-        [
-            if read { op::READ } else { op::WRITE },
-            range.channel().index() as u32,
-            0,
-            range.offset() as u32,
-            at as u32,
-            range.len() as u32,
-            0,
-            0,
-        ]
+        words::Move {
+            op: if read {
+                words::MoveOp::Read
+            } else {
+                words::MoveOp::Write
+            },
+            channel: u32::from(range.channel().index()),
+            port: 0,
+            offset: range.offset32(),
+            l1: at,
+            len: range.len32(),
+        }
+        .encode()
     };
     let mut batches = Vec::new();
     for tile in 0..cols.div_ceil(32) {
         let mut read = vec![transfer(indices.tile(0, 0), idx, true)];
         if tile == 0 {
             let half = bytes == 2;
-            read.push([
-                if half { op::FILL_HALFWORDS } else { op::FILL },
-                0,
-                1 | (1 << 8),
-                zero as u32,
-                0,
-                0,
-                0,
-                0,
-            ]);
-            read.push([
-                if half {
-                    op::COPY_HALFWORDS
-                } else {
-                    op::COPY_WORDS
-                },
-                (zero + TILE_DATA + u64::from(bytes)) as u32,
-                (dst + TILE_DATA) as u32,
-                1024,
-                0,
-                bytes,
-                0,
-                0,
-            ]);
+            read.push(
+                words::Fill {
+                    op: if half {
+                        words::FillOp::Halfwords
+                    } else {
+                        words::FillOp::Words
+                    },
+                    value: 0,
+                    valid: 1 | (1 << 8),
+                    dst: zero,
+                }
+                .encode(),
+            );
+            read.push(
+                words::L1Copy {
+                    op: if half {
+                        words::CopyOp::Halfwords
+                    } else {
+                        words::CopyOp::Words
+                    },
+                    src: zero + SLOT_DATA + bytes,
+                    dst: dst + SLOT_DATA,
+                    count: 1024,
+                    src_stride: 0,
+                    dst_stride: bytes,
+                    reps: 0,
+                    steps: words::RepSteps::NONE,
+                }
+                .encode(),
+            );
         } else {
             read.push(transfer(output.slot(0), dst, true));
         }
         read.push(transfer(input.slot(tile), src, true));
-        read.push([
-            op::INDEX_PICK,
-            idx as u32,
-            src as u32,
-            dst as u32,
-            cols as u32,
-            (tile * 32) as u32,
-            rows as u32,
-            bytes,
-        ]);
+        read.push(
+            words::Pick {
+                indices: idx,
+                source: src,
+                output: dst,
+                bound: cols as u32,
+                first: (tile * 32) as u32,
+                rows: rows as u32,
+                shape: words::PickShape::new(bytes),
+            }
+            .encode(),
+        );
         batches.push(TransferBatch {
             read,
             write: vec![transfer(output.slot(0), dst, false)],

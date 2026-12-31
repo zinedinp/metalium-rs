@@ -23,7 +23,7 @@ pub(crate) use buffer::{Buffer, DramRef};
 #[cfg(feature = "fusion")]
 pub use handle::TtHandle;
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(feature = "distributed")]
 use crate::error::TtError;
@@ -69,6 +69,8 @@ pub(crate) struct Cell {
     /// so a parameter reshaped on every forward pass (a bias) is uploaded
     /// once, by whichever of them meets the device first.
     dram: Arc<OnceLock<DramRef>>,
+    /// Whether it was made in a step that was only noted (`server::note`): its device copy is a name there.
+    noted: bool,
     /// For a view of another tensor's device buffer that is not a plain
     /// copy of it (`views`): where each element lies. The device copy is
     /// then made from it, on the card where it can be, when an op needs the
@@ -79,11 +81,39 @@ pub(crate) struct Cell {
     /// Tensors made from this one and kept ([`TtTensor::derived`]): a
     /// convolution's weights relaid for its product, made once per parameter
     /// rather than once per forward pass.
-    derived: std::sync::Mutex<Vec<(String, TtTensor)>>,
+    derived: Mutex<Vec<(DerivedKey, TtTensor)>>,
     /// A host-only mixture-of-experts matrix to be dealt by expert when it is uploaded
     /// (`crate::tp::place_experts`): `(dim, experts)`. Its first upload then sends each card its
     /// own half ([`server::store_experts`]), packed if it is stored in a block format.
     deal: OnceLock<(usize, usize)>,
+}
+
+impl Cell {
+    /// A tensor with neither copy yet.
+    fn new(shape: Shape, dtype: DType) -> Self {
+        Cell {
+            host: OnceLock::new(),
+            dram: Arc::new(OnceLock::new()),
+            noted: server::note::noting(),
+            strided: None,
+            shape,
+            dtype,
+            derived: Default::default(),
+            deal: OnceLock::new(),
+        }
+    }
+}
+
+/// What a tensor kept beside its source is of it ([`TtTensor::derived`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DerivedKey {
+    /// Its broadcast to `shape`, stored as `strides` lay it out.
+    LaidOut {
+        shape: Vec<usize>,
+        strides: Vec<[usize; 2]>,
+    },
+    /// A convolution's weights as the `[rows, cols]` its product over NHWC patches reads.
+    NhwcWeights([usize; 2]),
 }
 
 impl TtTensor {
@@ -96,12 +126,7 @@ impl TtTensor {
         TtTensor {
             cell: Arc::new(Cell {
                 host,
-                dram: Arc::new(OnceLock::new()),
-                strided: None,
-                shape,
-                dtype,
-                derived: Default::default(),
-                deal: OnceLock::new(),
+                ..Cell::new(shape, dtype)
             }),
             device,
         }
@@ -119,13 +144,8 @@ impl TtTensor {
         let _ = cell.set(dram);
         TtTensor {
             cell: Arc::new(Cell {
-                host: OnceLock::new(),
                 dram: Arc::new(cell),
-                strided: None,
-                shape,
-                dtype,
-                derived: Default::default(),
-                deal: OnceLock::new(),
+                ..Cell::new(shape, dtype)
             }),
             device,
         }
@@ -141,13 +161,8 @@ impl TtTensor {
         crate::report::made(true);
         TtTensor {
             cell: Arc::new(Cell {
-                host: OnceLock::new(),
-                dram: Arc::new(OnceLock::new()),
                 strided: Some(v),
-                shape,
-                dtype,
-                derived: Default::default(),
-                deal: OnceLock::new(),
+                ..Cell::new(shape, dtype)
             }),
             device,
         }
@@ -161,15 +176,7 @@ impl TtTensor {
     pub(crate) fn pending(shape: Shape, dtype: DType, device: TtDevice) -> Self {
         crate::report::made(true);
         TtTensor {
-            cell: Arc::new(Cell {
-                host: OnceLock::new(),
-                dram: Arc::new(OnceLock::new()),
-                strided: None,
-                shape,
-                dtype,
-                derived: Default::default(),
-                deal: OnceLock::new(),
-            }),
+            cell: Arc::new(Cell::new(shape, dtype)),
             device,
         }
     }
@@ -200,6 +207,34 @@ impl TtTensor {
             .map_err(|_| TtError::Device("a pending tensor was fulfilled twice".into()))
     }
 
+    /// The device copy, if there is one already: a view is not made one.
+    pub(crate) fn on_card(&self) -> Option<&DramRef> {
+        self.cell.dram.get()
+    }
+
+    /// Whether the two are clones of one tensor.
+    pub(crate) fn is_same_as(&self, other: &TtTensor) -> bool {
+        Arc::ptr_eq(&self.cell, &other.cell)
+    }
+
+    /// Whether the two are of one shape and dtype.
+    pub(crate) fn is_like(&self, other: &TtTensor) -> bool {
+        self.cell.shape == other.cell.shape && self.cell.dtype == other.cell.dtype
+    }
+
+    /// Drop what was derived from this tensor and kept beside it ([`TtTensor::derived`]).
+    pub(crate) fn forget_derived(&self) {
+        let mut kept = self
+            .cell
+            .derived
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.clear();
+        if let Some(d) = self.cell.dram.get() {
+            d.forget_plain();
+        }
+    }
+
     /// The tensor `make` derives from this one, made once and kept beside it
     /// under `key` (which names what `make` does): a parameter's relayout,
     /// reused by every forward pass. Not kept -- made each time -- while the
@@ -209,7 +244,7 @@ impl TtTensor {
     /// replays: what was derived could be stale), and not for a host tensor.
     pub(crate) fn derived(
         &self,
-        key: String,
+        key: DerivedKey,
         make: impl FnOnce(&TtTensor) -> TtTensor,
     ) -> TtTensor {
         let id = match (self.cell.dram.get(), &self.cell.strided) {
@@ -229,12 +264,16 @@ impl TtTensor {
             self.cell
                 .derived
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
             return make(self);
         }
         {
-            let kept = self.cell.derived.lock().unwrap_or_else(|p| p.into_inner());
+            let kept = self
+                .cell
+                .derived
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some((_, t)) = kept.iter().find(|(k, _)| *k == key) {
                 return t.clone();
             }
@@ -254,7 +293,7 @@ impl TtTensor {
         self.cell
             .derived
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((key, t.clone()));
         KEPT_DERIVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         t
@@ -353,11 +392,8 @@ impl TtTensor {
             cell: Arc::new(Cell {
                 host: h,
                 dram: self.cell.dram.clone(),
-                strided: None,
-                shape,
-                dtype: self.cell.dtype,
-                derived: Default::default(),
-                deal: OnceLock::new(),
+                noted: self.cell.noted,
+                ..Cell::new(shape, self.cell.dtype)
             }),
             device: self.device,
         }

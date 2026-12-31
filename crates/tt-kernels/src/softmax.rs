@@ -20,9 +20,10 @@
 //! so its blocks begin a new packet (`session::linking::execution_groups` joins only alternating halves):
 //! B starts it only once NC has written the last pass's output, which pass 2 and 3 read back.
 
-use tensix_isa::backend::{self, Before, ConfigWords};
-use tensix_isa::dm::{record, TILE_DATA, TILE_SLOT};
+use tensix_isa::backend::{self, Before, ConfigWords, Gpr};
+use tensix_isa::dm::TILE_SLOT;
 use tensix_isa::isa::Instruction;
+use tensix_isa::l1::SLOT_DATA;
 use tensix_isa::sync::{self, Semaphore, Unit};
 
 use crate::code::{Code, Loop, LoopedRoles, Programs};
@@ -31,6 +32,7 @@ use crate::datapath::{
     pack_tile_from_dst_gpr, state_id, thread_config, tile_base_units, tile_unpack_config,
     unpack_datums_to_dst_gpr, unpack_tile_to_dst, TILE_DATUMS,
 };
+use crate::job::{read_run, write_run};
 use crate::l1::{PlanError, Requirements};
 use crate::memo::{KeptPrograms, Scalar};
 use crate::runtime::SemaphoreInit;
@@ -119,12 +121,12 @@ pub struct Semaphores {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
     pub kq: usize,
-    pub x: [u64; 2],
-    pub mask: [u64; 2],
-    pub out: [u64; 2],
-    pub acc: u64,
-    pub max: u64,
-    pub sum: u64,
+    pub x: [u32; 2],
+    pub mask: [u32; 2],
+    pub out: [u32; 2],
+    pub acc: u32,
+    pub max: u32,
+    pub sum: u32,
     pub sems: Semaphores,
     pub init: Vec<SemaphoreInit>,
 }
@@ -188,11 +190,11 @@ fn shape_error(what: impl std::fmt::Display) -> TensorError {
 /// GPRs the roles keep their addresses in, as `sfpu::kernel`'s looped roles do (clear of
 /// `datapath::SCRATCH_GPR`, the matmul's 24..28, `local_movement`'s 12..16 and the guard's
 /// 61..64).
-const X_GPR: u32 = 32;
-const MASK_GPR: u32 = 33;
-const UNPACK_STRIDE_GPR: u32 = 36;
-const OUT_GPR: u32 = 37;
-const PACK_STRIDE_GPR: u32 = 39;
+const X_GPR: Gpr = Gpr::R32;
+const MASK_GPR: Gpr = Gpr::R33;
+const UNPACK_STRIDE_GPR: Gpr = Gpr::R36;
+const OUT_GPR: Gpr = Gpr::R37;
+const PACK_STRIDE_GPR: Gpr = Gpr::R39;
 
 /// The role programs of one chunk: `pass` over `tiles` tiles staged in half `h`; `first` the
 /// pass's first chunk (no accumulator to carry in), `last` its last (the statistic folded and
@@ -210,8 +212,7 @@ pub fn roles(
     let s = l.sems;
     let stride = tile_base_units(TILE_SLOT);
     let back = |units: u32| units - stride;
-    let set =
-        |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(backend::set_gpr(gpr, v).unwrap());
+    let set = |p: &mut Vec<Instruction>, gpr: Gpr, v: u32| p.extend(backend::set_gpr(gpr, v));
     let repeat = |loops: &mut Vec<Loop>, start: usize, end: usize, count: usize| {
         if count > 1 {
             loops.push(Loop {
@@ -224,7 +225,7 @@ pub fn roles(
 
     // What each kernel unpacks once, first: the statistics the pass reads, and the accumulator
     // a later chunk continues from.
-    let mut once: Vec<(u64, u32)> = match pass {
+    let mut once: Vec<(u32, u32)> = match pass {
         Pass::Max => vec![],
         Pass::Sum | Pass::SumOut => vec![(l.max, MAX_ROW)],
         Pass::Out => vec![(l.max, MAX_ROW), (l.sum, SUM_ROW)],
@@ -259,7 +260,7 @@ pub fn roles(
     }
     unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
     repeat(&mut unpack_loops, block, unpack.len(), tiles);
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
 
     let mut m = vec![state_id()];
     let mut math_loops = Vec::new();
@@ -320,7 +321,7 @@ pub fn roles(
         set(
             &mut pack,
             OUT_GPR,
-            back(pack_dest_units(l.out[h] + TILE_DATA)),
+            back(pack_dest_units(l.out[h] + SLOT_DATA)),
         );
         let block = pack.len();
         pack.extend(sync::take(s.computed, Before::PACKER));
@@ -339,10 +340,10 @@ pub fn roles(
             (true, Statistic::Sum) => l.sum,
         };
         pack.extend(sync::take(s.computed, Before::PACKER));
-        pack.extend(pack_tile_from_dst(to + TILE_DATA, OUT_ROW));
+        pack.extend(pack_tile_from_dst(to + SLOT_DATA, OUT_ROW));
         pack.extend(sync::post_after(Unit::Packer, s.free));
     }
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
 
     let code = [unpack, m, pack];
     let loops = [unpack_loops, math_loops, pack_loops];
@@ -429,21 +430,8 @@ pub fn softmax_rows(
     let l = layout_for(ct)?;
     let out = DramTensor::alloc_elem(alloc, x.rows, x.cols, Elem::F32)?;
     let (xr, mr, or) = (x.tensor_ref(), mask.tensor_ref(), out.tensor_ref());
-    let read = |first: usize, count: usize, at: u64, t: &tensix_isa::dm::record::TensorRef| {
-        [
-            [
-                record::READ_RUN,
-                first as u32,
-                count as u32,
-                at as u32,
-                0,
-                ct as u32,
-                0,
-                0,
-            ],
-            t.encode()[0],
-            t.encode()[1],
-        ]
+    let read = |first: usize, count: usize, at: u32, t: &tensix_isa::dm::record::TensorRef| {
+        read_run(t, first..first + count, ct, at)
     };
     let chunks = ct.div_ceil(l.kq);
     let mut jobs = Vec::with_capacity(rt);
@@ -467,20 +455,7 @@ pub fn softmax_rows(
                     _ => gather.extend(read(i * ct + j0, n, l.x[h], &or)),
                 }
                 let scatter = if pass.writes_tiles() {
-                    vec![
-                        [
-                            record::WRITE_RUN,
-                            (i * ct + j0) as u32,
-                            n as u32,
-                            l.out[h] as u32,
-                            0,
-                            0,
-                            0,
-                            0,
-                        ],
-                        or.encode()[0],
-                        or.encode()[1],
-                    ]
+                    write_run(l.out[h], &or, i * ct + j0..i * ct + j0 + n).to_vec()
                 } else {
                     Vec::new()
                 };

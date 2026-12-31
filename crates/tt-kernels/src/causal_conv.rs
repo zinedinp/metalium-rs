@@ -22,15 +22,19 @@
 //! is a run of tiles down one tile column, its length chosen so the units are evenly loaded, and
 //! the first run of each column takes its previous rows from the state.
 use std::sync::Arc;
+use tensix_isa::constant;
+use tensix_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
+use tensix_isa::dm::words;
 use tensix_isa::{
-    backend::{self, set_gpr, Before, ConfigWords},
+    backend::{self, set_gpr, Before, ConfigWord, ConfigWords, Gpr},
     cfg::generated::{thcon, unpack1},
-    dm::{record, TILE_DATA, TILE_SLOT},
-    isa::{generated::encode, Instruction},
+    dm::{record, TILE_SLOT},
+    isa::{generated::typed, Bits, Instruction},
     sync::{self, Unit},
 };
 
+use crate::job::slot;
 use crate::{
     code::{Code, Loop, Programs},
     datapath::{
@@ -38,11 +42,12 @@ use crate::{
         pack_tile_from_dst_gpr, set_adc_x_unpack, state_id, thread_config, tile_base_units,
         unpack_config, unpack_instruction, DST_BASE,
     },
+    emit,
     l1::Requirements,
     memo::{KeptPrograms, Scalar},
     sfpu::{
         kernel::{SfpuSemaphores, A_ROW, OUT_ROW, SPILL_ROW},
-        ops::{code2, kind_sfpu},
+        ops::{code_for, kind_sfpu, Broadcast},
         Format, LReg, LoopPolicy, Program,
     },
     tensor::{
@@ -56,7 +61,7 @@ pub const MAX_KERNEL: usize = 4;
 pub const MAX_PAST: usize = 32;
 /// Datums from one tile slot's data to the next's: the flat descriptor's `XDim`, so channel 0's
 /// `Z` names a slot.
-pub const SLOT_DATUMS: u32 = (TILE_SLOT / 4) as u32;
+pub const SLOT_DATUMS: u32 = SLOT_BYTES / 4;
 const _: () = assert!(SLOT_DATUMS as u64 * 4 == TILE_SLOT);
 /// Where the taps lie in `Dst`, row-broadcast as `sfpu::kernel::Operands::RowBroadcast` lays a
 /// row: tap `j`'s columns `0..16` in rows `TAP_ROW + 8 j + 0..4`, `16..32` in `+ 4..8`. Above
@@ -68,10 +73,10 @@ pub const MAX_RUN: usize = 128;
 
 /// GPRs: the unpacker's tile pair base and its step, the packer's output and its step (as
 /// `sfpu::kernel`'s looped roles number them).
-const BASE_GPR: u32 = 32;
-const UNPACK_STRIDE_GPR: u32 = 36;
-const OUT_GPR: u32 = 37;
-const PACK_STRIDE_GPR: u32 = 39;
+const BASE_GPR: Gpr = Gpr::R32;
+const UNPACK_STRIDE_GPR: Gpr = Gpr::R36;
+const OUT_GPR: Gpr = Gpr::R37;
+const PACK_STRIDE_GPR: Gpr = Gpr::R39;
 
 /// What follows the sum, each the composition's own op on it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,7 +97,11 @@ impl Epilogue {
             Epilogue::Silu => (kind_sfpu::SILU, 0.0),
             Epilogue::Residual(scale) => (kind_sfpu::DIV_SCALAR, scale),
         };
-        Some(code2(kind, [scalar, 0.0]).expect("a unary kind").1)
+        Some(
+            code_for(kind, [scalar, 0.0], Broadcast::None)
+                .expect("a unary kind")
+                .1,
+        )
     }
 }
 
@@ -286,15 +295,16 @@ fn tap_runs(kernel: usize) -> Vec<Run> {
     out
 }
 
-/// `SETADC` of one unpacker-0 counter: `channel`, `xyzw` 0..4 for X, Y, Z, W.
-fn set_adc(channel: u32, xyzw: u32, value: u32) -> Instruction {
-    encode::Setadc::ZERO
-        .u0(1)
-        .channel(channel)
-        .xyzw(xyzw)
-        .new_value(value)
-        .encode()
-        .unwrap()
+/// `SETADC` of one unpacker-0 counter of `channel`: `xyzw` is 0 to 3 for X, Y, Z, W.
+fn set_adc(channel: Bits<1>, xyzw: Bits<2>, value: u32) -> Instruction {
+    typed::Setadc {
+        u0: Bits::ONE,
+        channel,
+        xyzw,
+        new_value: Bits::new(value).expect("a counter takes eighteen bits"),
+        ..typed::Setadc::ZERO
+    }
+    .encode()
 }
 
 /// One run's four words: the datums, the `Dst` row, the slot, the unpack. Back to back with the
@@ -302,8 +312,8 @@ fn set_adc(channel: u32, xyzw: u32, value: u32) -> Instruction {
 fn run_words(r: Run) -> [Instruction; 4] {
     [
         set_adc_x_unpack(r.first, r.first + r.count - 1),
-        set_adc(1, 1, r.dst_row),
-        set_adc(0, 2, r.z),
+        set_adc(Bits::ONE, Bits::ONE, r.dst_row),
+        set_adc(Bits::ZERO, Bits::of::<2>(), r.z),
         unpack_instruction(),
     ]
 }
@@ -314,11 +324,11 @@ pub struct Layout {
     /// Tiles a job computes, at most.
     pub run: usize,
     /// The taps' tile.
-    pub taps_at: u64,
+    pub taps_at: u32,
     /// The previous tile row's tile (or the state's), then the run's `run` input tiles.
-    pub window_at: u64,
+    pub window_at: u32,
     /// The packer's output slots.
-    pub out_at: u64,
+    pub out_at: u32,
     pub sems: SfpuSemaphores,
     pub init: Vec<crate::runtime::SemaphoreInit>,
 }
@@ -420,7 +430,7 @@ pub fn roles(
     let s = layout.sems;
     let stride = tile_base_units(TILE_SLOT);
     let past = g.past();
-    let set = |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(set_gpr(gpr, v).unwrap());
+    let set = |p: &mut Vec<Instruction>, gpr: Gpr, v: u32| p.extend(set_gpr(gpr, v));
 
     // T0: the flat descriptor a slot wide, `Dst` rows 64 bytes apart for channel 1's `Y`; the
     // taps once; then a tile at a time, the pair's base a slot on.
@@ -428,19 +438,12 @@ pub fn roles(
     unpack.extend(clear_unpacker0_adcs());
     let mut words = ConfigWords::new();
     unpack_config(&mut words, flat_descriptor(SLOT_DATUMS), layout.taps_at);
-    words
-        .set(unpack1::UNP0_ADDR_CTRL_XY_REG_1_Ystride, 64)
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG5_Dest_cntx0_address, DST_BASE)
-        .unwrap();
+    emit::built(words.set_all(&[
+        (unpack1::UNP0_ADDR_CTRL_XY_REG_1_Ystride, 64),
+        (thcon::THCON_SEC0_REG5_Dest_cntx0_address, DST_BASE),
+    ]));
     unpack.extend(config_program(&words));
-    unpack.push(
-        backend::stallwait(
-            backend::block::UNPACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
-    );
+    unpack.push(backend::wait_for_config(Before::UNPACKER));
     unpack.extend(clear_unpacker0_adcs());
     set(&mut unpack, UNPACK_STRIDE_GPR, stride);
     set(
@@ -456,19 +459,14 @@ pub fn roles(
         p.extend(sync::take(s.free, Before::UNPACKER));
         // The pair's base a slot on, once the unpacks from the last have read it
         // (`datapath::unpack_datums_to_dst_gpr`'s sequence).
-        p.push(backend::wait_for_unpacker0(Before::CONFIG).unwrap());
-        p.push(encode::adddmareg(BASE_GPR, UNPACK_STRIDE_GPR, BASE_GPR).unwrap());
+        p.push(backend::wait_for_unpacker0(Before::CONFIG));
+        p.push(backend::add_gprs(BASE_GPR, UNPACK_STRIDE_GPR, BASE_GPR));
         p.push(gpr_settled());
-        p.push(
-            backend::write_word(BASE_GPR, thcon::THCON_SEC0_REG3_Base_address.addr32()).unwrap(),
-        );
-        p.push(
-            backend::stallwait(
-                backend::block::UNPACKER | backend::block::CONFIG,
-                backend::cond::CONFIG_BUSY,
-            )
-            .unwrap(),
-        );
+        p.push(backend::write_word(
+            BASE_GPR,
+            constant!(ConfigWord::of(thcon::THCON_SEC0_REG3_Base_address)),
+        ));
+        p.push(backend::wait_for_config(Before::UNPACKER));
         for j in 0..g.kernel {
             for r in runs(g.shift(j), past, carried, 64 * j as u32) {
                 p.extend(run_words(r));
@@ -494,7 +492,7 @@ pub fn roles(
         });
     }
     // Other programs reuse this thread's counters: retire the last unpack and leave them zero.
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     unpack.extend(clear_unpacker0_adcs());
 
     // T1: a tile's sums and epilogue, repeated.
@@ -521,7 +519,7 @@ pub fn roles(
     set(
         &mut pack,
         OUT_GPR,
-        pack_dest_units(layout.out_at + TILE_DATA) - stride,
+        pack_dest_units(layout.out_at + SLOT_DATA) - stride,
     );
     let pack_block = pack.len() as u32;
     pack.extend(sync::take(s.computed, Before::PACKER));
@@ -536,7 +534,7 @@ pub fn roles(
         len: pack.len() as u32 - pack_block,
         count: tiles as u32,
     };
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
 
     let code = [unpack, m, pack];
     let loops = [unpack_loops, math_loops, vec![pack_loop]];
@@ -549,9 +547,9 @@ pub fn roles(
 /// What decides a run's programs ([`roles`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct RunKey {
-    taps_at: u64,
-    window_at: u64,
-    out_at: u64,
+    taps_at: u32,
+    window_at: u32,
+    out_at: u32,
     sems: SfpuSemaphores,
     kernel: usize,
     dilation: usize,
@@ -605,20 +603,28 @@ pub fn pieces(rt: usize, ct: usize, units: usize, max_run: usize) -> usize {
         .unwrap_or(1)
 }
 
-/// The op's work for `units` units: `y` (`[t, c]`) from `x` (`[t, c]`, or the column window
-/// `x_cols` of a wider `x`) after `state` (`[past, c]`) with `taps` (`[k, c]`) at `dilation`, then
-/// `epilogue`.
-#[allow(clippy::too_many_arguments)]
-pub fn build(
-    alloc: &mut DramAlloc,
-    x: &DramTensor,
-    x_cols: Option<Cols>,
-    state: &DramTensor,
-    taps: &DramTensor,
-    dilation: usize,
-    epilogue: Epilogue,
-    units: usize,
-) -> Result<Work> {
+/// A causal convolution: `y` (`[t, c]`) from `x` (`[t, c]`, or the column window `x_cols` of a wider
+/// `x`) after `state` (`[past, c]`) with `taps` (`[k, c]`) at `dilation`, then `epilogue`.
+#[derive(Clone, Copy)]
+pub struct Conv<'a> {
+    pub x: &'a DramTensor,
+    pub x_cols: Option<Cols>,
+    pub state: &'a DramTensor,
+    pub taps: &'a DramTensor,
+    pub dilation: usize,
+    pub epilogue: Epilogue,
+}
+
+/// The op's work for `units` units.
+pub fn build(alloc: &mut DramAlloc, conv: &Conv<'_>, units: usize) -> Result<Work> {
+    let &Conv {
+        x,
+        x_cols,
+        state,
+        taps,
+        dilation,
+        epilogue,
+    } = conv;
     let (x0, cols) = Cols::of(x_cols, x)?;
     let g = geometry(x, cols, state, taps, dilation)?;
     let rt = g.t.div_ceil(32);
@@ -648,22 +654,25 @@ pub fn build(
                 .entry((len, carried))
                 .or_insert_with(|| run_programs(&layout, &g, epilogue, len, carried))
                 .clone();
-            let read = |first: usize, count: usize, at: u64, flags: u32, r: [[u32; 8]; 2]| {
-                let (grid_ct, grid_rt) = match flags & record::READ_RUN_COLUMN_MAJOR {
-                    0 => (ct, 0),
-                    _ => (xct, rt),
+            let read = |first: usize,
+                        count: usize,
+                        at: u32,
+                        flags: record::ReadRunFlags,
+                        r: [[u32; 8]; 2]| {
+                let (grid_ct, grid_rt) = match flags.contains(record::ReadRunFlags::COLUMN_MAJOR) {
+                    false => (ct, 0),
+                    true => (xct, rt),
                 };
                 [
-                    [
-                        record::READ_RUN,
-                        first as u32,
-                        count as u32,
-                        at as u32,
+                    record::ReadRun {
+                        first: first as u32,
+                        count: count as u32,
+                        at,
                         flags,
-                        grid_ct as u32,
-                        grid_rt as u32,
-                        0,
-                    ],
+                        ct: grid_ct as u32,
+                        rt: grid_rt as u32,
+                    }
+                    .encode(),
                     r[0],
                     r[1],
                 ]
@@ -671,14 +680,26 @@ pub fn build(
             // Down the column: tile `n` of the run is `((first + n) % rt,
             // (first + n) / rt)`.
             let mut gather = Vec::new();
-            gather.extend(read(j, 1, layout.taps_at, 0, rw));
+            gather.extend(read(
+                j,
+                1,
+                layout.taps_at,
+                record::ReadRunFlags::empty(),
+                rw,
+            ));
             if carried {
-                gather.extend(read(j, 1, layout.window_at, 0, rs));
+                gather.extend(read(
+                    j,
+                    1,
+                    layout.window_at,
+                    record::ReadRunFlags::empty(),
+                    rs,
+                ));
                 gather.extend(read(
                     (x0 + j) * rt,
                     len,
-                    layout.window_at + TILE_SLOT,
-                    record::READ_RUN_COLUMN_MAJOR,
+                    layout.window_at + SLOT_BYTES,
+                    record::ReadRunFlags::COLUMN_MAJOR,
                     rx,
                 ));
             } else {
@@ -686,22 +707,21 @@ pub fn build(
                     (x0 + j) * rt + a - 1,
                     len + 1,
                     layout.window_at,
-                    record::READ_RUN_COLUMN_MAJOR,
+                    record::ReadRunFlags::COLUMN_MAJOR,
                     rx,
                 ));
             }
             let mut scatter = Vec::new();
             for n in 0..len {
-                scatter.push([
-                    record::WRITE_RUN,
-                    ((a + n) * ct + j) as u32,
-                    1,
-                    (layout.out_at + n as u64 * TILE_SLOT) as u32,
-                    0,
-                    0,
-                    0,
-                    0,
-                ]);
+                scatter.push(
+                    record::WriteRun {
+                        first: ((a + n) * ct + j) as u32,
+                        count: 1,
+                        at: slot(layout.out_at, n),
+                        ct: 0,
+                    }
+                    .encode(),
+                );
                 scatter.extend(ro);
             }
             jobs.push(vec![
@@ -769,7 +789,6 @@ pub fn build_carry(
     index: &DramTensor,
     units: usize,
 ) -> Result<Work> {
-    use tensix_isa::dm::{index_pick_flags, op};
     let (x0, c) = Cols::of(x_cols, x)?;
     for (what, t) in [("input", x), ("state", state)] {
         t.expect(&format!("a convolution carry's {what}"), Elem::F32)?;
@@ -810,8 +829,8 @@ pub fn build_carry(
         .map_err(|e| TensorError::Shape(e.to_string()))?;
     let (idx, staged) = (layout.addr(idx), layout.addr(staged));
     // The mover does not check `SELECT_ROWS`'s slots against the data arena: this does.
-    if !tensix_isa::l1::DATA.contains(idx, TILE_SLOT)
-        || !tensix_isa::l1::DATA.contains(staged, 4 * CARRY_TILES as u64 * TILE_SLOT)
+    if !tensix_isa::l1::DATA.contains(idx.into(), TILE_SLOT)
+        || !tensix_isa::l1::DATA.contains(staged.into(), 4 * CARRY_TILES as u64 * TILE_SLOT)
     {
         return Err(TensorError::Shape(
             "the carry's slots are outside the data arena".into(),
@@ -820,65 +839,67 @@ pub fn build_carry(
     let out = DramTensor::alloc_elem(alloc, past, c, Elem::F32)?;
     out.set_pad(Pad::Undefined);
     // Row `q` of the index slot, read as a `[1, n]` tile's row 0.
-    let row = |q: usize| idx + ((q / 16 * 512 + q % 16 * 16) * 4) as u64;
+    let row = |q: usize| idx + ((q / 16 * 512 + q % 16 * 16) * 4) as u32;
     let (rx, rs) = (x.tensor_ref().encode(), state.tensor_ref().encode());
     let index_tile = index.tile(0, 0);
     let batch = |b: usize, g: usize| {
         let j0 = g * width;
         let w = width.min(ct - j0);
         // This batch's `x` tiles, then the state's, the other half of the staging every batch.
-        let xs = staged + (b % 2 * 2 * CARRY_TILES) as u64 * TILE_SLOT;
-        let ss = xs + CARRY_TILES as u64 * TILE_SLOT;
-        let mut read = vec![[
-            op::READ,
-            index_tile.channel().index() as u32,
-            0,
-            index_tile.offset() as u32,
-            idx as u32,
-            index_tile.len() as u32,
-            0,
-            0,
-        ]];
+        let xs = slot(staged, b % 2 * 2 * CARRY_TILES);
+        let ss = slot(xs, CARRY_TILES);
+        let mut read = vec![words::Move {
+            op: words::MoveOp::Read,
+            channel: u32::from(index_tile.channel().index()),
+            port: 0,
+            offset: index_tile.offset32(),
+            l1: idx,
+            len: index_tile.len32(),
+        }
+        .encode()];
         for (at, bound, first, to, r) in [
             (row(past), x.rows, x0 + j0, xs, rx),
             (row(past + 1), past, j0, ss, rs),
         ] {
-            read.push([
-                record::SELECT_ROWS,
-                at as u32,
-                past as u32,
-                bound as u32,
-                first as u32,
-                w as u32,
-                to as u32,
-                0,
-            ]);
+            read.push(
+                record::SelectRows {
+                    idx_at: at,
+                    count: past as u32,
+                    bound: bound as u32,
+                    j0: first as u32,
+                    cols: w as u32,
+                    stage_at: to,
+                    word: record::SelectRowsWord::default(),
+                }
+                .encode(),
+            );
             read.extend(r);
         }
         let write = (0..w)
             .map(|k| {
-                let (xk, sk) = (xs + k as u64 * TILE_SLOT, ss + k as u64 * TILE_SLOT);
-                read.push([
-                    op::INDEX_PICK,
-                    idx as u32,
-                    sk as u32,
-                    xk as u32,
-                    64,
-                    0,
-                    past as u32,
-                    index_pick_flags(4, 32, 1),
-                ]);
+                let (xk, sk) = (slot(xs, k), slot(ss, k));
+                read.push(
+                    words::Pick {
+                        indices: idx,
+                        source: sk,
+                        output: xk,
+                        bound: 64,
+                        first: 0,
+                        rows: past as u32,
+                        shape: words::PickShape::new(4).with_columns(32).with_tiles(1),
+                    }
+                    .encode(),
+                );
                 let to = out.tile(0, j0 + k);
-                [
-                    op::WRITE,
-                    to.channel().index() as u32,
-                    k as u32 % tensix_isa::dram::PORTS as u32,
-                    (to.offset() + TILE_DATA) as u32,
-                    (xk + TILE_DATA) as u32,
-                    4096,
-                    0,
-                    0,
-                ]
+                words::Move {
+                    op: words::MoveOp::Write,
+                    channel: u32::from(to.channel().index()),
+                    port: k as u32 % u32::from(tensix_isa::dram::PORTS),
+                    offset: to.offset32() + SLOT_DATA,
+                    l1: xk + SLOT_DATA,
+                    len: 4096,
+                }
+                .encode()
             })
             .collect::<Vec<_>>();
         crate::tensor::TransferBatch { read, write }
@@ -941,7 +962,15 @@ mod tests {
         let x = DramTensor::alloc_elem(&mut alloc, 1000, 70, Elem::F32).unwrap();
         let state = DramTensor::alloc_elem(&mut alloc, 9, 70, Elem::F32).unwrap();
         let taps = DramTensor::alloc_elem(&mut alloc, 4, 70, Elem::F32).unwrap();
-        let work = build(&mut alloc, &x, None, &state, &taps, 3, Epilogue::Silu, 8).unwrap();
+        let conv = Conv {
+            x: &x,
+            x_cols: None,
+            state: &state,
+            taps: &taps,
+            dilation: 3,
+            epilogue: Epilogue::Silu,
+        };
+        let work = build(&mut alloc, &conv, 8).unwrap();
         let (rt, ct) = (32, 3);
         let mut written = vec![0; rt * ct];
         for job in &work.jobs {
@@ -960,7 +989,12 @@ mod tests {
             }
         }
         assert!(written.iter().all(|&n| n == 1));
-        assert!(build(&mut alloc, &x, None, &taps, &taps, 3, Epilogue::None, 8).is_err());
+        let short = Conv {
+            state: &taps,
+            epilogue: Epilogue::None,
+            ..conv
+        };
+        assert!(build(&mut alloc, &short, 8).is_err());
     }
 
     /// The carry's index tile: the picks `c + 32` for a row from `x`, `c` for one from the state,
@@ -999,8 +1033,8 @@ mod tests {
                 for w in &b.write {
                     let k = (0..256)
                         .find(|&k| {
-                            work.out.tile(0, k).offset() as u32 + TILE_DATA as u32 == w[3]
-                                && work.out.tile(0, k).channel().index() as u32 == w[1]
+                            work.out.tile(0, k).offset32() + SLOT_DATA == w[3]
+                                && u32::from(work.out.tile(0, k).channel().index()) == w[1]
                         })
                         .expect("an output tile");
                     written[k] += 1;

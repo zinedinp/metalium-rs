@@ -16,6 +16,7 @@ use tensix_isa::matrix::Banks;
 use tensix_isa::numerics::mvmul_reference;
 use tensix_isa::sync::{self, Semaphore, Unit};
 use tensix_isa::tile::L1Format;
+use tt_kernels::l1::address;
 use tt_tests::datapath::{self, config_program, pack_config, set_adc_x, Unpacker, OUT, STAGE};
 use tt_tests::harness::{self, Roles, Run, SemaphoreInit};
 use tt_tests::matmul::{self, stage_operand, Fidelity, ROW, SRC_A_ROW, SRC_B_ROW, TF32_CODE};
@@ -75,9 +76,9 @@ enum Handoff {
 /// alongside it to hand `Src` banks back.
 fn roles(na: u32, nb: u32, rounds: usize, handoff: Handoff) -> [Vec<Instruction>; 3] {
     let mut unpack = matmul::unpack_prelude(matmul::Operands {
-        a_addr: STAGE_A,
+        a_addr: address(STAGE_A),
         na,
-        b_addr: STAGE_B,
+        b_addr: address(STAGE_B),
         nb,
         out: TF32_CODE,
     });
@@ -86,23 +87,25 @@ fn roles(na: u32, nb: u32, rounds: usize, handoff: Handoff) -> [Vec<Instruction>
     // One typestate threads through both programs, so the lockstep rule --
     // every bank handed over is handed back before it is written again -- is
     // checked across the split exactly as it is within one program.
-    let base = encode::UnpacrRegular::ZERO.multi_context_mode(1);
+    let base = encode::UnpacrRegular::ZERO
+        .multi_context_mode(1)
+        .checked()
+        .unwrap();
     let mut banks = Banks::after_reset();
     for _ in 0..rounds {
         unpack.push(set_adc_x(Unpacker::SrcA, 0, na - 1));
-        let (i, loaded_a) = banks.unpack_a(base).unwrap();
+        let (i, loaded_a) = banks.unpack_a(base);
         unpack.push(i);
         unpack.push(set_adc_x(Unpacker::SrcB, 0, nb - 1));
-        let (i, loaded) = loaded_a.unpack_b(base).unwrap();
+        let (i, loaded) = loaded_a.unpack_b(base);
         unpack.push(i);
-        let (i, empty) = loaded
-            .mvmul_release_both(encode::Mvmul::ZERO.dst_row(0))
-            .unwrap();
+        let (i, empty) =
+            loaded.mvmul_release_both(encode::Mvmul::ZERO.dst_row(0).checked().unwrap());
         math.push(i);
         banks = empty;
     }
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    unpack.push(backend::wait_for_unpacker1(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    unpack.push(backend::wait_for_unpacker1(Before::EVERYTHING));
 
     let mut pack = Vec::new();
     let mut words = ConfigWords::new();
@@ -114,11 +117,11 @@ fn roles(na: u32, nb: u32, rounds: usize, handoff: Handoff) -> [Vec<Instruction>
             pack.extend(sync::take(DST_READY, Before::PACKER));
         }
         Handoff::Unsynchronised => {
-            math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+            math.push(backend::wait_for_matrix(Before::EVERYTHING));
         }
     }
     pack.extend(datapath::pack_rows(8));
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     [unpack, math, pack]
 }
 
@@ -324,8 +327,17 @@ fn run_tile_at(a: &Tile, b: &Tile, in_fmt: L1Format, out_fmt: u32, fidelity: Fid
     // A matmul alone on the tile: its two semaphores, as a plan of nothing
     // else assigns them, and the setup that initialises them.
     let (sems, init) = matmul::MatmulSemaphores::alone();
-    let [unpack, math, pack] =
-        matmul::tile_roles(&[(A_AT, B_AT)], sems, in_fmt, out_fmt, fidelity, OUT);
+    // It reads the process's settings, which the first to ask makes under a lock.
+    let [unpack, math, pack] = tt_ttsim::outside_fork(|| {
+        matmul::tile_roles(
+            &[(address(A_AT), address(B_AT))],
+            sems,
+            in_fmt,
+            out_fmt,
+            fidelity,
+            address(OUT),
+        )
+    });
     let path = std::env::temp_dir().join(format!(
         "tttile-{}-{:?}.bin",
         std::process::id(),
@@ -507,11 +519,12 @@ fn device_matmul_at(
             dev,
             harness::tensix_tile(),
             &tt_tests::firmware::ROLES,
-            a,
-            b,
-            [m, k, n],
-            route,
-            fidelity,
+            matmul::HostProduct {
+                a,
+                b,
+                mkn: [m, k, n],
+                how: (route, fidelity).into(),
+            },
             harness::BUDGET,
         )
         .unwrap_or_else(|e| panic!("{e}"));
@@ -653,7 +666,8 @@ fn hifi4_is_exact_across_k_where_lo_is_not() {
 fn a_matmul_larger_than_one_run_is_chunked() {
     let [m, k, n] = [64, 784, 128];
     let route = matmul::SrcRoute::Tf32FromFp32;
-    let shape = matmul::plan([m, k, n], route, Fidelity::HiFi4).unwrap();
+    // Its cache's lock, held while another test forks, would be held for ever in that test's child.
+    let shape = tt_ttsim::outside_fork(|| matmul::plan([m, k, n], route, Fidelity::HiFi4)).unwrap();
     let whole = [m.div_ceil(32), k.div_ceil(32), n.div_ceil(32)];
     assert_ne!(shape.tiles, whole, "the gate must need more than one run");
     let mut rng = Lcg(0xc4c4);
@@ -666,11 +680,12 @@ fn a_matmul_larger_than_one_run_is_chunked() {
             dev,
             harness::tensix_tile(),
             &tt_tests::firmware::ROLES,
-            &a,
-            &b,
-            [m, k, n],
-            route,
-            Fidelity::HiFi4,
+            matmul::HostProduct {
+                a: &a,
+                b: &b,
+                mkn: [m, k, n],
+                how: (route, Fidelity::HiFi4).into(),
+            },
             harness::BUDGET,
         )
         .unwrap_or_else(|e| panic!("{e}"));

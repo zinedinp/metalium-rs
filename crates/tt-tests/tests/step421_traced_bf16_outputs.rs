@@ -35,7 +35,7 @@ fn bits_of(t: Tensor<TtBackend, 2>) -> Vec<u32> {
 fn payload_bits(o: &[OutputPayload]) -> Vec<u32> {
     match &o[0] {
         OutputPayload::F32(v) => v.iter().map(|x| x.to_bits()).collect(),
-        other => panic!("output as {other:?}"),
+        other @ OutputPayload::Bits(_) => panic!("output as {other:?}"),
     }
 }
 
@@ -60,7 +60,7 @@ fn bf16_outputs_capture_replay_and_are_their_ops_results() {
             Box<dyn Fn() -> Tensor<TtBackend, 2> + 'a>,
             Box<dyn Fn() -> Tensor<TtBackend, 2> + 'a>,
         );
-        let cases: Vec<Case> = vec![
+        let cases: Vec<Case<'_>> = vec![
             (
                 "exp BF16",
                 Box::new(|| xb.clone().exp()),

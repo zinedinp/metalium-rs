@@ -26,7 +26,7 @@ use tt_kernels::trace_snapshot::{self, SnapshotFile, Stored};
 pub use tt_kernels::trace_snapshot::{on_by_default, prune};
 
 use crate::mesh_group::{on_some, GroupPart, GroupTrace};
-use crate::server::{self, BufferId, EngineTrace, OutputKind};
+use crate::server::{self, BufferId, BufferName, EngineTrace, OutputKind};
 use crate::storage::StorageFormat;
 use crate::tensor::{Buffer, DramRef, TtTensor};
 use crate::{Numerics, TracedInference, TtDevice, TtError};
@@ -106,7 +106,10 @@ static WRITING: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 /// Wait for every snapshot being written: before a process that saved one exits, or it is lost.
 pub fn wait() {
     loop {
-        let next = WRITING.lock().unwrap_or_else(|p| p.into_inner()).pop();
+        let next = WRITING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop();
         match next {
             Some(t) => drop(t.join()),
             None => return,
@@ -303,7 +306,7 @@ impl Point {
             }?;
             for (&device, bound) in self.devices.iter().zip(bound) {
                 server::try_run(device, move |_, ids| {
-                    bound.iter().for_each(|&(id, engine)| ids.bind(id, engine))
+                    bound.iter().for_each(|&(id, engine)| ids.bind(id, engine));
                 })?;
             }
             let every = Arc::new(every);
@@ -368,7 +371,10 @@ impl Point {
         };
         let thread = std::thread::Builder::new().name("trace snapshot".into());
         if let Ok(t) = thread.spawn(write) {
-            WRITING.lock().unwrap_or_else(|p| p.into_inner()).push(t);
+            WRITING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(t);
         }
     }
 
@@ -409,9 +415,9 @@ impl Point {
             kept.iter().chain(of)
         };
         // Each caller's number as its engine's.
-        let mut engine: HashMap<(usize, BufferId), BufferId> = HashMap::new();
+        let mut engine: HashMap<(usize, BufferName), BufferId> = HashMap::new();
         for (c, &device) in self.devices.iter().enumerate() {
-            let ids: Vec<BufferId> = every().filter(|t| t.kept.card == c).map(|t| t.id).collect();
+            let ids: Vec<BufferName> = every().filter(|t| t.kept.card == c).map(|t| t.id).collect();
             let of = server::try_run(device, move |_, names| {
                 names.healthy()?;
                 (ids.iter().map(|&id| Ok((id, names.get(id)?))))
@@ -446,7 +452,7 @@ impl Point {
         for (c, card) in cards.iter().enumerate() {
             w.bytes(&card.state);
             w.all(&card.made, |w, (id, dims)| {
-                w.u64(*id);
+                id.write_to(w);
                 dims.iter().for_each(|&n| w.len(n));
                 w.len(
                     storage
@@ -463,7 +469,7 @@ impl Point {
         w.all(&kept, put);
         w.all(&of_traces, |w, (name, id, numerics, cards, parts)| {
             w.text(name);
-            w.u64(id.0);
+            id.write_to(w);
             w.flag(*numerics == Numerics::Performance);
             w.all(cards, |w, &c| w.len(c));
             w.all(parts, |w, (inputs, outputs)| {
@@ -490,7 +496,10 @@ impl Point {
 
 /// `devices`, as a line says them.
 fn on(devices: &[TtDevice]) -> String {
-    let names: Vec<String> = devices.iter().map(|d| d.to_string()).collect();
+    let names: Vec<String> = devices
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect();
     names.join(" and ")
 }
 
@@ -503,10 +512,10 @@ struct CardPart {
 }
 
 impl CardPart {
-    fn read(r: &mut Reader) -> Option<Self> {
+    fn read(r: &mut Reader<'_>) -> Option<Self> {
         Some(CardPart {
             state: r.bytes()?.to_vec(),
-            made: r.all(|r| Some((r.u64()?, [r.size()?, r.size()?], r.size()?)))?,
+            made: r.all(|r| Some((BufferId::read_from(r)?, [r.size()?, r.size()?], r.size()?)))?,
             bytes: r.size()?,
         })
     }
@@ -545,7 +554,7 @@ struct Kept {
 
 /// [`Kept`] while the engine's number of it is not known: by the caller's.
 struct Named {
-    id: BufferId,
+    id: BufferName,
     storage: usize,
     kept: Kept,
 }
@@ -568,7 +577,7 @@ impl Named {
             storage: storage.expect("every format is listed"),
             kept: Kept {
                 card,
-                engine: 0,
+                engine: BufferId::NONE,
                 transposed: d.transposed,
                 written: server::is_written_in_place(d.buffer.id),
                 dtype: t.dtype(),
@@ -581,7 +590,7 @@ impl Named {
 impl Kept {
     fn write(&self, engine: BufferId, w: &mut Writer) {
         w.len(self.card);
-        w.u64(engine);
+        engine.write_to(w);
         w.flag(self.transposed);
         w.flag(self.written);
         let dtype = DTYPES.iter().position(|&d| d == self.dtype);
@@ -589,10 +598,10 @@ impl Kept {
         w.all(&self.shape, |w, &n| w.len(n));
     }
 
-    fn read(r: &mut Reader) -> Option<Self> {
+    fn read(r: &mut Reader<'_>) -> Option<Self> {
         Some(Kept {
             card: r.size()?,
-            engine: r.u64()?,
+            engine: BufferId::read_from(r)?,
             transposed: r.flag()?,
             written: r.flag()?,
             dtype: *DTYPES.get(r.size()?)?,
@@ -627,10 +636,10 @@ struct KeptTrace {
 }
 
 impl KeptTrace {
-    fn read(r: &mut Reader) -> Option<Self> {
+    fn read(r: &mut Reader<'_>) -> Option<Self> {
         Some(KeptTrace {
             name: r.text()?.into(),
-            id: EngineTrace(r.u64()?),
+            id: EngineTrace::read_from(r)?,
             numerics: match r.flag()? {
                 true => Numerics::Performance,
                 false => Numerics::Reference,

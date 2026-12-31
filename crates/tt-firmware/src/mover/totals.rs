@@ -6,9 +6,10 @@ use super::op_kinds::{op_kind, KIND_USE};
 use super::stamps::{trace, trace_word, STAMPS, TRACE_BARRIERS};
 use super::{rd, wall_clock, wr, IS_NC, TXN};
 use crate::{GATHER_PROBE, M};
-use tt_firmware::{noc, publish, LocalCell};
 use tensix_isa::dm;
+use tensix_isa::dm::trace_mode::TraceFlags;
 use tensix_isa::noc::niu::Niu;
+use tt_firmware::{noc, publish, LocalCell};
 
 /// The clock NC's waits are timed from, in a profile image (`tensix_isa::dataflow::NC_WAITS`); 0
 /// otherwise, and on B.
@@ -234,7 +235,7 @@ pub(super) fn totals_begin() {
 #[inline(never)]
 pub(super) fn totals_row(head: &[u32; 8]) {
     use dm::b_totals as bt;
-    if trace_word() & dm::trace_mode::TOTALS == 0 || !barrier_meets_window(head) {
+    if !trace_word().contains(TraceFlags::TOTALS) || !barrier_meets_window(head) {
         return;
     }
     let arrived = wall_clock();

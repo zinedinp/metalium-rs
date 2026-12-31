@@ -1,5 +1,6 @@
 //! What products read, and when.
 
+use tensix_isa::dm::record::{GatherFlags, GatherWord};
 use tensix_isa::dm::{record, TILE_SLOT};
 use tensix_isa::dram::Dram;
 
@@ -39,21 +40,15 @@ fn matmul_records_expand_to_the_old_lists() {
         for (sa, ta, sb, tb) in cases {
             for units in [1, 3, 8] {
                 let [(mut a1, t1), (mut a2, t2)] = pair(&dram, &[sa, sb]);
-                let route = SrcRoute::Tf32FromFp32;
-                let f = Fidelity::HiFi4;
-                let got = super::matmul_dram(
-                    &mut a1,
-                    super::Product::new(
-                        super::Operand::new(&t1[0], ta),
-                        super::Operand::new(&t1[1], tb),
-                        (route, f),
-                    ),
-                    super::ProductJobs::on(units, PLAIN),
-                )
-                .unwrap()
-                .0;
-                let want = reference::matmul_dram(&mut a2, &t2[0], ta, &t2[1], tb, route, f, units)
-                    .unwrap();
+                let how = (SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
+                let [got, want] = [&t1, &t2].map(|t| {
+                    let [a, b] =
+                        [(&t[0], ta), (&t[1], tb)].map(|(t, tr)| super::Operand::new(t, tr));
+                    super::Product::new(a, b, how)
+                });
+                let on = super::ProductJobs::on(units, PLAIN);
+                let (got, _) = super::matmul_dram(&mut a1, got, on).unwrap();
+                let want = reference::matmul_dram(&mut a2, want, units).unwrap();
                 assert_eq!(got.out, want.out);
                 same_jobs(
                     &got.jobs,
@@ -221,7 +216,7 @@ fn a_packed_bf16_a_is_read_in_k_over_1024_tiles() {
     let units = 64;
     let route = SrcRoute::edges(TileFormat::BF16, TileFormat::FP32).unwrap();
     assert_eq!(route.packed_row_bytes(), 32);
-    assert_eq!(route.packed_row_slots().a, TILE_SLOT);
+    assert_eq!(route.packed_row_slots().a, tensix_isa::l1::SLOT_BYTES);
     let fp32 = super::packed_k_block(256, None, SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
     let bf16 = super::packed_k_block(256, None, route, Fidelity::HiFi4);
     assert_eq!(bf16.unwrap(), fp32.unwrap());
@@ -302,6 +297,55 @@ fn a_packed_bf16_a_is_read_in_k_over_1024_tiles() {
     }
 }
 
+/// A packed `A` beside a transposed `B` read a channel's run a request (`tensor::channel_runs`): the
+/// card takes the gather's record whatever the two formats, and reads `B`'s tiles whole.
+#[test]
+fn a_packed_a_is_gathered_beside_channel_runs_in_every_format() {
+    use crate::matmul::{Fidelity, SrcRoute};
+    use tensix_isa::format::TileFormat;
+    let (k, kt) = (2048, 64);
+    let (fp32, bf16) = (TileFormat::FP32, TileFormat::BF16);
+    for [fa, fb] in [[fp32, fp32], [fp32, bf16], [bf16, bf16]] {
+        let route = SrcRoute::edges(fa, fb).unwrap();
+        let [ea, eb] = [route.packed_a(), route.packed_b()].map(Elem::of_operand);
+        let mut alloc = DramAlloc::new(&Dram::FULL);
+        let a = DramTensor::alloc_elem(&mut alloc, 1, k, ea).unwrap();
+        let b = DramTensor::alloc_elem(&mut alloc, 3, k, eb).unwrap();
+        let packed = DramTensor::alloc(&mut alloc, k / 32, 32).unwrap();
+        let reads = super::Reads {
+            thin: false,
+            resident_a: true,
+            unpack_b: true,
+            packed_a: Some(&packed),
+            ..PLAIN
+        };
+        let (a, b) = (
+            super::Operand::new(&a, false),
+            super::Operand::new(&b, true),
+        );
+        let product = super::Product::new(a, b, (route, Fidelity::HiFi4));
+        let on = super::ProductJobs::on(1, reads);
+        let work = super::matmul_dram(&mut alloc, product, on).unwrap().0;
+        let (mut runs, mut bytes) = (0, 0);
+        for step in work.jobs.iter().flatten() {
+            let Step::List { entries, .. } = step else {
+                continue;
+            };
+            for gather in crate::job::records(entries).filter(|r| r[0][0] == record::GATHER) {
+                let marks = record::RefMarks::of(&gather[3]);
+                runs += usize::from(marks.contains(record::RefMarks::L1_BY_COLUMN));
+                let read = |e: [u32; 8]| {
+                    bytes += u64::from(e[5]);
+                    Ok(())
+                };
+                let taken = record::expand_reads(gather, |_| 0, read);
+                assert_eq!(taken, Ok(()), "{fa:?} @ {fb:?}");
+            }
+        }
+        assert_eq!((runs, bytes), (1, kt * fb.slot_bytes()), "{fa:?} @ {fb:?}");
+    }
+}
+
 /// A product of four rows streamed in blocks of one tile row: each unit's first job, and only it,
 /// has its first two chunks' `B` read ahead, each chunk's record split in two (`B`'s ahead, `A`'s in
 /// place) with the first waiting for both; between them the records read what they read whole.
@@ -370,8 +414,8 @@ fn a_units_first_block_reads_two_chunks_of_its_b_ahead() {
             let (whole, kept) = (&p[2 * c], &q[1 + 2 * c]);
             let g = whole.iter().position(|e| e[0] == record::GATHER).unwrap();
             let (mut b_only, mut a_only) = (whole[g], whole[g]);
-            b_only[1] |= record::GATHER_A_RESIDENT | record::GATHER_PREFETCH;
-            a_only[1] |= record::GATHER_B_RESIDENT;
+            crate::job::flag_gather(&mut b_only, GatherFlags::A_RESIDENT | GatherFlags::PREFETCH);
+            crate::job::flag_gather(&mut a_only, GatherFlags::B_RESIDENT);
             assert_eq!(early[5 * c], b_only, "job {j}, chunk {c}");
             assert_eq!(kept[g], a_only, "job {j}, chunk {c}");
             assert_eq!(early[5 * c + 1..5 * c + 5], whole[g + 1..g + 5]);
@@ -477,12 +521,13 @@ fn a_units_first_job_reads_its_b_ahead_where_the_ops_before_plan_below_it() {
         };
         assert_eq!(early.len(), 5, "the GATHER and its operands");
         assert_eq!(early[0][0], record::GATHER);
-        assert_ne!(early[0][1] & record::GATHER_PREFETCH, 0, "flagged");
+        let word = GatherWord::from_bits(early[0][1]);
+        assert!(word.contains(GatherFlags::PREFETCH), "flagged");
         assert_eq!(gather.last().unwrap()[..2], [op::WAIT, WAIT_PREFETCH]);
         assert!(gather.iter().all(|e| e[0] != record::GATHER));
         // `B`'s ring ends at the arena's end.
-        let [kt, cols] = [k as u64 / 32, early[0][7] as u64];
-        assert_eq!(early[0][3] as u64 + kt * cols * TILE_SLOT, data.end);
+        let [kt, cols] = [k as u64 / 32, u64::from(early[0][7])];
+        assert_eq!(u64::from(early[0][3]) + kt * cols * TILE_SLOT, data.end);
     }
     // Where an op before planned up into `B`'s ring, or is not known, or `B` is read
     // transposed by the mover: no unit reads ahead.
@@ -719,11 +764,12 @@ fn decode_products_jobs_rounds_and_bytes() {
                     continue;
                 };
                 counted.count(entries);
-                for e in entries.iter().filter(|e| e[0] == record::GATHER) {
-                    let kt = u64::from(record::gather_kt(e[1]));
-                    let [rows, cols] = [u64::from(e[5]), u64::from(e[7])];
+                for g in entries.iter().filter_map(record::Gather::of) {
+                    let word = g.word;
+                    let kt = u64::from(word.kt());
+                    let [rows, cols] = [u64::from(g.rows), u64::from(g.cols)];
                     // A thin last tile row reads through row `r` of face 1.
-                    let r = u64::from(e[1] >> record::GATHER_ROWS_SHIFT & 0x1f);
+                    let r = u64::from(word.rows());
                     let last = if r == 0 { TILE_SLOT } else { 1024 + 64 * r };
                     a_bytes += ((rows - 1) * TILE_SLOT + last) * kt;
                     a_whole += rows * TILE_SLOT * kt;

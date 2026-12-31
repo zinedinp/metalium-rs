@@ -45,12 +45,24 @@ fn main() {
     link("nc_probe", "link_nc.x", tensix_isa::dm::nc::MAILBOX_BASE);
     link("dm_nc", "link_nc.x", tensix_isa::dm::nc::MAILBOX_BASE);
     link("icache_b", "link_b.x", tensix_isa::mailbox::MAILBOX_BASE);
-    link("tag_search_b", "link_b.x", tensix_isa::mailbox::MAILBOX_BASE);
+    link(
+        "tag_search_b",
+        "link_b.x",
+        tensix_isa::mailbox::MAILBOX_BASE,
+    );
     link("noc_probe_b", "link_b.x", tensix_isa::mailbox::MAILBOX_BASE);
     link("read_loop_b", "link_b.x", tensix_isa::mailbox::MAILBOX_BASE);
     link("icache_nc", "link_nc.x", tensix_isa::dm::nc::MAILBOX_BASE);
-    link("icache_alias_b", "link_b.x", tensix_isa::mailbox::MAILBOX_BASE);
-    link("icache_alias_nc", "link_nc.x", tensix_isa::dm::nc::MAILBOX_BASE);
+    link(
+        "icache_alias_b",
+        "link_b.x",
+        tensix_isa::mailbox::MAILBOX_BASE,
+    );
+    link(
+        "icache_alias_nc",
+        "link_nc.x",
+        tensix_isa::dm::nc::MAILBOX_BASE,
+    );
     for (bin, script, t) in [
         ("icache_t0", "link.x", 0),
         ("icache_t1", "link_t1.x", 1),
@@ -70,7 +82,11 @@ fn main() {
     }
     // As above: only when the feature that builds it is on.
     if std::env::var_os("CARGO_FEATURE_PROFILE").is_some() {
-        link("counter_probe_b", "link_b.x", tensix_isa::mailbox::MAILBOX_BASE);
+        link(
+            "counter_probe_b",
+            "link_b.x",
+            tensix_isa::mailbox::MAILBOX_BASE,
+        );
         link("dm_b_probe", "link_b.x", tensix_isa::dm::MAILBOX_BASE);
     }
     for f in [

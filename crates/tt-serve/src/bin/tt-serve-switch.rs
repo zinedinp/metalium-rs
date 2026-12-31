@@ -1,6 +1,8 @@
 //! `tt-serve-switch`: several models behind one address, one of them on the cards at a time
 //! (`tt_serve::switch`).
 
+#![forbid(unsafe_code)]
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -37,7 +39,7 @@ OPTIONS:
   --help               this text
 ";
 
-fn run() -> Result<(), String> {
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (mut models, mut server, mut key, mut reset) = (None, None, None, None);
     let mut bind: SocketAddr = ([127, 0, 0, 1], 8000).into();
     let mut inner: SocketAddr = ([127, 0, 0, 1], 8010).into();
@@ -49,7 +51,9 @@ fn run() -> Result<(), String> {
             print!("{USAGE}");
             return Ok(());
         }
-        let v = args.next().ok_or(format!("{a} needs a value\n\n{USAGE}"))?;
+        let v = args
+            .next()
+            .ok_or_else(|| format!("{a} needs a value\n\n{USAGE}"))?;
         let bad = || format!("{a} {v}: not a value it takes\n\n{USAGE}");
         match a.as_str() {
             "--models" => models = Some(Config::models(v.as_ref())?),
@@ -61,17 +65,17 @@ fn run() -> Result<(), String> {
             "--reset" => reset = Some(v),
             "--log" => log = v.parse().map_err(|e| format!("--log {e}"))?,
             "--server" => server = Some(PathBuf::from(v)),
-            _ => return Err(format!("unknown argument {a}\n\n{USAGE}")),
+            _ => return Err(format!("unknown argument {a}\n\n{USAGE}").into()),
         }
     }
-    let models = models.ok_or(format!("--models is required\n\n{USAGE}"))?;
+    let models = models.ok_or_else(|| format!("--models is required\n\n{USAGE}"))?;
     let beside = || std::env::current_exe().map(|p| p.with_file_name("tt-serve"));
     let server = match server {
         Some(s) => s,
         None => beside().map_err(|e| format!("finding tt-serve: {e}"))?,
     };
     if !server.is_file() {
-        return Err(format!("{}: no such program", server.display()));
+        return Err(format!("{}: no such program", server.display()).into());
     }
     log::start(log);
     if key.is_none() && !bind.ip().is_loopback() {
@@ -90,7 +94,7 @@ fn run() -> Result<(), String> {
     if let Some(key) = key {
         routes = service::guarded(routes, key);
     }
-    serve(bind, routes, keeper, stop)
+    Ok(serve(bind, routes, keeper, stop)?)
 }
 
 fn main() {

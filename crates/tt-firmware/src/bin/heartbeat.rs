@@ -8,8 +8,8 @@
 #![no_std]
 #![no_main]
 
-use tt_firmware::{l1_write32, publish};
 use tensix_isa::mailbox;
+use tt_firmware::{l1_write32, publish};
 
 #[no_mangle]
 pub extern "Rust" fn firmware_main() -> ! {

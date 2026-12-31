@@ -4,10 +4,10 @@
 use super::link::tt_link;
 use super::requests::{drain, endpoint, issue, noc_copy, noc_issue};
 use super::{fail, phase, rd, trace, wr, Nic};
-use tt_firmware::publish;
 use tensix_isa::eth::mover::{event, queue};
 use tensix_isa::eth::{self, mover};
 use tensix_isa::noc::niu::{Command, Endpoint};
+use tt_firmware::publish;
 
 /// One transfer's words, from a host descriptor or a queue entry.
 pub(super) struct Transfer {

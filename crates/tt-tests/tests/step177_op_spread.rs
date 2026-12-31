@@ -12,6 +12,7 @@ use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, Spread, TileChoice};
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::harness::BUDGET;
@@ -69,7 +70,7 @@ fn bits(v: &[f32]) -> Vec<u32> {
 
 fn ew<T: tt_device::Transport>(
     s: &mut Session<T>,
-    kind: u32,
+    kind: SfpuOp,
     a: &DramTensor,
     b: Option<&DramTensor>,
 ) -> DramTensor {
@@ -192,7 +193,7 @@ fn every_spread_computes_the_hosts_bits_on_the_units_it_chose() {
                 }
                 // A share larger than any op's work: one unit for every op.
                 Spread::Work { share, .. } if share > 1 << 16 => {
-                    assert_eq!(used, 1, "{spread:?}: {lists:?}")
+                    assert_eq!(used, 1, "{spread:?}: {lists:?}");
                 }
                 Spread::Work { .. } => {}
             }

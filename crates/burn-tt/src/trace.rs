@@ -16,8 +16,10 @@
 //! The input and output are the capture's, kept alive by the trace; dropping
 //! the trace releases it on the device.
 
+pub(crate) mod capture;
 mod device;
 mod inference;
+pub(crate) mod passes;
 mod shared_state;
 mod training;
 
@@ -27,14 +29,16 @@ pub use device::{
     set_l1_region, set_profile_buffer, set_residency,
 };
 pub use inference::TracedInference;
-pub(crate) use inference::{kept_plan_name, shares_scratch};
-pub use shared_state::{SetFootprint, SharedStateTraces};
-pub use training::{StepTiming, TracedTrainingStep};
+pub use shared_state::{Copied, SetFootprint, SharedStateTraces};
+pub(crate) use training::listed;
+pub use training::{
+    tensors_read_by, StartedStep, StepKind, StepState, StepTiming, TracedTrainingStep,
+};
 
 use burn_backend::TensorMetadata;
 
 use crate::error::TtError;
-use crate::server::{self, BufferId, EngineTrace};
+use crate::server::{self, BufferName, EngineTrace};
 use crate::tensor::TtTensor;
 use crate::TtDevice;
 
@@ -43,8 +47,8 @@ use crate::TtDevice;
 pub struct Trace {
     device: TtDevice,
     id: EngineTrace,
-    input: BufferId,
-    output: BufferId,
+    input: BufferName,
+    output: BufferName,
     /// The output as stored, `[rows, cols]`.
     output_dims: [usize; 2],
     /// The capture's input and output, holding their buffers.
@@ -74,7 +78,7 @@ static TRAINING: std::sync::Mutex<Vec<TtDevice>> = std::sync::Mutex::new(Vec::ne
 pub(crate) fn capturing_training(device: TtDevice) -> bool {
     TRAINING
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .contains(&device)
 }
 
@@ -83,7 +87,7 @@ impl Capturing {
         if training {
             TRAINING
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(device);
         }
         Capturing {
@@ -94,10 +98,21 @@ impl Capturing {
     }
 }
 
+impl Capturing {
+    /// A training step that is noted, not captured: it does what its capture does, and there is no trace to end.
+    pub(crate) fn noting(device: TtDevice) -> Self {
+        let mut noting = Capturing::new(device, true);
+        noting.open = false;
+        noting
+    }
+}
+
 impl Drop for Capturing {
     fn drop(&mut self) {
         if self.training {
-            let mut c = TRAINING.lock().unwrap_or_else(|p| p.into_inner());
+            let mut c = TRAINING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(i) = c.iter().position(|&d| d == self.device) {
                 c.swap_remove(i);
             }
@@ -130,13 +145,7 @@ impl Trace {
         if !input.is_stored_f32() || input.storage_format() != crate::storage::StorageFormat::F32 {
             return Err(TtError::Device("a trace's input is an F32 tensor".into()));
         }
-        let d = input.to_dram();
-        if d.transposed || d.buffer.parent.is_some() {
-            return Err(TtError::Device(
-                "a trace's input must own its buffer: not a transposed or row view".into(),
-            ));
-        }
-        let input_id = d.buffer.id;
+        let input_id = capture::own_buffer(input, "a trace's input")?;
         // Each replay writes it.
         server::written_in_place(input_id);
         server::run(device, |e, _| e.begin_trace())?;
@@ -227,7 +236,7 @@ pub fn set_state_in_place(on: bool) {
 /// The buffers a capture owns as its state while its step runs ([`server::donate`]), given
 /// back when it is dropped, so an error or a panic inside the step cannot leave one donated.
 #[derive(Default)]
-pub(crate) struct Donation(Vec<server::BufferId>);
+pub(crate) struct Donation(Vec<server::BufferName>);
 
 impl Donation {
     /// `state`'s own buffers, where a capture writes its state in place ([`set_state_in_place`]).
@@ -241,7 +250,7 @@ impl Donation {
         donation
     }
 
-    fn give(&mut self, id: server::BufferId) {
+    fn give(&mut self, id: server::BufferName) {
         server::donate(id);
         self.0.push(id);
     }
@@ -286,14 +295,7 @@ pub fn overwrite(held: &TtTensor, with: &TtTensor) -> Result<(), TtError> {
         )));
     }
     with.ensure_resident();
-    let (to, from) = (held.to_dram(), with.to_dram());
-    if [to, from]
-        .iter()
-        .any(|d| d.transposed || d.buffer.parent.is_some())
-    {
-        return Err(TtError::Device(
-            "an overwritten tensor and its new values own their buffers: no view of another".into(),
-        ));
-    }
-    server::copy_into(held.device, from.buffer.id, to.buffer.id)
+    let to = capture::own_buffer(held, "an overwritten tensor")?;
+    let from = capture::own_buffer(with, "an overwritten tensor's new values")?;
+    server::copy_into(held.device, from, to)
 }

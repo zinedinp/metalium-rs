@@ -22,12 +22,13 @@
 //! coprocessor's own conversions stay available as measurement variants
 //! ([`Narrowing::Rounded`], [`Narrowing::RawPacker`], [`Widening::SrcRaw`]) so
 //! the probe can record what they do.
+use tensix_isa::dm::words;
+use tensix_isa::l1::{SLOT_BYTES, SLOT_DATA};
 use tensix_isa::{
     backend::{self, Before, ConfigWords},
     cfg::generated::{global, thcon},
-    dm::{op, TILE_DATA},
     dram::DramRange,
-    isa::Instruction,
+    isa::{generated::typed, Bits, Instruction},
     sync::{self, Unit},
 };
 use tt_device::Transport;
@@ -35,7 +36,7 @@ use tt_device::Transport;
 use crate::{
     bf16::Bf16Tensor,
     code::Programs,
-    datapath,
+    datapath, emit,
     matmul::{late_math, LateMath},
     memo::KeptPrograms,
     sfpu::{
@@ -50,6 +51,8 @@ use crate::{
 
 /// 1024 two-byte datums, a 16-byte header and 64-byte slot alignment.
 pub const TILE_SLOT: u64 = tensix_isa::dm::BF16_TILE_SLOT;
+/// [`TILE_SLOT`] as the length of a read.
+const SLOT: u32 = tensix_isa::format::TileFormat::BF16.l1_slot();
 
 /// The unpacker/packer code for FP16 (`L1Format::Fp16`, measured by
 /// `probe_src::survey_src_out_formats`).
@@ -340,38 +343,30 @@ fn roles(layout: &kernel::Layout, mode: Mode, late: LateMath) -> [Vec<Instructio
                 layout.a_at + chunk * 256,
                 FP16_CODE,
             );
-            words
-                .set(
+            emit::built(words.set_all(&[
+                (
                     tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled,
                     1,
-                )
-                .unwrap();
-            words
-                .set(
+                ),
+                (
                     tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Zero_Flag_disabled_src,
                     1,
-                )
-                .unwrap();
+                ),
+            ]));
             unpack.extend(datapath::config_program(&words));
             unpack.push(datapath::set_adc_x(datapath::Unpacker::SrcA, 0, 127));
-            let (i, banks) = empty
-                .unpack_a(
-                    tensix_isa::isa::generated::encode::UnpacrRegular::ZERO.multi_context_mode(1),
-                )
-                .unwrap();
+            let (i, banks) = empty.unpack_a(datapath::UNPACK);
             unpack.push(i);
             unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
             math.extend(sync::take(s.unpacked, Before::MATRIX));
-            let (i, banks) = banks
-                .mova2d(
-                    tensix_isa::isa::generated::encode::Mova2D::ZERO
-                        .move8_rows(1)
-                        .dst_row(chunk as u32 * 8),
-                )
-                .unwrap();
+            let (i, banks) = banks.mova2d(typed::Mova2D {
+                move8_rows: Bits::ONE,
+                dst_row: emit::dst_row(chunk * 8),
+                ..typed::Mova2D::ZERO
+            });
             math.push(i);
-            math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-            let (i, next) = banks.release_a().unwrap();
+            math.push(backend::wait_for_matrix(Before::EVERYTHING));
+            let (i, next) = banks.release_a();
             empty = next;
             math.push(i);
             math.extend(sync::post_after(
@@ -398,25 +393,21 @@ fn roles(layout: &kernel::Layout, mode: Mode, late: LateMath) -> [Vec<Instructio
     }
     let mut pack = vec![datapath::state_id()];
     pack.extend(sync::take(s.computed, Before::PACKER));
-    pack.push(backend::wait_for_packer(Before::CONFIG).unwrap());
+    pack.push(backend::wait_for_packer(Before::CONFIG));
     let mut words = ConfigWords::new();
-    datapath::pack_config(&mut words, layout.out_at + TILE_DATA);
+    datapath::pack_config(&mut words, layout.out_at + SLOT_DATA);
     if matches!(
         mode,
         Mode::Narrow(Narrowing::Rounded | Narrowing::RawPacker)
     ) {
-        words
-            .set(thcon::THCON_SEC0_REG1_Out_data_format, FP16_CODE)
-            .unwrap();
+        emit::built(words.set(thcon::THCON_SEC0_REG1_Out_data_format, FP16_CODE));
     }
-    words
-        .set(global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, 0)
-        .unwrap();
+    emit::built(words.set(global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, 0));
     pack.extend(datapath::config_program(&words));
     pack.extend(datapath::pack_rows(64));
     pack.extend(sync::post_after(Unit::Packer, s.free));
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     [unpack, math, pack]
 }
 
@@ -430,17 +421,18 @@ fn jobs(input: &Placement, output: &Placement, mode: Mode) -> Result<Vec<Job>> {
         keep.plain(roles(layout, mode, late))
     });
     let (a, out) = (layout.a_at, layout.out_at);
-    let halfwords = |src: u64, dst: u64, src_stride: u32, dst_stride: u32| {
-        [
-            op::COPY_HALFWORDS,
-            (src + TILE_DATA) as u32,
-            (dst + TILE_DATA) as u32,
-            1024,
+    let halfwords = |src: u32, dst: u32, src_stride: u32, dst_stride: u32| {
+        words::L1Copy {
+            op: words::CopyOp::Halfwords,
+            src: src + SLOT_DATA,
+            dst: dst + SLOT_DATA,
+            count: 1024,
             src_stride,
             dst_stride,
-            0,
-            0,
-        ]
+            reps: 0,
+            steps: words::RepSteps::NONE,
+        }
+        .encode()
     };
     Ok((0..input.tiles())
         .map(|t| {
@@ -448,34 +440,24 @@ fn jobs(input: &Placement, output: &Placement, mode: Mode) -> Result<Vec<Job>> {
                 // Stage one: raw words (a halfword in each datum's low half) to
                 // an F32 staging tensor, as any F32 kernel writes its result.
                 Mode::Narrow(Narrowing::Integer) => (
-                    vec![transfer(
-                        input.slot(t),
-                        true,
-                        a,
-                        tensix_isa::dm::TILE_SLOT as u32,
-                    )],
+                    vec![transfer(input.slot(t), true, a, SLOT_BYTES)],
                     vec![transfer(output.slot(t), false, out, 4096)],
                 ),
                 Mode::Narrow(_) => (
-                    vec![transfer(
-                        input.slot(t),
-                        true,
-                        a,
-                        tensix_isa::dm::TILE_SLOT as u32,
-                    )],
+                    vec![transfer(input.slot(t), true, a, SLOT_BYTES)],
                     vec![transfer(output.slot(t), false, out, 2048)],
                 ),
                 Mode::Widen(Widening::Integer) => (
                     // The slot is staged in the (still unused) output region
                     // and widened into the input tile.
                     vec![
-                        transfer(input.slot(t), true, out, TILE_SLOT as u32),
+                        transfer(input.slot(t), true, out, SLOT),
                         halfwords(out, a, 2, 4),
                     ],
                     vec![transfer(output.slot(t), false, out, 4096)],
                 ),
                 Mode::Widen(Widening::SrcRaw) => (
-                    vec![transfer(input.slot(t), true, a, TILE_SLOT as u32)],
+                    vec![transfer(input.slot(t), true, a, SLOT)],
                     vec![transfer(output.slot(t), false, out, 4096)],
                 ),
             };
@@ -513,17 +495,18 @@ fn compact_jobs(staged: &Placement, output: &Placement) -> Result<Vec<Job>> {
                 depth: 1,
                 batches: vec![TransferBatch {
                     read: vec![
-                        transfer(staged.slot(t), true, src, tensix_isa::dm::TILE_SLOT as u32),
-                        [
-                            op::COPY_HALFWORDS,
-                            (src + TILE_DATA) as u32,
-                            (dst + TILE_DATA) as u32,
-                            1024,
-                            4,
-                            2,
-                            0,
-                            0,
-                        ],
+                        transfer(staged.slot(t), true, src, SLOT_BYTES),
+                        words::L1Copy {
+                            op: words::CopyOp::Halfwords,
+                            src: src + SLOT_DATA,
+                            dst: dst + SLOT_DATA,
+                            count: 1024,
+                            src_stride: 4,
+                            dst_stride: 2,
+                            reps: 0,
+                            steps: words::RepSteps::NONE,
+                        }
+                        .encode(),
                     ],
                     write: vec![transfer(output.slot(t), false, dst, 2048)],
                 }],
@@ -685,10 +668,10 @@ pub mod host {
         }
         // value = m * 2^e with m an integer.
         let (m, e): (u128, i32) = if a >> 23 == 0 {
-            (a as u128, -149)
+            (u128::from(a), -149)
         } else {
             (
-                ((a & 0x7f_ffff) | 0x80_0000) as u128,
+                u128::from((a & 0x7f_ffff) | 0x80_0000),
                 (a >> 23) as i32 - 150,
             )
         };
@@ -713,15 +696,15 @@ pub mod host {
 
     /// FP32 bits of an IEEE binary16 (NaN keeps sign and payload, made quiet).
     pub fn f16_to_f32(h: u16) -> u32 {
-        let sign = (h as u32 & 0x8000) << 16;
+        let sign = (u32::from(h) & 0x8000) << 16;
         let e = (h >> 10) & 0x1f;
-        let m = h as u32 & 0x3ff;
+        let m = u32::from(h) & 0x3ff;
         match e {
             // m * 2^-24 is exact in FP32 (a normal number, or zero).
             0 => sign | (m as f32 * f32::from_bits(0x3380_0000)).to_bits(),
             31 if m == 0 => sign | 0x7f80_0000,
             31 => sign | 0x7fc0_0000 | (m << 13),
-            _ => sign | (((e as u32) + 112) << 23) | (m << 13),
+            _ => sign | ((u32::from(e) + 112) << 23) | (m << 13),
         }
     }
 }
@@ -737,7 +720,7 @@ mod tests {
     fn a_math_role_whose_tile_is_unpacked_to_dst_does_not_clear_it() {
         let layout = crate::sfpu::kernel::plan_layout(1, crate::sfpu::kernel::Operands::Unary);
         let layout = layout.unwrap();
-        let clear = tensix_isa::isa::generated::encode::zeroacc(3, 0, 0, 0).unwrap();
+        let clear = datapath::CLEAR_DST;
         for mode in [
             Mode::Narrow(Narrowing::Integer),
             Mode::Narrow(Narrowing::Rounded),
@@ -820,7 +803,7 @@ mod tests {
     fn narrow_matches_independent_binary16_conversion() {
         let values = corpus();
         for (i, (got, &x)) in run(&narrow(), &values).into_iter().zip(&values).enumerate() {
-            assert_eq!(got, f32_to_f16(x) as u32, "{i}: input {x:#010x}");
+            assert_eq!(got, u32::from(f32_to_f16(x)), "{i}: input {x:#010x}");
         }
     }
 
@@ -851,20 +834,20 @@ mod tests {
         let got = run(&narrow_with(false), &values);
         for t in [0x3f80_3000u32, 0x3f80_1001, 0x33c0_0000, 0x3300_0001] {
             let at = values.iter().position(|&x| x == t).unwrap();
-            assert_ne!(got[at], f32_to_f16(t) as u32, "{t:#010x} must differ");
+            assert_ne!(got[at], u32::from(f32_to_f16(t)), "{t:#010x} must differ");
         }
         for t in [0x3f80_0fffu32, 0x3f80_1000] {
             let at = values.iter().position(|&x| x == t).unwrap();
             assert_eq!(
                 got[at],
-                f32_to_f16(t) as u32,
+                u32::from(f32_to_f16(t)),
                 "{t:#010x} rounds down anyway"
             );
         }
         let wrong = got
             .iter()
             .zip(&values)
-            .filter(|(g, &x)| **g != f32_to_f16(x) as u32)
+            .filter(|(g, &x)| **g != u32::from(f32_to_f16(x)))
             .count();
         assert!(wrong > values.len() / 8, "{wrong}");
     }
@@ -904,9 +887,9 @@ mod tests {
         for (i, (&got, &x)) in q.iter().zip(&values).enumerate() {
             let h = f32_to_f16(x);
             let expected = match (h >> 10) & 0x1f {
-                0 if h & 0x3ff != 0 => (h & 0x8000) as u32 * 0x10000, // flushed subnormal
-                31 if h & 0x3ff == 0 => ((h as u32 & 0x8000) << 16) | 0x4780_0000,
-                31 => ((h as u32 & 0x8000) << 16) | 0x47c0_0000,
+                0 if h & 0x3ff != 0 => u32::from(h & 0x8000) * 0x10000, // flushed subnormal
+                31 if h & 0x3ff == 0 => ((u32::from(h) & 0x8000) << 16) | 0x4780_0000,
+                31 => ((u32::from(h) & 0x8000) << 16) | 0x47c0_0000,
                 _ => f16_to_f32(h),
             };
             // Subnormals that round up to 2^-14 are already normal in `h`.

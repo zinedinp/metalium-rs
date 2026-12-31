@@ -20,9 +20,9 @@
 //! IEEE comparison have it ([`reference`]).
 
 use tensix_isa::backend::{self, Before, ConfigWords};
-use tensix_isa::dm::{TILE_DATA, TILE_SLOT};
-use tensix_isa::isa::generated::encode;
-use tensix_isa::isa::Instruction;
+use tensix_isa::dm::TILE_SLOT;
+use tensix_isa::isa::{Bits, Instruction};
+use tensix_isa::l1::SLOT_DATA;
 use tensix_isa::sync::{self, Semaphore, Unit};
 
 use super::{Cond, Format, LReg, LoopPolicy, Program, ROW_LOOP_ADDR_MOD};
@@ -30,7 +30,10 @@ use crate::code::{Code, Loop};
 use crate::datapath::{
     addr_mod_entry, clear_unpacker0_adcs, config_program, pack_tile_from_dst, state_id,
     thread_config, thread_entry, tile_unpack_config, unpack_datums_to_dst, unpack_tile_to_dst,
+    CLEAR_DST_RWC,
 };
+use crate::emit;
+use crate::job::slot;
 use crate::l1::{PlanError, Requirements};
 use crate::runtime::SemaphoreInit;
 
@@ -94,10 +97,6 @@ pub fn tiles(cols: usize) -> usize {
     cols.div_ceil(1024)
 }
 
-fn set_rwc_zero() -> Instruction {
-    encode::Setrwc::ZERO.dst(1).encode().unwrap()
-}
-
 /// `L0` = the sum over all 32 lanes of the integer in `L2`, in every lane. Uses `L0..L3`, and leaves
 /// `L4..L7` transposed: their values are lost.
 pub(super) fn fold(p: &mut Program) {
@@ -118,10 +117,9 @@ pub(super) fn fold(p: &mut Program) {
 
 /// `L2 -= 1` for each vector of the dense row whose key is above `L5`. Uses `L0`.
 fn count_above(p: &mut Program, cols: usize) {
-    let count = |p: &mut Program, at: u32, modifier: u32| {
-        p.raw(tensix_isa::sfpu::load(0, Format::Int32.mod0(), modifier, at).unwrap());
-        // `SFPGT_MOD1_SET_VD`: -1 where the key is above.
-        p.raw(encode::sfpgt(LReg::L5.index(), 0, 8).unwrap());
+    let count = |p: &mut Program, at: u32, modifier: Bits<3>| {
+        p.load_stepping(LReg::L0, Format::Int32, at, modifier);
+        p.mark_above(LReg::L5, LReg::L0);
         p.iadd(LReg::L0, LReg::L2);
     };
     let (halves, rest) = halves(cols);
@@ -129,23 +127,23 @@ fn count_above(p: &mut Program, cols: usize) {
         let mut body = Program::with_policy(LoopPolicy::Unrolled);
         body.ins.clear();
         for _ in 0..COUNTED {
-            count(&mut body, 0, ROW_LOOP_ADDR_MOD);
+            count(&mut body, 0, Bits::of::<ROW_LOOP_ADDR_MOD>());
         }
         let body = body.finish();
-        p.raw(set_rwc_zero());
+        p.raw(CLEAR_DST_RWC);
         p.raw(thread_entry(
             addr_mod_entry(ROW_LOOP_ADDR_MOD as usize).dst_incr,
             2,
         ));
         tensix_isa::frontend::record(0, &body, true, &mut p.ins).expect("a body the buffer holds");
         for _ in 1..16 * halves / COUNTED {
-            p.raw(tensix_isa::frontend::replay(0, body.len()).unwrap());
+            p.raw(emit::built(tensix_isa::frontend::replay(0, body.len())));
         }
-        p.raw(set_rwc_zero());
+        p.raw(CLEAR_DST_RWC);
     }
     for g in 0..rest {
         for o in [0, 2, 16, 18] {
-            count(p, 32 * halves + 4 * g + o, 0);
+            count(p, 32 * halves + 4 * g + o, Bits::ZERO);
         }
     }
 }
@@ -208,7 +206,7 @@ pub(super) fn keys(
 ) -> Code {
     let mut p = Program::with_policy(LoopPolicy::Unrolled);
     p.raw(thread_entry(addr_mod_entry(HALF_MOD as usize).dst_incr, 32));
-    p.raw(set_rwc_zero());
+    p.raw(CLEAR_DST_RWC);
     constants(&mut p);
     // `L6` = a lane's column within its vector's first row's: 32 a lane row, 2 a lane.
     p.loadi_bits(LReg::L7, 14);
@@ -228,8 +226,12 @@ pub(super) fn keys(
             h.iadd_imm(LReg::L7, (128 * g) as i32 + base, LReg::L1);
             h.iadd(LReg::L6, LReg::L1);
             each(&mut h);
-            let step = if o == 30 { HALF_MOD } else { 0 };
-            h.raw(tensix_isa::sfpu::store(0, Format::Int32.mod0(), step, o).unwrap());
+            let step = if o == 30 {
+                Bits::of::<HALF_MOD>()
+            } else {
+                Bits::ZERO
+            };
+            h.store_stepping(LReg::L0, Format::Int32, o, step);
         }
     }
     h.iadd_imm(LReg::L7, 512, LReg::L7);
@@ -244,7 +246,7 @@ pub(super) fn keys(
                 count: cols.div_ceil(512) as u32,
             }],
         })
-        .then(Code::plain(vec![set_rwc_zero()]))
+        .then(Code::plain(vec![CLEAR_DST_RWC]))
 }
 
 /// Rounds of the cut: every place is below `2^13`, the rounds' widest candidate.
@@ -254,8 +256,7 @@ pub(super) const CUT_ROUNDS: u32 = 13;
 pub fn math(cols: usize, k: usize) -> Code {
     assert!(
         cols > 0 && tiles(cols) <= MAX_TILES,
-        "a row of {cols} columns: at most {} tiles in Dst",
-        MAX_TILES
+        "a row of {cols} columns: at most {MAX_TILES} tiles in Dst"
     );
     assert!((1..2048).contains(&k), "{k} kept: 1 to 2,047");
     let at = At::of(tiles(cols));
@@ -278,7 +279,7 @@ pub fn math(cols: usize, k: usize) -> Code {
         |p| {
             p.and(LReg::L0, LReg::L3, LReg::L0);
             p.if_(Cond::LessEq(LReg::L5, LReg::L1), |p| {
-                p.mov(LReg::L4, LReg::L0)
+                p.mov(LReg::L4, LReg::L0);
             });
         },
     );
@@ -300,7 +301,7 @@ pub fn math(cols: usize, k: usize) -> Code {
                 p.if_(Cond::LessEq(LReg::L0, LReg::L4), |p| {
                     p.mov(LReg::L1, LReg::L2);
                     p.if_(Cond::Less(LReg::L5, LReg::L0), |p| {
-                        p.neg(LReg::L1, LReg::L2)
+                        p.neg(LReg::L1, LReg::L2);
                     });
                 });
             });
@@ -313,7 +314,7 @@ pub fn math(cols: usize, k: usize) -> Code {
     out.iadd_imm(LReg::L5, -1, LReg::L5);
     out.for_each_row_group(32 * cols.div_ceil(512) as u32, |p, o| {
         p.load(LReg::L0, Format::Int32, o);
-        p.raw(encode::sfpgt(LReg::L5.index(), 0, 8).unwrap());
+        p.mark_above(LReg::L5, LReg::L0);
         p.isub_from(LReg::ZERO, LReg::L0);
         p.store(LReg::L0, Format::Int32, o);
     });
@@ -328,9 +329,9 @@ pub fn math(cols: usize, k: usize) -> Code {
 /// A job's slots and semaphores: the dense row's tiles, the limit's slot and the result's tiles.
 #[derive(Clone, Debug)]
 pub struct Layout {
-    pub in_at: u64,
-    pub limit_at: u64,
-    pub out_at: u64,
+    pub in_at: u32,
+    pub limit_at: u32,
+    pub out_at: u32,
     unpacked: Semaphore,
     computed: Semaphore,
     pub init: Vec<SemaphoreInit>,
@@ -368,10 +369,7 @@ pub fn roles(layout: &Layout, cols: usize, k: usize) -> crate::code::LoopedRoles
     tile_unpack_config(&mut words, layout.in_at);
     unpack.extend(config_program(&words));
     for t in 0..n {
-        unpack.extend(unpack_tile_to_dst(
-            layout.in_at + t as u64 * TILE_SLOT,
-            64 * t as u32,
-        ));
+        unpack.extend(unpack_tile_to_dst(slot(layout.in_at, t), 64 * t as u32));
     }
     unpack.extend(unpack_datums_to_dst(
         layout.limit_at,
@@ -380,7 +378,7 @@ pub fn roles(layout: &Layout, cols: usize, k: usize) -> crate::code::LoopedRoles
         At::of(n).limit,
     ));
     unpack.extend(sync::post_after(Unit::Unpacker0, layout.unpacked));
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     let mut first = vec![state_id()];
     first.extend(sync::take(layout.unpacked, Before::SFPU));
     let mut math = Code::plain(first).then(math(cols, k));
@@ -390,11 +388,11 @@ pub fn roles(layout: &Layout, cols: usize, k: usize) -> crate::code::LoopedRoles
     pack.extend(sync::take(layout.computed, Before::PACKER));
     for t in 0..n {
         pack.extend(pack_tile_from_dst(
-            layout.out_at + t as u64 * TILE_SLOT + TILE_DATA,
+            slot(layout.out_at, t) + SLOT_DATA,
             64 * t as u32,
         ));
     }
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     (
         [unpack, math.ins, pack],
         [Vec::new(), math.loops, Vec::new()],

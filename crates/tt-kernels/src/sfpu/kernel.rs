@@ -21,15 +21,19 @@
 //! that each starts its next tile's setup while waiting. Double-buffering
 //! `Dst` is 9.8's.
 
-use tensix_isa::backend::{self, Before, ConfigWords};
+use tensix_isa::backend::{self, Before, ConfigWords, Gpr};
 use tensix_isa::dm::TILE_SLOT;
-use tensix_isa::isa::Instruction;
+use tensix_isa::isa::generated::typed::Mova2D;
+use tensix_isa::isa::{Bits, Instruction};
+use tensix_isa::l1::SLOT_DATA;
 use tensix_isa::sync::{self, Semaphore, Unit};
 
 use crate::datapath::{
     config_program, pack_tile_from_dst, state_id, thread_config, tile_unpack_config,
-    unpack_datums_to_dst, unpack_tile_to_dst, TILE_DATUMS,
+    unpack_datums_to_dst, unpack_tile_to_dst, TILE_DATUMS, UNPACK,
 };
+use crate::emit;
+use crate::job::slot;
 use crate::l1::{PlanError, Requirements};
 use crate::runtime::SemaphoreInit;
 
@@ -58,7 +62,7 @@ pub enum Operands {
     /// (`Program`s read them with [`bias_row`]).
     RowBroadcast,
     /// `A`, and `B`'s first column broadcast across every column: the mover
-    /// reads `B`'s tile as it lies (`record::READ_RUN_COL_AS_IT_LIES`), the
+    /// reads `B`'s tile as it lies (`record::ReadRunFlags::COL_AS_IT_LIES`), the
     /// kernel unpacks it as [`Operands::Binary`] does, and the program copies
     /// column 0 into every column first ([`crate::sfpu::Program::broadcast_col0`]).
     ColBroadcast,
@@ -187,9 +191,9 @@ pub struct SfpuSemaphores {
 pub struct Layout {
     pub tiles: usize,
     /// The first operand's slots, one per tile.
-    pub a_at: u64,
+    pub a_at: u32,
     /// The second operand's, unless unary.
-    pub b_at: Option<u64>,
+    pub b_at: Option<u32>,
     /// `B` is one slot, read for every tile: a `[rows, 1]` column that every tile of a row
     /// broadcasts ([`Operands::ColBroadcast`]), held in L1 once (`crate::attention`).
     pub b_once: bool,
@@ -200,9 +204,9 @@ pub struct Layout {
     /// `per` of the whole run, is the run's `B` as `b_once` alone says.
     pub b_per: Option<usize>,
     /// The third operand's, for a ternary op.
-    pub c_at: Option<u64>,
+    pub c_at: Option<u32>,
     /// The packer's output slots: datums at `TILE_DATA` past each slot's start.
-    pub out_at: u64,
+    pub out_at: u32,
     pub sems: SfpuSemaphores,
     pub init: Vec<SemaphoreInit>,
 }
@@ -211,7 +215,7 @@ pub struct Layout {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct LayoutKey {
     tiles: usize,
-    slots: [Option<u64>; 4],
+    slots: [Option<u32>; 4],
     b_once: bool,
     b_per: Option<usize>,
     sems: SfpuSemaphores,
@@ -242,7 +246,7 @@ impl Layout {
 
     /// This layout with every slot `by` bytes on, its semaphores where they
     /// were: the second half of a double-buffered pair.
-    pub fn shifted(&self, by: u64) -> Layout {
+    pub fn shifted(&self, by: u32) -> Layout {
         Layout {
             a_at: self.a_at + by,
             b_at: self.b_at.map(|b| b + by),
@@ -406,19 +410,21 @@ pub fn widened_rows(operands: Operands) -> Option<&'static [u32]> {
 /// `SrcA` to the Matrix Unit (T0), and the `MOVA2D`s of its rows, eight each, to `Dst` from row
 /// `row` on, the wait for them and the bank's release (T1).
 fn piece(input: Input, row: u32) -> (Instruction, Vec<Instruction>) {
-    use tensix_isa::isa::generated::encode::{Mova2D, UnpacrRegular};
-    let (unpack, mut banks) = tensix_isa::matrix::Banks::after_reset()
-        .unpack_a(UnpacrRegular::ZERO.multi_context_mode(1))
-        .unwrap();
+    let (unpack, mut banks) = tensix_isa::matrix::Banks::after_reset().unpack_a(UNPACK);
     let mut math = Vec::new();
     for at in (0..input.pieces().1 / 16).step_by(8) {
-        let to = Mova2D::ZERO.move8_rows(1).src_row(at).dst_row(row + at);
-        let (mova, after) = banks.mova2d(to).unwrap();
+        let to = Mova2D {
+            move8_rows: Bits::ONE,
+            src_row: emit::src_row(at),
+            dst_row: emit::dst_row(row + at),
+            ..Mova2D::ZERO
+        };
+        let (mova, after) = banks.mova2d(to);
         math.push(mova);
         banks = after;
     }
-    math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-    math.push(banks.release_a().unwrap().0);
+    math.push(backend::wait_for_matrix(Before::EVERYTHING));
+    math.push(banks.release_a().0);
     (unpack, math)
 }
 
@@ -483,19 +489,19 @@ fn math_prelude(bf16: bool) -> Vec<Instruction> {
 /// `datapath::SCRATCH_GPR`, the matmul's 24..28, `local_movement`'s 12..16 and the
 /// guard's reserved 61..64. Numbered apart on the unpack and pack threads although
 /// each thread has its own.
-const A_GPR: u32 = 32;
-const B_GPR: u32 = 33;
+const A_GPR: Gpr = Gpr::R32;
+const B_GPR: Gpr = Gpr::R33;
 /// [`Operands::RowBroadcast`]'s second face row.
-const B_FACE1_GPR: u32 = 34;
-const C_GPR: u32 = 35;
-const UNPACK_STRIDE_GPR: u32 = 36;
-const OUT_GPR: u32 = 37;
-const STATUS_GPR: u32 = 38;
-const PACK_STRIDE_GPR: u32 = 39;
+const B_FACE1_GPR: Gpr = Gpr::R34;
+const C_GPR: Gpr = Gpr::R35;
+const UNPACK_STRIDE_GPR: Gpr = Gpr::R36;
+const OUT_GPR: Gpr = Gpr::R37;
+const STATUS_GPR: Gpr = Gpr::R38;
+const PACK_STRIDE_GPR: Gpr = Gpr::R39;
 /// A BF16 run's chunk being read, the step to the next chunk (256 bytes), and zero.
-const CHUNK_GPR: u32 = 40;
-const CHUNK_STRIDE_GPR: u32 = 41;
-const NO_STEP_GPR: u32 = 42;
+const CHUNK_GPR: Gpr = Gpr::R40;
+const CHUNK_STRIDE_GPR: Gpr = Gpr::R41;
+const NO_STEP_GPR: Gpr = Gpr::R42;
 
 /// [`Layout::b_per`] where it changes anything: runs shorter than the whole.
 fn b_per(layout: &Layout) -> Option<usize> {
@@ -531,15 +537,15 @@ fn roles_looped(
     }
     let s = layout.sems;
     let stride = crate::datapath::tile_base_units(TILE_SLOT);
-    debug_assert_eq!(stride as u64 * 16, TILE_SLOT);
+    debug_assert_eq!(u64::from(stride) * 16, TILE_SLOT);
     // Each stepped GPR starts a slot before its first tile: the block adds first.
     let back = |units: u32| units.checked_sub(stride).expect("a slot below the arena");
     let input = formats.input;
-    let base = |slot: u64| crate::datapath::slot_base_units(input.tile().l1(), slot);
+    let base = |slot: u32| crate::datapath::slot_base_units(input.tile().l1(), slot);
 
     let bf16 = input.packed();
     let mut unpack = unpack_prelude(layout, input);
-    let set = |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(set_gpr(gpr, v).unwrap());
+    let set = |p: &mut Vec<Instruction>, gpr: Gpr, v: u32| p.extend(set_gpr(gpr, v));
     set(&mut unpack, UNPACK_STRIDE_GPR, stride);
     if bf16 {
         set(&mut unpack, CHUNK_STRIDE_GPR, (CHUNK_BYTES / 16) as u32);
@@ -550,7 +556,7 @@ fn roles_looped(
     // `B` held once is read from one slot: never stepped.
     let b_step = if layout.b_once { None } else { step };
     // Moved a slot on at each item's start, when an item has one slot of its own.
-    let b_start = |b: u64| {
+    let b_start = |b: u32| {
         if layout.b_once && per.is_none() {
             base(b)
         } else {
@@ -575,15 +581,14 @@ fn roles_looped(
     }
     let item_block = unpack.len() as u32;
     if per.is_some() {
-        unpack.push(backend::wait_for_unpacker0(Before::CONFIG).unwrap());
+        unpack.push(backend::wait_for_unpacker0(Before::CONFIG));
         match (operands, layout.b_at) {
             // `step38_gpr_add`, as a tile's base steps.
-            (Operands::Binary | Operands::ColBroadcast, Some(_)) if layout.b_once => unpack.push(
-                tensix_isa::isa::generated::encode::adddmareg(B_GPR, UNPACK_STRIDE_GPR, B_GPR)
-                    .unwrap(),
-            ),
+            (Operands::Binary | Operands::ColBroadcast, Some(_)) if layout.b_once => {
+                unpack.push(backend::add_gprs(B_GPR, UNPACK_STRIDE_GPR, B_GPR));
+            }
             (Operands::Binary | Operands::ColBroadcast, Some(b)) => {
-                set(&mut unpack, B_GPR, back(base(b)))
+                set(&mut unpack, B_GPR, back(base(b)));
             }
             (Operands::RowBroadcast, Some(b)) => {
                 set(&mut unpack, B_GPR, back(base(b)));
@@ -690,7 +695,7 @@ fn roles_looped(
 
     let mut pack = vec![state_id()];
     set(&mut pack, PACK_STRIDE_GPR, stride);
-    let out = |at: u64| back(pack_dest_units(at + tensix_isa::dm::TILE_DATA));
+    let out = |at: u32| back(pack_dest_units(at + SLOT_DATA));
     set(&mut pack, OUT_GPR, out(layout.out_at));
     if checked {
         set(
@@ -721,8 +726,8 @@ fn roles_looped(
         count: tiles,
     };
 
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     let code = [unpack, m, pack];
     let loops = [unpack_loops, math_loops, vec![pack_loop]];
     let fits = (0..3).all(|t| crate::code::check(&loops[t], code[t].len() as u32).is_ok());
@@ -794,7 +799,6 @@ fn roles_unrolled(
 ) -> ([Vec<Instruction>; 3], [Vec<crate::code::Loop>; 3]) {
     use crate::code::Loop;
     let s = layout.sems;
-    let slot = |base: u64, n: usize| base + n as u64 * TILE_SLOT;
     let per = b_per(layout);
     // Tile `n`'s `B` slot ([`Layout::b_per`]); a row broadcast steps a tile whatever `b_once`
     // says.
@@ -804,7 +808,7 @@ fn roles_unrolled(
         (false, Some(p)) => n % p,
         (false, None) => n,
     };
-    let b_slot = |base: u64, n: usize| slot(base, b_index(n, layout.b_once));
+    let b_slot = |base: u32, n: usize| slot(base, b_index(n, layout.b_once));
     let input = formats.input;
     let bf16 = input.packed();
 
@@ -828,7 +832,7 @@ fn roles_unrolled(
                 for c in 0..input.pieces().0 {
                     unpack.extend(sync::take(s.free, Before::UNPACKER));
                     unpack.extend(crate::datapath::unpack_src_chunk(
-                        input.tile().image_at(at) + c as u64 * CHUNK_BYTES,
+                        input.tile().image_at(at.into()) + u64::from(c) * CHUNK_BYTES,
                         input.pieces().1,
                         piece(input, 0).0,
                     ));
@@ -894,20 +898,20 @@ fn roles_unrolled(
 
         pack.extend(sync::take(s.computed, Before::PACKER));
         pack.extend(crate::datapath::pack_tile_from_dst_as(
-            slot(layout.out_at, n) + tensix_isa::dm::TILE_DATA,
+            slot(layout.out_at, n) + SLOT_DATA,
             OUT_ROW,
             formats.pack(),
         ));
         if checked {
             pack.extend(pack_tile_from_dst(
-                slot(layout.c_at.expect("domain status slots"), n) + tensix_isa::dm::TILE_DATA,
+                slot(layout.c_at.expect("domain status slots"), n) + SLOT_DATA,
                 C_ROW,
             ));
         }
         pack.extend(sync::post_after(Unit::Packer, s.free));
     }
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     ([unpack, m, pack], [Vec::new(), math_loops, Vec::new()])
 }
 
@@ -1042,10 +1046,10 @@ mod tests {
                 // Each item alone, its slots where the run puts them.
                 let mut want: Vec<_> = Vec::new();
                 for g in 0..items {
-                    let a_by = (g * per) as u64 * TILE_SLOT;
+                    let a_by = slot(0, g * per);
                     let b_by = match (operands, b_once) {
                         (Operands::RowBroadcast, _) | (_, false) => 0,
-                        (_, true) => g as u64 * TILE_SLOT,
+                        (_, true) => slot(0, g),
                     };
                     let alone = Layout {
                         tiles: per,
@@ -1105,7 +1109,7 @@ mod tests {
                 if items > 1 {
                     let plain = Layout {
                         b_per: None,
-                        ..layout.clone()
+                        ..layout
                     };
                     let (code, loops) = roles_unrolled(&plain, operands, &math, false, formats);
                     let got = evaluate(&expand(&code[0], &loops[0])).0;
@@ -1130,10 +1134,10 @@ mod tests {
         let layout = plan_layout(4, Operands::Binary).unwrap();
         let (mut looped, loops) =
             roles_looped(&layout, Operands::Binary, &math, false, Formats::FP32).unwrap();
-        let wrong = tensix_isa::backend::set_gpr(UNPACK_STRIDE_GPR, 2 * 260).unwrap();
+        let wrong = tensix_isa::backend::set_gpr(UNPACK_STRIDE_GPR, 2 * 260);
         let at = looped[0]
             .windows(2)
-            .position(|w| w == tensix_isa::backend::set_gpr(UNPACK_STRIDE_GPR, 260).unwrap())
+            .position(|w| w == tensix_isa::backend::set_gpr(UNPACK_STRIDE_GPR, 260))
             .expect("the stride is set");
         looped[0][at..at + 2].copy_from_slice(&wrong);
         let (unrolled, _) = roles_unrolled(&layout, Operands::Binary, &math, false, Formats::FP32);

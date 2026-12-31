@@ -22,6 +22,7 @@ use tt_kernels::sfpu::ops::{
     ASINH_BOUND, ATANH_BOUND, COSH_BOUND, ERF_BOUND, EXPM1_BOUND, GELU_BOUND, LOG_SIGMOID_BOUND,
     SIGMOID_BOUND, SINH_BOUND, TANH_BOUND,
 };
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::backend::GATE_TILE;
 use tt_ttsim::fork_scope;
@@ -139,8 +140,8 @@ fn close(got: f32, want: f32, rel: f64, abs: f64, what: &str) {
         assert_eq!(got, want, "{what}");
         return;
     }
-    let (g, w) = (got as f64, want as f64);
-    let tol = (rel + 1.2e-7) * w.abs() + abs + f32::MIN_POSITIVE as f64;
+    let (g, w) = (f64::from(got), f64::from(want));
+    let tol = (rel + 1.2e-7) * w.abs() + abs + f64::from(f32::MIN_POSITIVE);
     assert!(
         (g - w).abs() <= tol,
         "{what}: {got:e} vs Flex {want:e}: {:e} > {tol:e}",
@@ -154,14 +155,14 @@ fn close(got: f32, want: f32, rel: f64, abs: f64, what: &str) {
 /// ln(1 + w))|` -- 42 at `x = -0.99` -- and adds its own ulp. The device works
 /// on `|x|` (odd symmetry), where `k <= 1`.
 fn flex_atanh_error(x: f32) -> f64 {
-    let x = x as f64;
+    let x = f64::from(x);
     let w = 2.0 * x / (1.0 - x);
     let k = (w / ((1.0 + w) * w.ln_1p())).abs();
     let k = if k.is_finite() { k } else { 1.0 };
     (2.0 * k + 2.0) / 16_777_216.0
 }
 
-fn op(kind: u32) -> Eltwise {
+fn op(kind: SfpuOp) -> Eltwise {
     Eltwise {
         kind,
         scalar: 0.0,
@@ -169,7 +170,7 @@ fn op(kind: u32) -> Eltwise {
     }
 }
 
-fn run<T: tt_device::Transport>(s: &mut Session<T>, kind: u32, t: &[&DramTensor]) -> DramTensor {
+fn run<T: tt_device::Transport>(s: &mut Session<T>, kind: SfpuOp, t: &[&DramTensor]) -> DramTensor {
     s.eltwise3(op(kind), t[0], t.get(1).copied(), t.get(2).copied())
         .unwrap()
 }
@@ -199,7 +200,7 @@ fn the_unary_kinds_are_their_programs_within_their_bounds() {
                 (ATANH, host(fa.clone().atanh()), ATANH_BOUND, "atanh"),
                 (
                     LOG_SIGMOID,
-                    host(activation::log_sigmoid(fa.clone())),
+                    host(activation::log_sigmoid(fa)),
                     LOG_SIGMOID_BOUND,
                     "log_sigmoid",
                 ),
@@ -214,7 +215,7 @@ fn the_unary_kinds_are_their_programs_within_their_bounds() {
                     // not): its error there is an ulp of 1.
                     let abs = match kind {
                         EXPM1 => 1.2e-7,
-                        ATANH => flex_atanh_error(av[i]) * (want[i] as f64).abs(),
+                        ATANH => flex_atanh_error(av[i]) * f64::from(want[i]).abs(),
                         _ => 0.0,
                     };
                     close(
@@ -253,7 +254,7 @@ fn gelu_and_the_backwards_are_their_programs_within_their_bounds() {
             same(&got, &gelu_reference(&xv, None, r, c), "gelu");
             let want = host(activation::gelu(fx.clone()));
             for i in 0..r * c {
-                let abs = (xv[i] as f64).abs() / 16_777_216.0;
+                let abs = f64::from(xv[i]).abs() / 16_777_216.0;
                 close(
                     got[i],
                     want[i],
@@ -273,7 +274,7 @@ fn gelu_and_the_backwards_are_their_programs_within_their_bounds() {
                 )),
             ));
             for i in 0..r * c {
-                let abs = gelu_backward_bound(xv[i], gv[i]) + (gv[i] as f64).abs() / 8_388_608.0;
+                let abs = gelu_backward_bound(xv[i], gv[i]) + f64::from(gv[i]).abs() / 8_388_608.0;
                 close(
                     got[i],
                     want[i],
@@ -315,12 +316,12 @@ fn gelu_and_the_backwards_are_their_programs_within_their_bounds() {
                     SIGMOID_BOUND + 2.0 / 16_777_216.0,
                     // A denormal sigmoid flushes (numerics row D), the product
                     // then a zero.
-                    (gv[i] as f64).abs() * f32::MIN_POSITIVE as f64,
+                    f64::from(gv[i]).abs() * f64::from(f32::MIN_POSITIVE),
                     &format!("log_sigmoid'({:e}) * {}", xv[i], gv[i]),
                 );
             }
             // `sigmoid_backward`, exact: Flex's `g * s * (1 - s)`.
-            let sv = host(activation::sigmoid(fx.clone()));
+            let sv = host(activation::sigmoid(fx));
             let sd = s.upload(&sv, r, c).unwrap();
             let out = run(s, SIGMOID_BACKWARD, &[&sd, &g]);
             let got = s.download(&out).unwrap();
@@ -340,7 +341,7 @@ fn gelu_and_the_backwards_are_their_programs_within_their_bounds() {
                 burn::tensor::TensorPrimitive::Float(
                     <Flex as ActivationOps<Flex>>::sigmoid_backward(
                         flex(&sv, r, c).into_primitive().tensor(),
-                        fg.clone().into_primitive().tensor(),
+                        fg.into_primitive().tensor(),
                     ),
                 ),
             ));

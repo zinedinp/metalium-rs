@@ -356,8 +356,8 @@ mod tests {
                     let angle = (p + off) as f64 * theta.powf(-(2.0 * pair as f64) / d as f64);
                     let sign = if i < d / 2 { -1.0 } else { 1.0 };
                     worst = worst
-                        .max((cos[r * d + i] as f64 - angle.cos()).abs())
-                        .max((sin[r * d + i] as f64 - sign * angle.sin()).abs());
+                        .max((f64::from(cos[r * d + i]) - angle.cos()).abs())
+                        .max((f64::from(sin[r * d + i]) - sign * angle.sin()).abs());
                 }
             }
             worst
@@ -494,7 +494,7 @@ mod yarn_tests {
         let values = |t: Tensor<Flex, 4>| t.into_data().to_vec::<f32>().unwrap();
         for (p, o, s) in [
             (plain.cos.clone(), one.cos, scaled.cos),
-            (plain.sin.clone(), one.sin, scaled.sin),
+            (plain.sin, one.sin, scaled.sin),
         ] {
             let p = values(p);
             assert_eq!(p, values(o));

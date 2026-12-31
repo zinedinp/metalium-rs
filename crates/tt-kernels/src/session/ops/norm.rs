@@ -76,11 +76,11 @@ impl<T: Transport> Session<T> {
             && row_stat_apply_fits(a.rows, a.cols)
             && a.elem == tensor::Elem::F32
             && gamma.is_none_or(|g| (g.rows, g.cols, g.elem) == (1, a.cols, tensor::Elem::F32))
-            && div.in_mode(self.math).kind == div.kind
+            && div.in_mode(self.settings.math).kind == div.kind
     }
 
     /// [`tensor::row_statistic_apply`] run: each tile row's runs spread as a decode row's
-    /// [`tensor::rms_divide`] spreads its tiles, at least [`RMS_DIVIDE_TILES`] a job (every job
+    /// [`tensor::RmsDivide`] spreads its tiles, at least [`RMS_DIVIDE_TILES`] a job (every job
     /// reads its tile row whole).
     fn row_stat_apply(
         &mut self,
@@ -110,7 +110,7 @@ impl<T: Transport> Session<T> {
 
     /// `a / sqrt(mean(a a) + eps)` over each row, RMSNorm up to its scale: bit for bit
     /// [`Session::rms`] then `kind_sfpu::DIV` by its column. A decode row with a packed row
-    /// ([`Session::set_packed_rms`]) runs as one op ([`tensor::rms_divide`]): every unit computes
+    /// ([`Session::set_packed_rms`]) runs as one op ([`tensor::RmsDivide`]): every unit computes
     /// the statistic from the packed row and divides its own tiles, so no unit waits on one that
     /// computed the statistic alone ([`Session::set_rms_divide`] turns it off). With `gamma`
     /// (`[1, cols]`), the result is then multiplied by it, a row broadcast down `a`'s rows: bit for
@@ -162,7 +162,7 @@ impl<T: Transport> Session<T> {
                 a.cols
             )));
         }
-        if div.in_mode(self.math).kind != div.kind {
+        if div.in_mode(self.settings.math).kind != div.kind {
             return Err(TensorError::Shape(
                 "a grouped RMSNorm divides by its statistic: not in this math mode".into(),
             ));
@@ -213,12 +213,10 @@ impl<T: Transport> Session<T> {
     /// tensor read token-major), with no copy of them made first. The result `[rows, groups
     /// width]`, bit for bit what the norm of the copy gives (the same tiles into the same
     /// slots). `gamma` is `[1, groups width]` or `[1, width]` (every group's own scale).
-    #[allow(clippy::too_many_arguments)]
     pub fn rms_norm_grouped_blocks_as(
         &mut self,
         src: &DramTensor,
-        rows: usize,
-        width: usize,
+        [rows, width]: [usize; 2],
         at: &[[usize; 2]],
         gamma: Option<&DramTensor>,
         eps: f32,
@@ -235,7 +233,7 @@ impl<T: Transport> Session<T> {
                 "a grouped RMSNorm over {groups} blocks of {width} columns: whole tiles a group"
             )));
         }
-        if div.in_mode(self.math).kind != div.kind {
+        if div.in_mode(self.settings.math).kind != div.kind {
             return Err(TensorError::Shape(
                 "a grouped RMSNorm divides by its statistic: not in this math mode".into(),
             ));
@@ -284,13 +282,13 @@ impl<T: Transport> Session<T> {
             scalar2: 0.0,
         };
         let kt = a.cols / 32;
-        let fused = self.rms_divide
-            && self.packed_rms
+        let fused = self.settings.rms_divide
+            && self.settings.packed_rms
             && a.rows == 1
             && a.cols % 32 == 0
             && kt >= PACKED_A_K_TILES
             && a.elem == tensor::Elem::F32
-            && div.in_mode(self.math).kind == div.kind;
+            && div.in_mode(self.settings.math).kind == div.kind;
         if !fused {
             // A decode step's heads: the statistic, the division and the scale as one op.
             if !PROBE_NORM_TAIL.load(std::sync::atomic::Ordering::Relaxed)
@@ -359,18 +357,15 @@ impl<T: Transport> Session<T> {
                 return Err(e);
             }
         };
-        let work = self.dram_state().and_then(|d| {
-            tensor::rms_divide(
-                &mut d.alloc,
-                a,
-                &packed,
-                gamma,
-                eps,
-                units,
-                twin.as_ref(),
-                out,
-            )
-        });
+        let norm = tensor::RmsDivide {
+            a,
+            packed: &packed,
+            gamma,
+            eps,
+            out,
+            twin: twin.as_ref(),
+        };
+        let work = (self.dram_state()).and_then(|d| norm.work(&mut d.alloc, units));
         let out = self.execute_on(work?, units, RESET_BUDGET)?;
         self.keep_twin(&out, twin);
         out.set_pad(tensor::Pad::Undefined);

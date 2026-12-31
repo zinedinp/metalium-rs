@@ -1,23 +1,53 @@
 //! Host tests of the builders: the helpers they share.
 
-use tensix_isa::dm::{op, record, TILE_SLOT};
+use tensix_isa::dm::{record, words, TILE_SLOT};
 use tensix_isa::dram::Dram;
 
 use super::alloc::DramAlloc;
 use super::combine_dense::{combine_dense_jobs, combine_width};
 use super::layout::Layout;
 use super::matmul_dram::grouped::{
-    grouped_bytes, grouped_runs, matmul_grouped, page_unit, RowsWrite, FACE_ROWS_RUN,
+    grouped_bytes, page_unit, Grouped, GroupedProduct, RowsWrite, FACE_ROWS_RUN,
 };
 use super::matmul_dram::k_blocks::{packed_k_block, MIN_STREAM_CHUNKS};
 use super::matmul_dram::probes::{contiguous_b_bytes, contiguous_b_reads};
 use super::matmul_dram::reads::{BlockStream, Reads, Reuse};
-use super::matmul_dram::routed::{holds_a, Routed};
+use super::matmul_dram::routed::{holds_a, IndexedJobs, Routed};
 use super::matmul_dram::thin::{dealt_runs, thin_blocks, thin_runs, weighted_counts, THIN_BLOCKS};
 use super::matmul_dram::{matmul_dram, ProductJobs, BUSY_PREFETCH, PREFETCH};
 use super::product::{Operand, Product};
 use super::work::{Job, Step};
 use super::{DramTensor, SWITCHES};
+use crate::job::records;
+use crate::matmul::{Fidelity, SrcRoute};
+
+/// Pages of `a` against the blocks of `tiles` tiles of `b` that `ids` names, at HiFi2 on `units`, into
+/// FP32 tiles.
+fn grouped<'a>(
+    [a, b, ids]: [&'a DramTensor; 3],
+    mode: Routed,
+    tiles: usize,
+    units: usize,
+) -> GroupedProduct<'a> {
+    let route = SrcRoute::edges(a.format(), b.format()).unwrap();
+    GroupedProduct {
+        of: Grouped {
+            a,
+            b,
+            pid: ids,
+            block: tiles,
+            mode,
+            skip: None,
+        },
+        on: IndexedJobs {
+            how: (route, Fidelity::HiFi2).into(),
+            out: crate::matmul::Out::Fp32,
+            units,
+            slot: 0,
+        },
+        dense: None,
+    }
+}
 
 mod batched;
 mod block_stream;
@@ -36,19 +66,16 @@ mod work;
 
 /// `entries` with each record expanded, appended to `out`.
 fn expanded(entries: &[[u32; 8]], out: &mut Vec<Result<[u32; 8], Vec<u32>>>) {
-    let mut i = 0;
-    while i < entries.len() {
-        let n = record::len(entries[i][0]);
-        if n == 1 {
-            out.push(Ok(entries[i]));
-        } else {
-            record::expand(&entries[i..i + n], |e| {
-                out.push(Ok(e));
-                Ok(())
-            })
-            .unwrap_or_else(|c| panic!("record refused: code {c}"));
+    for rec in records(entries) {
+        if let [entry] = rec {
+            out.push(Ok(*entry));
+            continue;
         }
-        i += n;
+        record::expand(rec, |e| {
+            out.push(Ok(e));
+            Ok(())
+        })
+        .unwrap_or_else(|c| panic!("record refused: code {c}"));
     }
 }
 
@@ -63,18 +90,18 @@ pub(super) fn stream(job: &Job) -> Vec<Result<[u32; 8], Vec<u32>>> {
         match step {
             Step::List { entries, .. } => {
                 if after_list {
-                    out.push(Ok([op::WAIT, 0, 0, 0, 0, 0, 0, 0]));
+                    out.push(Ok(words::Wait::MOVES.encode()));
                 }
                 expanded(entries, &mut out);
                 after_list = true;
             }
             Step::Transfer { batches, .. } => {
                 if after_list {
-                    out.push(Ok([op::WAIT, 0, 0, 0, 0, 0, 0, 0]));
+                    out.push(Ok(words::Wait::MOVES.encode()));
                 }
                 for batch in batches {
                     expanded(&batch.read, &mut out);
-                    out.push(Ok([op::WAIT, 0, 0, 0, 0, 0, 0, 0]));
+                    out.push(Ok(words::Wait::MOVES.encode()));
                     expanded(&batch.write, &mut out);
                 }
                 after_list = true;
@@ -83,7 +110,7 @@ pub(super) fn stream(job: &Job) -> Vec<Result<[u32; 8], Vec<u32>>> {
                 let mut k: Vec<u32> = programs.roles().iter().map(|p| p.len() as u32).collect();
                 k.extend(
                     init.iter()
-                        .flat_map(|(s, v, m)| [s.index() as u32, *v as u32, *m as u32]),
+                        .flat_map(|(s, v, m)| [u32::from(s.index()), u32::from(*v), u32::from(*m)]),
                 );
                 out.push(Err(k));
                 after_list = false;

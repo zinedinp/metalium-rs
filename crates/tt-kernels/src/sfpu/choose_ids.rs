@@ -23,9 +23,10 @@
 
 use tensix_isa::backend::{self, Before, ConfigWords};
 use tensix_isa::compact::Compact;
-use tensix_isa::dm::{TILE_DATA, TILE_SLOT};
-use tensix_isa::isa::generated::encode;
+use tensix_isa::dm::words::{Fill, FillOp};
+use tensix_isa::dm::TILE_SLOT;
 use tensix_isa::isa::Instruction;
+use tensix_isa::l1::SLOT_DATA;
 use tensix_isa::sync::{self, Semaphore, Unit};
 
 use super::choose::{self, At, Order, CUT_ROUNDS, LAST, NONE};
@@ -35,6 +36,7 @@ use crate::datapath::{
     clear_unpacker0_adcs, config_program, pack_tile_from_dst, state_id, thread_config,
     tile_unpack_config, unpack_datums_to_dst, unpack_tile_to_dst,
 };
+use crate::job::slot;
 use crate::l1::{PlanError, Requirements};
 use crate::runtime::SemaphoreInit;
 
@@ -110,10 +112,10 @@ fn math(node: Node, hand: Vec<Instruction>, take: Vec<Instruction>) -> Code {
                 p.and(LReg::L0, LReg::L3, LReg::L2);
                 p.if_(Cond::Eq0(LReg::L2), |p| p.mov(LReg::ZERO, LReg::L0));
                 p.if_(Cond::Less(LReg::L4, LReg::L2), |p| {
-                    p.mov(LReg::L3, LReg::L0)
+                    p.mov(LReg::L3, LReg::L0);
                 });
                 p.if_(Cond::LessEq(LReg::L5, LReg::L1), |p| {
-                    p.not(LReg::ZERO, LReg::L0)
+                    p.not(LReg::ZERO, LReg::L0);
                 });
             },
         ));
@@ -137,11 +139,11 @@ fn math(node: Node, hand: Vec<Instruction>, take: Vec<Instruction>) -> Code {
             p.if_(Cond::LessEq(LReg::L5, LReg::L0), |p| {
                 p.mov(LReg::L1, LReg::L2);
                 p.if_(Cond::Less(LReg::L5, LReg::L0), |p| {
-                    p.neg(LReg::L1, LReg::L2)
+                    p.neg(LReg::L1, LReg::L2);
                 });
             });
             p.if_(Cond::LessEq(LReg::L0, LReg::L4), |p| {
-                p.mov(LReg::L3, LReg::L2)
+                p.mov(LReg::L3, LReg::L2);
             });
             p.mov(LReg::L2, LReg::L0);
         },
@@ -152,7 +154,7 @@ fn math(node: Node, hand: Vec<Instruction>, take: Vec<Instruction>) -> Code {
     flags.for_each_row_group(32 * places.div_ceil(512) as u32, |p, o| {
         p.load(LReg::L0, Format::Int32, o);
         // -1 at or past the cut, else 0.
-        p.raw(encode::sfpgt(LReg::L5.index(), 0, 8).unwrap());
+        p.mark_above(LReg::L5, LReg::L0);
         p.iadd_imm(LReg::L0, 1, LReg::L0);
         p.store(LReg::L0, Format::Int32, o);
     });
@@ -169,15 +171,15 @@ fn math(node: Node, hand: Vec<Instruction>, take: Vec<Instruction>) -> Code {
 #[derive(Clone, Debug)]
 pub struct Layout {
     /// The dense row's tiles, scores or keys.
-    pub in_at: u64,
+    pub in_at: u32,
     /// The row's limit at datum 0 and the segment's first place at [`BASE_DATUM`]; the first level's.
-    pub limit_at: u64,
+    pub limit_at: u32,
     /// The places' ids, past the first level.
-    pub ids_at: u64,
+    pub ids_at: u32,
     /// The keys, then the kept places' keys.
-    pub keys_at: u64,
+    pub keys_at: u32,
     /// The flags, then the kept places' ids.
-    pub flags_at: u64,
+    pub flags_at: u32,
     keyed: Semaphore,
     packed: Semaphore,
     unpacked: Semaphore,
@@ -188,27 +190,22 @@ pub struct Layout {
 impl Layout {
     /// The fill that writes `first`, the segment's first place, where the kernel reads it.
     pub fn base_entry(&self, first: usize) -> [u32; 8] {
-        use tensix_isa::dm::{fill, op};
-        // All but the tile's first 31 rows.
-        let param = fill::param(31, 32);
-        [
-            op::FILL,
-            first as u32,
-            param,
-            self.limit_at as u32,
-            0,
-            0,
-            0,
-            0,
-        ]
+        Fill {
+            op: FillOp::Words,
+            value: first as u32,
+            // All but the tile's first 31 rows.
+            valid: tensix_isa::dm::fill::param(31, 32),
+            dst: self.limit_at,
+        }
+        .encode()
     }
 
     /// The entry that slides the job's kept places together, places past the kept `fill`.
     pub fn compact_entry(&self, node: Node, first: usize, fill: u32) -> [u32; 8] {
         Compact {
-            flags: self.flags_at as u32,
-            keys: if node.last { 0 } else { self.keys_at as u32 },
-            ids: if node.scores { 0 } else { self.ids_at as u32 },
+            flags: self.flags_at,
+            keys: if node.last { 0 } else { self.keys_at },
+            ids: if node.scores { 0 } else { self.ids_at },
             count: node.places as u32,
             first: first as u32,
             keep: kept(node.k) as u32,
@@ -277,10 +274,7 @@ pub fn roles(layout: &Layout, node: Node) -> crate::code::LoopedRoles {
     tile_unpack_config(&mut words, layout.in_at);
     unpack.extend(config_program(&words));
     for t in 0..n {
-        unpack.extend(unpack_tile_to_dst(
-            layout.in_at + t as u64 * TILE_SLOT,
-            64 * t as u32,
-        ));
+        unpack.extend(unpack_tile_to_dst(slot(layout.in_at, t), 64 * t as u32));
     }
     if node.scores {
         let limit = At::of(n).limit;
@@ -289,7 +283,7 @@ pub fn roles(layout: &Layout, node: Node) -> crate::code::LoopedRoles {
         }
     }
     unpack.extend(sync::post_after(Unit::Unpacker0, layout.unpacked));
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
 
     let (hand, taken) = match node.last {
         true => (Vec::new(), Vec::new()),
@@ -305,12 +299,9 @@ pub fn roles(layout: &Layout, node: Node) -> crate::code::LoopedRoles {
         .extend(sync::post_after(Unit::Sfpu, layout.computed));
 
     let mut pack = vec![state_id()];
-    let tiles_to = |pack: &mut Vec<Instruction>, at: u64| {
+    let tiles_to = |pack: &mut Vec<Instruction>, at: u32| {
         for t in 0..n {
-            pack.extend(pack_tile_from_dst(
-                at + t as u64 * TILE_SLOT + TILE_DATA,
-                64 * t as u32,
-            ));
+            pack.extend(pack_tile_from_dst(slot(at, t) + SLOT_DATA, 64 * t as u32));
         }
     };
     if !node.last {
@@ -320,7 +311,7 @@ pub fn roles(layout: &Layout, node: Node) -> crate::code::LoopedRoles {
     }
     pack.extend(sync::take(layout.computed, Before::PACKER));
     tiles_to(&mut pack, layout.flags_at);
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     (
         [unpack, math.ins, pack],
         [Vec::new(), math.loops, Vec::new()],
@@ -334,7 +325,7 @@ pub fn reference(row: &[f32], limit: usize, k: usize) -> Vec<u32> {
     at.sort_by(|&a, &b| {
         let (a, b) = (row[a as usize], row[b as usize]);
         match (a.is_nan(), b.is_nan()) {
-            (false, false) => b.partial_cmp(&a).unwrap(),
+            (false, false) => b.partial_cmp(&a).expect("neither is a NaN"),
             (a, b) => b.cmp(&a),
         }
     });

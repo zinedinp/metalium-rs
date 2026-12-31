@@ -47,27 +47,41 @@ use crate::tensor::{DramTensor, TensorError};
 use crate::trace::{TraceError, TraceId};
 
 /// Why a mesh trace operation was refused.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum MeshTraceError {
     /// A mesh capture is already open.
+    #[error("a mesh trace capture is already open")]
     Capturing,
     /// No mesh capture is open.
+    #[error("no mesh trace capture is open")]
     NotCapturing,
+    /// This chip has no session to capture ([`Fabric::enable_resident`]).
+    #[error("chip {0} of the fabric has no session to capture")]
+    NoSession(usize),
     /// No mesh trace by this id.
+    #[error("no mesh trace {0}: never made or released")]
     Unknown(u64),
     /// The capture ran no device work on any chip.
+    #[error("the mesh capture ran no device work")]
     Empty,
     /// A chip's session refused (`op` names what was being done).
+    #[error("mesh trace: chip {chip} {op}: {error}")]
     Session {
         chip: usize,
         op: &'static str,
         error: TensorError,
     },
     /// A transfer failed during the capture or a replay.
+    #[error("mesh trace: Ethernet transfer: {0}")]
     Transfer(String),
     /// The capture holds a transfer whose slots on `chip` no captured trace
     /// holds, so a free followed by an allocation could put another tensor
     /// where a replay's transfer reads or writes: not replayable faithfully.
+    #[error(
+        "mesh trace: transfer {transfer}'s {end} slots on chip {chip} are held by no \
+         captured trace there, so a replay could not keep them from being reused; \
+         run captured device work on chip {chip} after the transfer"
+    )]
     UnheldTransfer {
         /// Index of the transfer among the capture's transfers.
         transfer: usize,
@@ -76,33 +90,6 @@ pub enum MeshTraceError {
         end: &'static str,
     },
 }
-
-impl core::fmt::Display for MeshTraceError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            MeshTraceError::Capturing => write!(f, "a mesh trace capture is already open"),
-            MeshTraceError::NotCapturing => write!(f, "no mesh trace capture is open"),
-            MeshTraceError::Unknown(id) => write!(f, "no mesh trace {id}: never made or released"),
-            MeshTraceError::Empty => write!(f, "the mesh capture ran no device work"),
-            MeshTraceError::Session { chip, op, error } => {
-                write!(f, "mesh trace: chip {chip} {op}: {error}")
-            }
-            MeshTraceError::Transfer(e) => write!(f, "mesh trace: Ethernet transfer: {e}"),
-            MeshTraceError::UnheldTransfer {
-                transfer,
-                chip,
-                end,
-            } => write!(
-                f,
-                "mesh trace: transfer {transfer}'s {end} slots on chip {chip} are held by no \
-                 captured trace there, so a replay could not keep them from being reused; \
-                 run captured device work on chip {chip} after the transfer"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for MeshTraceError {}
 
 /// One transfer, as run: replayed with the same route and ranges.
 struct TransferStep {
@@ -198,6 +185,9 @@ impl<T: Transport> Fabric<T> {
     pub fn begin_mesh_trace(&mut self) -> Result<(), MeshTraceError> {
         if self.mesh.capture.is_some() {
             return Err(MeshTraceError::Capturing);
+        }
+        if let Some(chip) = self.without_session() {
+            return Err(MeshTraceError::NoSession(chip));
         }
         for chip in 0..self.chips.len() {
             if let Err(error) = self.chips[chip].session().begin_trace() {
@@ -483,7 +473,8 @@ impl<T: Transport> Fabric<T> {
                     // so no chip is left running behind the error.
                     for chip in queued {
                         if let Err(e) = self.chips[chip].session().sync() {
-                            failure.get_or_insert(session_error(chip, "failed a replay", e));
+                            failure
+                                .get_or_insert_with(|| session_error(chip, "failed a replay", e));
                         }
                     }
                     if let Some(e) = failure {

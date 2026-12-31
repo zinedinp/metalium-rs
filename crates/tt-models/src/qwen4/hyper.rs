@@ -192,7 +192,7 @@ impl<B: Backend> HyperConnection<B> {
 
 /// `layer` of a few rows (2 to `SLICED_ROWS`), each row its own product of its packed row: a routed
 /// product that chooses every block in order. The plain product of a few rows reads two faces of every
-/// tile of `K` on one unit (159 us at `[3, 8192] @ [8192, 4]` against 74 so, 2026-12-24). `layer`'s
+/// tile of `K` on one unit (159 us at `[3, 8192] @ [8192, 4]` against 74 so). `layer`'s
 /// own forward where the backend has no routed product.
 fn row_by_row<B: Backend>(layer: &Linear<B>, x: Tensor<B, 3>) -> Tensor<B, 3> {
     const BLOCK: usize = 32;
@@ -364,14 +364,14 @@ mod tests {
                 .collect();
             for f in 0..h {
                 let want = (0..s).map(|st| m[st * h + f] * xn[st * h + f]).sum::<f64>() / s as f64;
-                let got = mixed[tok * h + f] as f64;
+                let got = f64::from(mixed[tok * h + f]);
                 assert!(
                     (got - want).abs() <= 1e-5 * (1.0 + want.abs()),
                     "mixed {tok} {f}: {got} vs {want}"
                 );
             }
             for st in 0..s {
-                let got = w[tok * s + st] as f64;
+                let got = f64::from(w[tok * s + st]);
                 assert!(
                     (got - wv[st]).abs() <= 1e-5,
                     "w {tok} {st}: {got} vs {}",
@@ -379,7 +379,7 @@ mod tests {
                 );
                 for f in 0..h {
                     let want = row[st * h + f] + wv[st] * yv[tok * h + f];
-                    let got = written[tok * s * h + st * h + f] as f64;
+                    let got = f64::from(written[tok * s * h + st * h + f]);
                     assert!(
                         (got - want).abs() <= 1e-5 * (1.0 + want.abs()),
                         "x {tok} {st} {f}"

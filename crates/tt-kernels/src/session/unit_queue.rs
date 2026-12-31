@@ -1,5 +1,7 @@
 //! One unit's command queues: starting its movers, placing a segment's lists and programs, and sending them.
 
+use tensix_isa::dataflow::Release;
+use tensix_isa::dm::words;
 use tt_device::Transport;
 
 use super::barrier_wait::write_barrier_words;
@@ -8,6 +10,7 @@ use super::probes::unrepaired;
 use super::programs::{no_segment, place_programs, PlaceError};
 use super::segments::{fill_generations, Segment};
 use super::tuning::prefetch_cap;
+use super::unit::running;
 use super::{HostStage, QueuedList, Session, UNREPAIRED_SCATTERED};
 use crate::dm::DataMover;
 use crate::runtime;
@@ -21,26 +24,15 @@ impl<T: Transport> Session<T> {
         if self.units[u].resident.is_none() {
             self.prepare_unit(u)?;
         }
-        let trace_word = self.trace_word();
-        // A unit that starts during a profile samples NC's counters as the others do: without the
-        // table its pairs would go unsampled, and the counts would be the first units' alone.
-        let counters = self
-            .profiler
-            .as_ref()
-            .filter(|p| p.options.logs_nc())
-            .and_then(|p| Some((p.options.counters?, p.counter_generation)));
         let Session {
             dev,
             units,
             dram,
             profiling,
             barriers,
-            epoch,
-            release_rects,
-            l1_writes,
-            mover_arena,
-            column_weights,
-            split_barriers,
+            health,
+            bounds,
+            settings,
             ..
         } = self;
         let idle = units.iter().all(|u| u.queued.is_empty());
@@ -57,7 +49,7 @@ impl<T: Transport> Session<T> {
         if unit.mover.is_none() {
             // The barrier counter starts again below, and nothing the mover
             // was running survives: traces captured before are stale.
-            *epoch += 1;
+            health.epoch += 1;
             // NC may still be waiting on B's packet: it stops, and starts
             // again with B below.
             if let Some(nc) = unit.nc.take() {
@@ -82,15 +74,13 @@ impl<T: Transport> Session<T> {
             )?;
             nc.set_write_noc(dev, r.window(), crate::dm::WriteNoc::Noc1)?;
             let mut nc = nc;
-            nc.set_l1_writes(l1_writes.clone())?;
-            nc.set_arena(*mover_arena)?;
+            bounds.bind(&mut nc)?;
             if let Some(b) = unit.mover.as_mut() {
-                b.set_l1_writes(l1_writes.clone())?;
-                b.set_arena(*mover_arena)?;
-                if let Some(cap) = prefetch_cap(*column_weights) {
+                bounds.bind(b)?;
+                if let Some(cap) = prefetch_cap(settings.column_weights) {
                     b.set_prefetch_cap(dev, r.window(), cap)?;
                 }
-                b.set_split_barriers(dev, r.window(), *split_barriers)?;
+                b.set_split_barriers(dev, r.window(), settings.split_barriers)?;
                 // The `profile` image compiles split barriers out: there every barrier waits whole,
                 // so a profile's barrier and control are ~2 ms a step above the bench's.
             }
@@ -101,16 +91,23 @@ impl<T: Transport> Session<T> {
                 dev.write32(
                     r.window(),
                     unit.tile,
-                    tensix_isa::dm::credit_word(i) as u64,
+                    u64::from(tensix_isa::dm::credit_word(i)),
                     0,
                 )?;
             }
-            if profiling.is_some() {
+            if profiling.streams.is_some() {
                 clear_nc_log(dev, r.window(), unit.tile)?;
-                if let Some((table, generation)) = &counters {
-                    write_counter_table(dev, r.window(), unit.tile, table, *generation)?;
+                // It samples NC's counters as the units started before it do: without the table its
+                // pairs would go unsampled, and the counts would be the first units' alone.
+                if let Some((table, generation)) = profiling.counters() {
+                    write_counter_table(dev, r.window(), unit.tile, &table, generation)?;
                 }
-                dev.write32(r.window(), unit.tile, tensix_isa::dm::TRACE, trace_word)?;
+                dev.write32(
+                    r.window(),
+                    unit.tile,
+                    tensix_isa::dm::TRACE,
+                    profiling.trace_word().bits(),
+                )?;
                 dev.write32(r.window(), unit.tile, tensix_isa::dm::TRACE_WINDOW, 0)?;
             }
             // Unit 0's tile holds the barrier counter, and L1 keeps whatever
@@ -122,8 +119,8 @@ impl<T: Transport> Session<T> {
             if u == 0 {
                 debug_assert!(idle, "the coordinator restarted under queued barriers");
                 let w = r.window();
-                write_barrier_words(dev, w, &tiles, release_rects.as_deref())?;
-                *barriers = 0;
+                write_barrier_words(dev, w, &tiles, barriers.release_rects.as_deref())?;
+                barriers.arrivals = 0;
                 // Every tile's last target was on the old count; with nothing
                 // queued, none of them has anything to wait for.
                 for unit in units.iter_mut() {
@@ -134,10 +131,6 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
-    /// Queue one segment on unit `u`: its programs placed (and pinned until
-    /// the queue drains), its kernels reserved, its list enqueued. A kernel
-    /// that would write what queued runs read (`Resident::needs_idle`) waits
-    /// for the unit to drain first, as does a full program cache.
     /// Place `seg`'s programs in unit `u`'s cache, pinned (`place_programs`), draining the unit
     /// first where what its queued lists pin leaves no room: each kernel's three addresses.
     fn place_segment(
@@ -145,87 +138,36 @@ impl<T: Transport> Session<T> {
         u: usize,
         seg: &Segment,
     ) -> Result<Vec<[(u32, u32); 3]>, TensorError> {
-        let placed = {
-            let Session {
-                dev,
-                units,
-                ttinsn,
-                op_label,
-                ..
-            } = self;
-            let unit = &mut units[u];
-            let w = unit.resident.as_ref().unwrap().window();
-            let in_flight = !unit.queued.is_empty();
-            match place_programs(
-                dev,
-                w,
-                unit.tile,
-                &mut unit.programs,
-                seg,
-                in_flight,
-                *ttinsn,
-                op_label,
-            ) {
-                Ok(p) => Ok(p),
-                Err(PlaceError::Full) => Err(None),
-                Err(PlaceError::Failed(e)) => Err(Some(e)),
-            }
-        };
-        let refused = match placed {
-            Ok(p) => return Ok(p),
-            Err(None) => {
-                let d0 = self.mark();
+        let refused = match self.try_place(u, seg) {
+            Ok(placed) => return Ok(placed),
+            Err(PlaceError::Full) => {
+                let start = self.mark();
                 self.drain_unit(u)?;
-                self.stage(HostStage::Drain, d0);
-                let Session {
-                    dev,
-                    units,
-                    ttinsn,
-                    op_label,
-                    ..
-                } = self;
-                let unit = &mut units[u];
-                let w = unit.resident.as_ref().unwrap().window();
-                match place_programs(
-                    dev,
-                    w,
-                    unit.tile,
-                    &mut unit.programs,
-                    seg,
-                    false,
-                    *ttinsn,
-                    op_label,
-                ) {
-                    Ok(p) => return Ok(p),
-                    Err(e) => TensorError::from(e),
+                self.stage(HostStage::Drain, start);
+                match self.try_place(u, seg) {
+                    Ok(placed) => return Ok(placed),
+                    Err(e) => e.into(),
                 }
             }
-            Err(Some(e)) => e,
+            Err(PlaceError::Failed(e)) => e,
         };
         // Refused with the unit drained, for the capture's own programs: a new program segment
         // makes them evictable, and the list is placed again.
         if let Err(why) = self.segment_break(u, &refused) {
             return Err(no_segment(refused, &why));
         }
+        Ok(self.try_place(u, seg)?)
+    }
+
+    fn try_place(&mut self, u: usize, seg: &Segment) -> Result<Vec<[(u32, u32); 3]>, PlaceError> {
         let Session {
             dev,
             units,
-            ttinsn,
-            op_label,
+            settings,
+            next_op,
             ..
         } = self;
-        let unit = &mut units[u];
-        let w = unit.resident.as_ref().unwrap().window();
-        Ok(place_programs(
-            dev,
-            w,
-            unit.tile,
-            &mut unit.programs,
-            seg,
-            false,
-            *ttinsn,
-            op_label,
-        )?)
+        place_programs(dev, &mut units[u], seg, settings.ttinsn, next_op.label)
     }
 
     /// Begin a program segment on unit `u` for the capture in progress, which `refused` says
@@ -238,7 +180,7 @@ impl<T: Transport> Session<T> {
     /// nothing done, outside a capture, with segments off ([`Session::set_program_segments`]) or
     /// for any other refusal: why, for the refusal to say.
     pub(super) fn segment_break(&mut self, u: usize, refused: &TensorError) -> Result<(), String> {
-        if !self.program_segments {
+        if !self.settings.program_segments {
             return Err(
                 "program segments are off (`Session::set_program_segments`, or a \
                         measured candidate's capture)"
@@ -249,11 +191,9 @@ impl<T: Transport> Session<T> {
         if queued > 0 {
             return Err(format!("{queued} lists are still queued on the unit"));
         }
-        let packed = self.cleared.contains(&u);
-        let cleared = packed && !unrepaired(UNREPAIRED_SCATTERED);
-        let uncleared = match packed {
-            true => "the repair is off (`probe_unrepaired`)",
-            false => self.uncleared,
+        let cleared = match unrepaired(UNREPAIRED_SCATTERED) {
+            true => (self.clears.cleared(u)).and(Err("the repair is off (`probe_unrepaired`)")),
+            false => self.clears.cleared(u),
         };
         let Some(c) = self.capture.as_mut() else {
             return Err("no capture is in progress".into());
@@ -262,12 +202,13 @@ impl<T: Transport> Session<T> {
         match refused {
             TensorError::Trace(TraceError::ProgramsCrowded(_)) => {}
             TensorError::Trace(TraceError::ProgramsScattered(_))
-                if cleared || uc.program_segments > 0 => {}
+                if cleared.is_ok() || uc.program_segments > 0 => {}
             TensorError::Trace(TraceError::ProgramsScattered(_)) => {
-                self.scattered.insert(u);
+                self.clears.note_scattered(u);
                 return Err(format!(
                     "scattered, the capture has begun none, and its caches were not cleared for \
-                     it ({uncleared}): taken again in cleared caches, it begins one"
+                     it ({}): taken again in cleared caches, it begins one",
+                    cleared.err().unwrap_or_default()
                 ));
             }
             _ => return Err("refused for something other than room".into()),
@@ -292,11 +233,7 @@ impl<T: Transport> Session<T> {
         uc.program_segments += 1;
         cache.unprotect_all();
         // A paused capture's programs stay protected (`Session::end_trace` does the same).
-        for frame in &self.paused_protected {
-            for &at in frame.get(u).into_iter().flatten() {
-                cache.protect(at);
-            }
-        }
+        self.paused.protect(u, cache);
         Ok(())
     }
 
@@ -349,6 +286,10 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
+    /// Queue one segment on unit `u`: its programs placed (and pinned until
+    /// the queue drains), its kernels reserved, its list enqueued. A kernel
+    /// that would write what queued runs read (`Resident::needs_idle`) waits
+    /// for the unit to drain first, as does a full program cache.
     pub(super) fn enqueue_segment(
         &mut self,
         u: usize,
@@ -371,12 +312,9 @@ impl<T: Transport> Session<T> {
         let kernel = seg.kernel();
         let start = self.mark();
         if let Some(kernel) = &kernel {
-            let idle = {
-                let Session { dev, units, .. } = self;
-                let r = units[u].resident.as_ref().unwrap();
-                r.needs_idle(dev, kernel, seg.resident)
-            };
-            if idle {
+            let Session { dev, units, .. } = self;
+            let (r, _) = units[u].started()?;
+            if r.needs_idle(dev, kernel, seg.resident) {
                 self.stage(HostStage::IdleCheck, start);
                 let start = self.mark();
                 self.drain_unit(u)?;
@@ -387,16 +325,13 @@ impl<T: Transport> Session<T> {
         }
         let start = self.mark();
         if seg.streaming && seg.entries[0][3] == 2 {
-            self.pipelined += seg.programs.len() as u64;
+            self.counters.pipelined += seg.programs.len() as u64;
         }
         let mut entries = seg.entries.clone();
         if seg.resident && !seg.kernels.is_empty() {
             let placed = self.place_segment(u, seg)?;
             for (&at, p) in seg.kernels.iter().zip(placed) {
-                for (t, (addr, len)) in p.into_iter().enumerate() {
-                    entries[at][2 + 2 * t] = addr;
-                    entries[at][3 + 2 * t] = len;
-                }
+                words::Kernel::edit(&mut entries[at], |k| k.programs = p);
             }
         }
         self.stage(HostStage::Place, start);
@@ -405,19 +340,18 @@ impl<T: Transport> Session<T> {
             // A capture's own setup runs from the program cache, never role 0's fixed slot: the
             // slots are trace data while a capture plans into them (`tensix_isa::l1::TRACE_ARENA`).
             if self.capture.is_some() {
-                let r = self.units[u].resident.as_ref().unwrap();
+                let (r, _) = self.units[u].started()?;
                 if let Some(setup) = r.pending_setup(kernel)? {
                     let at = self.place_program(u, &setup)?;
                     let words = setup.iter().map(|i| i.word()).collect();
-                    let r = self.units[u].resident.as_mut().unwrap();
-                    r.setup_from_cache(words, at as u32);
+                    let (r, _) = self.units[u].started()?;
+                    r.setup_from_cache(words, crate::l1::address(at));
                 }
             }
             let Session {
                 dev, units, images, ..
             } = self;
-            let unit = &mut units[u];
-            let r = unit.resident.as_mut().unwrap();
+            let (r, _) = units[u].started()?;
             let generations = r.reserve(
                 dev,
                 images,
@@ -430,8 +364,7 @@ impl<T: Transport> Session<T> {
         }
         if self.capture.is_some() {
             if let Err(e) = self.capture_segment(u, seg, &entries) {
-                let r = self.units[u].resident.as_mut().unwrap();
-                if !seg.programs.is_empty() {
+                if let (false, Ok((r, _))) = (seg.programs.is_empty(), self.units[u].started()) {
                     let _ = r.reserved_done(&mut self.dev, false);
                 }
                 return Err(e);
@@ -439,15 +372,11 @@ impl<T: Transport> Session<T> {
         }
         self.stage(HostStage::Reserve, start);
         let start = self.mark();
-        let checked = self.units[u].mover.as_ref().unwrap().check_list(&entries);
+        let checked = self.units[u].started()?.1.check_list(&entries);
         self.stage(HostStage::Check, start);
         let start = self.mark();
         let Session { dev, units, .. } = self;
-        let unit = &mut units[u];
-        let (r, m) = (
-            unit.resident.as_mut().unwrap(),
-            unit.mover.as_mut().unwrap(),
-        );
+        let (r, m) = units[u].started()?;
         // A list that fails its check is never written.
         let enqueued = match checked {
             Ok(()) => m.enqueue_checked(dev, r.window(), &entries),
@@ -456,11 +385,10 @@ impl<T: Transport> Session<T> {
         self.stage(HostStage::List, start);
         let Session { dev, units, .. } = self;
         let unit = &mut units[u];
-        let r = unit.resident.as_mut().unwrap();
         let number = match enqueued {
             Ok(n) => n,
             Err(e) => {
-                if !seg.programs.is_empty() {
+                if let (false, Ok((r, _))) = (seg.programs.is_empty(), unit.started()) {
                     let _ = r.reserved_done(dev, false);
                 }
                 return Err(e.into());
@@ -479,15 +407,10 @@ impl<T: Transport> Session<T> {
         } else if seg.streaming {
             self.dataflow.regions += 1;
             self.dataflow.batches += seg.programs.len() as u64;
-            for entry in seg
-                .entries
-                .iter()
-                .filter(|e| e[0] == tensix_isa::dm::op::RELEASED)
-            {
-                if entry[2] != 0 {
-                    self.dataflow.pack_waits += 1;
-                } else {
-                    self.dataflow.release_waits += 1;
+            for wait in seg.entries.iter().filter_map(words::Released::of) {
+                match wait.which {
+                    Release::Written => self.dataflow.release_waits += 1,
+                    _ => self.dataflow.pack_waits += 1,
                 }
             }
         }
@@ -505,8 +428,9 @@ impl<T: Transport> Session<T> {
             .as_ref()
             .ok_or_else(|| TensorError::Shape("GDDR is not enabled".into()))?;
         let unit = &mut units[u];
-        let window = unit.resident.as_ref().unwrap().window();
-        let nc = DataMover::start_on(
+        let roles = running(unit.resident.as_ref(), unit.tile)?;
+        let window = roles.window();
+        let mut nc = DataMover::start_on(
             dev,
             window,
             unit.tile,
@@ -515,9 +439,7 @@ impl<T: Transport> Session<T> {
             d.nc_image,
         )?;
         nc.set_write_noc(dev, window, crate::dm::WriteNoc::Noc1)?;
-        let mut nc = nc;
-        nc.set_l1_writes(self.l1_writes.clone())?;
-        nc.set_arena(self.mover_arena)?;
+        self.bounds.bind(&mut nc)?;
         unit.nc = Some(nc);
         Ok(())
     }

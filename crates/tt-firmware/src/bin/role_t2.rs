@@ -7,8 +7,8 @@
 #![no_std]
 #![no_main]
 
-use tt_firmware::corpus;
 use tensix_isa::tensix::{RiscvT2, Thread2};
+use tt_firmware::corpus;
 
 #[no_mangle]
 pub extern "Rust" fn firmware_main() -> ! {

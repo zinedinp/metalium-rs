@@ -4,7 +4,7 @@ use tt_device::Transport;
 
 use super::{Session, StoredRegion};
 use crate::tensor::TensorError;
-use crate::trace::{self, TraceError, TraceId};
+use crate::trace::{self, TraceId};
 
 /// Each unit's `CALL`s of a trace (channel, offset, entries) and its program store's piece count
 /// (`Session::probe_trace_calls`).
@@ -15,17 +15,14 @@ impl<T: Transport> Session<T> {
     /// barrier counts the units the op ran on.
     #[doc(hidden)]
     pub fn trace_arrivals(&self, id: TraceId) -> Result<u32, TensorError> {
-        self.traces
-            .get(&id.0)
-            .map(|t| t.barriers)
-            .ok_or_else(|| TraceError::Unknown(id.0).into())
+        Ok(self.traces.find(id)?.barriers)
     }
 
     /// For each unit, the `BARRIER` entries in trace `id`'s stream: `[arrivals, waits, the
     /// barriers both stand for]` (`None` for a unit the trace does not run on).
     #[doc(hidden)]
     pub fn trace_barrier_entries(&self, id: TraceId) -> Result<Vec<Option<[u32; 3]>>, TensorError> {
-        let t = self.traces.get(&id.0).ok_or(TraceError::Unknown(id.0))?;
+        let t = self.traces.find(id)?;
         Ok(t.units
             .iter()
             .map(|u| u.as_ref().map(|u| u.barriers))
@@ -34,17 +31,14 @@ impl<T: Transport> Session<T> {
 
     /// The ops trace `id` captured, in order (`crate::trace::OpRecord`).
     pub fn trace_ops(&self, id: TraceId) -> Result<&[trace::OpRecord], TensorError> {
-        self.traces
-            .get(&id.0)
-            .map(|t| &t.ops[..])
-            .ok_or(TraceError::Unknown(id.0).into())
+        Ok(&self.traces.find(id)?.ops)
     }
 
     /// Entries in each reader and writer section trace `id` stores in GDDR, per
     /// unit and then per packet (reader, writer), chunk padding included. The
     /// mover fetches a section [`tensix_isa::dm::TRACE_CHUNK_ENTRIES`] at a time.
     pub fn trace_sections(&self, id: TraceId) -> Result<Vec<Vec<u32>>, TensorError> {
-        let t = self.traces.get(&id.0).ok_or(TraceError::Unknown(id.0))?;
+        let t = self.traces.find(id)?;
         Ok(t.units
             .iter()
             .map(|u| u.as_ref().map_or_else(Vec::new, |u| u.sections.clone()))
@@ -62,13 +56,16 @@ impl<T: Transport> Session<T> {
         self.sync()?;
         let ranges: Vec<Option<Vec<tensix_isa::dram::DramRange>>> = self
             .traces
-            .get(&id.0)
-            .ok_or(TraceError::Unknown(id.0))?
+            .find(id)?
             .units
             .iter()
             .map(|u| {
-                u.as_ref()
-                    .map(|u| u.stream.iter().filter_map(|p| p.region()).collect())
+                u.as_ref().map(|u| {
+                    u.stream
+                        .iter()
+                        .filter_map(crate::tensor::Slots::region)
+                        .collect()
+                })
             })
             .collect();
         let Session { dev, dram, .. } = self;
@@ -87,7 +84,7 @@ impl<T: Transport> Session<T> {
                         bytes.extend(b);
                     }
                     let first = pieces.first().expect("a stored stream");
-                    Ok((first.channel().index() as u32, first.offset(), bytes))
+                    Ok((u32::from(first.channel().index()), first.offset(), bytes))
                 })
                 .transpose()
             })
@@ -99,7 +96,7 @@ impl<T: Transport> Session<T> {
     /// Dev-facing.
     #[doc(hidden)]
     pub fn probe_trace_calls(&self, id: TraceId) -> Result<TraceCalls, TensorError> {
-        let t = self.traces.get(&id.0).ok_or(TraceError::Unknown(id.0))?;
+        let t = self.traces.find(id)?;
         Ok(t.units
             .iter()
             .map(|u| u.as_ref().map(|u| (u.calls.clone(), u.program_store.len())))
@@ -115,7 +112,7 @@ impl<T: Transport> Session<T> {
         &self,
         id: TraceId,
     ) -> Result<Vec<Option<trace::UnitFootprint>>, TensorError> {
-        let t = self.traces.get(&id.0).ok_or(TraceError::Unknown(id.0))?;
+        let t = self.traces.find(id)?;
         Ok(t.units
             .iter()
             .zip(&self.units)
@@ -152,8 +149,8 @@ impl<T: Transport> Session<T> {
                     program_store_bytes: ut
                         .program_store
                         .iter()
-                        .filter_map(|p| p.region())
-                        .map(|r| r.len())
+                        .filter_map(crate::tensor::Slots::region)
+                        .map(tensix_isa::dram::DramRange::len)
                         .sum(),
                     programs: match ut.stream_programs.is_empty() {
                         true => ut.programs.len() as u32,
@@ -178,7 +175,7 @@ impl<T: Transport> Session<T> {
                             .map(|(_, words, _)| words.len() as u64 * 4)
                             .sum()
                     },
-                    store_by_hash_bytes: by_hash.iter().map(|&(_, b)| b as u64).sum(),
+                    store_by_hash_bytes: by_hash.iter().map(|&(_, b)| u64::from(b)).sum(),
                     store_hashes: by_hash,
                     cache_held_bytes: unit.programs.held_bytes(),
                     cache_bytes: region.end - region.base,

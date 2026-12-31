@@ -4,6 +4,8 @@
 //! `serde_json` is the one dependency. For a handful of calls it runs `curl`, `sha256sum` and `rustfmt` rather
 //! than pulling an HTTP stack, a hash crate and a formatter into the workspace.
 
+#![forbid(unsafe_code)]
+
 use std::process::ExitCode;
 
 use cli::{Args, Command};
@@ -15,10 +17,12 @@ mod card_links;
 mod cli;
 mod cmd;
 mod conformance;
+mod features;
 mod fetch;
 mod fw_size;
 mod gen_burn;
 mod json;
+mod miri;
 mod pin;
 mod pipeline_report;
 mod plan;
@@ -31,6 +35,7 @@ mod silicon;
 mod sim;
 mod spec;
 mod testrun;
+mod toml;
 mod util;
 
 /// A task: what it accepts and what it does.
@@ -98,9 +103,11 @@ const TASKS: &[Task] = &[
     simple("check-no-sim-in-ship", &[], |_| {
         ship::check_no_sim_in_ship()
     }),
+    simple("check-features", &[], |_| features::check()),
     simple("check-no-flex-in-backend", &[], |_| {
         ship::check_no_flex_in_backend()
     }),
+    task(miri::COMMAND, miri::run),
     task(sim::COMMAND, sim::run),
     task(silicon::COMMAND, silicon::run),
     task(silicon::BENCH_COMMAND, silicon::bench),
@@ -205,6 +212,9 @@ tasks:
                           trait method native, composed or unsupported, with a
                           disposition for every unsupported one; --check also
                           fails on a missing or stale disposition
+  check-features          clippy on the builds that a check of the whole workspace does
+                          not make: the shipped crates by themselves, and the crates
+                          with the features listed in xtask/src/features.rs
   check-no-flex-in-backend assert burn-tt has no Flex dependency, including tests
   check-no-sim-in-ship    assert tt-ttsim is absent from shippable dependency graphs
   check-quality [--tighten | --list [<crate>]...]
@@ -212,6 +222,8 @@ tasks:
                           undocumented unsafe and file lengths against the ceilings in
                           xtask/quality-ratchet.toml, and dead references in the
                           documentation; `cargo xtask check-quality --help`
+  miri [options]          the unit tests that prove the workspace's `unsafe` code,
+                          under Miri; `cargo xtask miri --help` for options
   sim [options]           run the workspace's tests on the simulator, many at a
                           time; `cargo xtask sim --help` for options
   silicon [options]       run the silicon suite one test per process, with an

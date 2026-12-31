@@ -14,8 +14,8 @@
 #![no_std]
 #![no_main]
 
-use tt_firmware::corpus;
 use tensix_isa::tensix::{RiscvT1, Thread1};
+use tt_firmware::corpus;
 
 /// T1 because ttsim models the RISC-V view of `Dst` only for it (divergence row
 /// 12). `corpus_t0` is the silicon image; see `tt_firmware::corpus`.

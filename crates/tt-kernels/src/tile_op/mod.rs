@@ -3,7 +3,7 @@
 //! numeric contract, so that distribution, blocking, allocation, channels, the role split and
 //! lowering are written once for every op (its H6).
 //!
-//! - [`TileOp`] is the description. Its constructors ([`eltwise`], [`reduce`], [`matmul()`]) check what a client accepts
+//! - [`TileOp`] is the description. Its constructors ([`eltwise`], [`reduce`], [`matmul::TileProduct`]) check what a client accepts
 //!   and build it; nothing past them names a client.
 //! - [`Microkernel`] is the only op-specific code a pass calls: how many items a run of the body
 //!   holds, what L1 a run needs, and its role programs over the L1 it was given.
@@ -37,9 +37,8 @@ mod reduce;
 pub mod reuse;
 mod sfpu;
 
-pub(crate) use matmul::matmul;
 pub use reduce::reduce;
-pub use sfpu::{cast, eltwise, eltwise_as, eltwise_spread};
+pub use sfpu::{cast, eltwise, eltwise_as, eltwise_spread, eltwise_with_number};
 
 /// Apply a decision of the L2 graph's passes ([`crate::graph::Decision`]). G0 has none to apply.
 fn apply(d: crate::graph::Decision) {
@@ -157,13 +156,20 @@ pub enum Dim {
         wrap: Option<usize>,
     },
     Fixed,
+    /// Columns of an operand of `of` tiles that all hold the same datums (with `rows: Dim::Fixed`): one of
+    /// them is read for every index, and which one is the deal's choice. Each run reads the tile of its
+    /// turn, so that the units, which all start on it at once, ask as many channels as it has tiles
+    /// (`crate::tensor::Number`).
+    AnyOf {
+        of: usize,
+    },
     /// Rows of a **column-block** operand (with `cols: Dim::Fixed`, its one tile column) over an
     /// element-wise domain of two parallel iterators: the domain's item `(i, j)` reads the
     /// operand's tile row `i (ct / by) + j / by` (`ct` the domain's tile columns, a multiple of
     /// `by`): each of its tiles stands beside `by` consecutive tiles of one of the domain's tile
     /// rows. A per-row value for each block of `by` tile columns (a mixture-of-experts layer's
     /// weight for each expert's block, `tensor::spread_cols`'s layout), read as the mover's
-    /// column broadcast counts it over a grid `by` tiles wide (`record::READ_RUN_COL_AS_IT_LIES`).
+    /// column broadcast counts it over a grid `by` tiles wide (`record::ReadRunFlags::COL_AS_IT_LIES`).
     Blocks {
         by: usize,
     },
@@ -177,7 +183,7 @@ impl Dim {
     fn iter(self) -> Option<usize> {
         match self {
             Dim::Iter { iter, .. } => Some(iter),
-            Dim::Fixed | Dim::Blocks { .. } => None,
+            Dim::Fixed | Dim::AnyOf { .. } | Dim::Blocks { .. } => None,
         }
     }
 }
@@ -229,7 +235,7 @@ pub struct Access {
     pub map: TileMap,
     pub elem: Elem,
     /// A ragged last tile row is read only to the rows that hold data, where the mover can
-    /// (`tensix_isa::dm::record::gather_rows`); otherwise whole tiles.
+    /// (`tensix_isa::dm::record::GatherWord::rows`); otherwise whole tiles.
     pub live_rows: bool,
 }
 
@@ -258,17 +264,17 @@ pub const MAX_OPERANDS: usize = 3;
 pub struct RunCode {
     /// Each operand's first slot, `None` for one the body reads no tiles of (or past the
     /// operands it has).
-    pub operands: [Option<u64>; MAX_OPERANDS],
+    pub operands: [Option<u32>; MAX_OPERANDS],
     /// Where a chunk reloads its item's partial ([`Combine::GddrPartials`]).
-    pub prior: Option<u64>,
+    pub prior: Option<u32>,
     /// The results' first slot.
-    pub out: u64,
+    pub out: u32,
     /// The results' slot stride, where a run is a block ([`Microkernel::block`]).
-    pub stride: u64,
+    pub stride: u32,
     /// Where a block's first operand is held for more terms than the chunk's: the terms its
     /// slots hold and their first slot (read once and kept while they repeat on a unit). `None`:
     /// the chunk's terms, at its slot in [`RunCode::operands`].
-    pub resident: Option<(std::ops::Range<usize>, u64)>,
+    pub resident: Option<(std::ops::Range<usize>, u32)>,
     pub mop: [Option<MopConfig>; 3],
     pub init: Vec<SemaphoreInit>,
     pub programs: Programs,
@@ -332,7 +338,7 @@ pub trait Microkernel {
     }
     /// Whether the body takes operand `o`, laid by column in GDDR, into its slots by column (each
     /// column's `K` tiles consecutive), so that its gathers read it a column a request
-    /// (`record::REF_L1_BY_COLUMN`). The lowering marks the gathers where this says so, and only
+    /// (`record::RefMarks::L1_BY_COLUMN`). The lowering marks the gathers where this says so, and only
     /// there: the body's kernels and the mover must agree on the order.
     fn by_column(&self, o: usize) -> bool {
         let _ = o;
@@ -472,8 +478,10 @@ impl TileOp {
                         )));
                     }
                 }
-                if d == (Dim::Blocks { by: 0 }) {
-                    return Err(TensorError::Shape("column blocks of 0 tiles".into()));
+                if d == (Dim::Blocks { by: 0 }) || d == (Dim::AnyOf { of: 0 }) {
+                    return Err(TensorError::Shape(format!(
+                        "a tile map {d:?} over no tiles"
+                    )));
                 }
             }
         }
@@ -577,7 +585,7 @@ impl TileOp {
         let tile = self.describe(&deal);
         // In a planned capture, what the L2 graph's passes decided for this tile op, held to its
         // layout in the plan pass (`crate::graph::Decisions`): a moved layout refuses the capture.
-        let decided = crate::graph::decision_for(tile.layout_hash())
+        let decided = crate::plan_context::decision_for(tile.layout_hash())
             .map_err(|e| TensorError::Trace(crate::trace::TraceError::Planned(e.to_string())))?;
         if let Some(d) = decided {
             apply(d);
@@ -608,9 +616,10 @@ impl TileOp {
         let depth = channels::check(self, deal)?;
         let mut jobs = lower::jobs(self, deal, units, first)?;
         if let (Some(shared), Some(share)) = (&deal.shared, &self.share) {
+            let seats = reuse::Seats::new(units, first, &share.tiles)?;
             match share.multicast {
-                Some(_) => multicast::push(&mut jobs, units, first, shared, &share.tiles)?,
-                None => reuse::pull(&mut jobs, units, first, shared, &share.tiles, share.early)?,
+                Some(_) => multicast::push(&mut jobs, seats, shared)?,
+                None => reuse::pull(&mut jobs, seats, shared, share.early)?,
             }
         }
         // The streams are as deep as the session will make them: two where a job's kernels are

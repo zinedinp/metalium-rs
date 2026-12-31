@@ -5,9 +5,10 @@ use super::form::{Arithmetic, KernelForm};
 use super::items::matmul_items_reloading;
 use super::layout::{matmul_requirements_placed, Layout, Slots};
 use super::probes::PROBE_FP32_ROW_STRIDES;
+use super::reload::ReloadSemaphores;
 use super::{MatmulSemaphores, OutputTile};
 use tensix_isa::isa::Instruction;
-use tensix_isa::sync::Semaphore;
+use tensix_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
 /// `outputs` with each pair's `A` tile where a packed `A` ([`crate::tensor::pack_row`]) holds
 /// it: its packed tiles read into the slots from `a_at` (a [`tensix_isa::dm::TILE_SLOT`] apart in
@@ -21,9 +22,9 @@ use tensix_isa::sync::Semaphore;
 /// rows, which only reach output rows past the one a packed product has.
 pub fn packed_a_pairs(
     outputs: &[OutputTile],
-    a_at: u64,
+    a_at: u32,
     k0: usize,
-    row_bytes: u64,
+    row_bytes: u32,
 ) -> Vec<OutputTile> {
     packed_a_pairs_from(outputs, a_at, k0 / 32, k0, row_bytes)
 }
@@ -32,10 +33,10 @@ pub fn packed_a_pairs(
 /// K-streamed product's whole packed `A`, `first` 0).
 pub fn packed_a_pairs_from(
     outputs: &[OutputTile],
-    a_at: u64,
+    a_at: u32,
     first: usize,
     k0: usize,
-    row_bytes: u64,
+    row_bytes: u32,
 ) -> Vec<OutputTile> {
     let row_bytes = match PROBE_FP32_ROW_STRIDES.load(std::sync::atomic::Ordering::Relaxed) {
         true => 64,
@@ -50,12 +51,10 @@ pub fn packed_a_pairs_from(
                 .enumerate()
                 .map(|(q, &(_, b))| {
                     let kk = k0 + q;
-                    let tile = (kk / 32 - first) as u64;
-                    let r = (kk % 32) as u64;
-                    let a = a_at
-                        + tile * tensix_isa::dm::TILE_SLOT
-                        + (r / 16) * 32 * row_bytes
-                        + (r % 16) * row_bytes;
+                    let tile = (kk / 32 - first) as u32;
+                    let r = (kk % 32) as u32;
+                    let a =
+                        a_at + tile * SLOT_BYTES + (r / 16) * 32 * row_bytes + (r % 16) * row_bytes;
                     (a, b)
                 })
                 .collect(),
@@ -67,9 +66,8 @@ pub fn packed_a_pairs_from(
 /// Continuation state: the prior FP32 tile and the two-way reset/load handshake.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Reload {
-    pub prior: u64,
-    pub cleared: Semaphore,
-    pub loaded: Semaphore,
+    pub prior: u32,
+    pub reload: ReloadSemaphores,
 }
 
 /// One-output K block, with a separate prior tile and declared handshakes.
@@ -110,8 +108,7 @@ pub(crate) fn k_block_requirements(
     let mut m = matmul_requirements_placed([1, kt, 1], a_slots, false, slots);
     m.req
         .scratch("matmul prior", tensix_isa::dm::TILE_SLOT, 64, 0..1);
-    m.req.semaphore("matmul cleared", 0, 0..1);
-    m.req.semaphore("matmul loaded", 0, 0..1);
+    ReloadSemaphores::declare(&mut m.req);
     m.req
 }
 
@@ -123,9 +120,9 @@ pub(crate) fn k_block_placed(kt: usize, slots: Slots, l1: &crate::l1::Placed) ->
         b_at,
         outputs: vec![OutputTile {
             pairs: (0..kt)
-                .map(|k| (a_at + k as u64 * slots.a, b_at + k as u64 * slots.b))
+                .map(|k| (a_at + k as u32 * slots.a, b_at + k as u32 * slots.b))
                 .collect(),
-            out: l1.addr("matmul out") + tensix_isa::dm::TILE_DATA,
+            out: l1.addr("matmul out") + SLOT_DATA,
         }],
         sems: MatmulSemaphores::placed(l1),
         init: l1.semaphore_init(),
@@ -134,8 +131,7 @@ pub(crate) fn k_block_placed(kt: usize, slots: Slots, l1: &crate::l1::Placed) ->
         layout,
         Reload {
             prior: l1.addr("matmul prior"),
-            cleared: l1.semaphore("matmul cleared"),
-            loaded: l1.semaphore("matmul loaded"),
+            reload: ReloadSemaphores::placed(l1),
         },
     )
 }
@@ -148,15 +144,14 @@ pub(crate) fn k_block_placed(kt: usize, slots: Slots, l1: &crate::l1::Placed) ->
 /// chunk is written out.
 #[derive(Clone, Debug)]
 pub(crate) struct StreamLayout {
-    pub a_at: u64,
-    pub b_at: [u64; 2],
+    pub a_at: u32,
+    pub b_at: [u32; 2],
     /// `B`'s tiles apart ([`SrcRoute::b_slot`]).
-    pub b_slot: u64,
+    pub b_slot: u32,
     /// Each half's output slot (its first byte: the packer writes past the header).
-    pub out: [u64; 2],
+    pub out: [u32; 2],
     pub sems: MatmulSemaphores,
-    pub cleared: Semaphore,
-    pub loaded: Semaphore,
+    pub reload: ReloadSemaphores,
     pub init: Vec<crate::runtime::SemaphoreInit>,
 }
 
@@ -168,14 +163,14 @@ impl StreamLayout {
         c: usize,
         k0: usize,
         kq: usize,
-        row_bytes: u64,
+        row_bytes: u32,
     ) -> (Layout, Option<Reload>) {
         let h = c % 2;
         let outputs = vec![OutputTile {
             pairs: (0..kq)
-                .map(|q| (self.a_at, self.b_at[h] + q as u64 * self.b_slot))
+                .map(|q| (self.a_at, self.b_at[h] + q as u32 * self.b_slot))
                 .collect(),
-            out: self.out[h] + tensix_isa::dm::TILE_DATA,
+            out: self.out[h] + SLOT_DATA,
         }];
         let layout = Layout {
             a_at: self.a_at,
@@ -186,8 +181,7 @@ impl StreamLayout {
         };
         let reload = (c > 0).then_some(Reload {
             prior: self.out[1 - h],
-            cleared: self.cleared,
-            loaded: self.loaded,
+            reload: self.reload,
         });
         (layout, reload)
     }
@@ -198,7 +192,7 @@ impl StreamLayout {
 pub(crate) fn k_stream_layout(
     kq: usize,
     a_slots: usize,
-    b_slot: u64,
+    b_slot: u32,
 ) -> Result<StreamLayout, crate::runtime::RunError> {
     use tensix_isa::dm::TILE_SLOT;
     let req = std::sync::Arc::new(k_stream_requirements(kq, a_slots, b_slot));
@@ -206,7 +200,7 @@ pub(crate) fn k_stream_layout(
         .plan(crate::l1::arena())
         .map_err(|_| crate::runtime::RunError::DoesNotFit {
             what: "a K-streamed matmul",
-            bytes: (a_slots + 2) as u64 * TILE_SLOT + 2 * kq as u64 * b_slot,
+            bytes: (a_slots + 2) as u64 * TILE_SLOT + 2 * kq as u64 * u64::from(b_slot),
             limit: crate::l1::arena().len(),
         })?;
     Ok(StreamLayout::placed(
@@ -220,7 +214,7 @@ pub(crate) fn k_stream_layout(
 pub(crate) fn k_stream_requirements(
     kq: usize,
     a_slots: usize,
-    b_slot: u64,
+    b_slot: u32,
 ) -> crate::l1::Requirements {
     use crate::l1::{Requirements, Ring};
     use tensix_isa::dm::TILE_SLOT;
@@ -233,8 +227,7 @@ pub(crate) fn k_stream_requirements(
         req.cb(name, Ring::output(TILE_SLOT, 1), 0..1);
     }
     MatmulSemaphores::declare(&mut req, 0..1);
-    req.semaphore("matmul cleared", 0, 0..1);
-    req.semaphore("matmul loaded", 0, 0..1);
+    ReloadSemaphores::declare(&mut req);
     req
 }
 
@@ -243,15 +236,14 @@ const STREAM_OUT: [&str; 2] = ["matmul out, half 0", "matmul out, half 1"];
 
 impl StreamLayout {
     /// The layout where its [`k_stream_requirements`] were placed, `B`'s tiles `b_slot` apart.
-    pub fn placed(b_slot: u64, l1: &crate::l1::Placed) -> StreamLayout {
+    pub fn placed(b_slot: u32, l1: &crate::l1::Placed) -> StreamLayout {
         StreamLayout {
             a_at: l1.addr("matmul A"),
             b_at: STREAM_B.map(|b| l1.addr(b)),
             b_slot,
             out: STREAM_OUT.map(|o| l1.addr(o)),
             sems: MatmulSemaphores::placed(l1),
-            cleared: l1.semaphore("matmul cleared"),
-            loaded: l1.semaphore("matmul loaded"),
+            reload: ReloadSemaphores::placed(l1),
             init: l1.semaphore_init(),
         }
     }

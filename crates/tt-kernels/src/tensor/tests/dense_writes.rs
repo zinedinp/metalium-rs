@@ -2,6 +2,7 @@
 
 use tensix_isa::dm::{record, TILE_DATA, TILE_SLOT};
 
+use crate::job::records;
 use crate::tensor::alloc::DramAlloc;
 use crate::tensor::work::{Job, Step};
 use crate::tensor::{DramTensor, Elem};
@@ -18,9 +19,8 @@ use crate::tensor::{DramTensor, Elem};
 /// - a BF16 result is refused.
 #[test]
 fn dense_rows_writes_put_each_row_in_its_slot() {
-    use crate::matmul::{Fidelity, SrcRoute};
     use std::collections::HashMap;
-    use tensix_isa::dm::op;
+    use tensix_isa::dm::words;
     use tensix_isa::format::TileFormat;
     // A scatter's `(at, stride, page, j0, cols)`.
     type Run = (u64, u64, usize, usize, usize);
@@ -31,24 +31,10 @@ fn dense_rows_writes_put_each_row_in_its_slot() {
         let b = DramTensor::alloc_elem(&mut alloc, blocks * ff, n, bfp8).unwrap();
         let a = DramTensor::alloc(&mut alloc, pages * 32, ff).unwrap();
         let pid = DramTensor::alloc_elem(&mut alloc, pages, 1, Elem::I32).unwrap();
-        let route = SrcRoute::edges(a.format(), b.format()).unwrap();
         let work = |alloc: &mut DramAlloc, out, dense, narrow| {
-            super::grouped_runs(
-                alloc,
-                &a,
-                &b,
-                &pid,
-                ff / 32,
-                super::Routed::Rows,
-                route,
-                Fidelity::HiFi2,
-                units,
-                0,
-                out,
-                None,
-                dense,
-                narrow,
-            )
+            let mut product = super::grouped([&a, &b, &pid], super::Routed::Rows, ff / 32, units);
+            (product.on.out, product.dense) = (out, dense);
+            product.work_in_runs(alloc, narrow)
         };
         let nt = n / 32;
         let what = format!("{pages} pages of [32, {ff}] @ [{ff}, {n}] on {units} units");
@@ -77,18 +63,18 @@ fn dense_rows_writes_put_each_row_in_its_slot() {
                         continue;
                     };
                     for (i, e) in entries.iter().enumerate() {
-                        if e[0] == record::SCATTER {
+                        if let Some(s) = record::Scatter::of(e) {
                             let first = record::TensorRef::decode([entries[i + 1], entries[i + 2]])
                                 .unwrap()
                                 .first as usize;
-                            assert_eq!([e[3], e[4]], [0, 1], "{what}: one tile row a run");
+                            assert_eq!([s.i0, s.rows], [0, 1], "{what}: one tile row a run");
                             let page = first / nt;
                             mine.push((
-                                u64::from(e[1]),
-                                u64::from(e[2]),
+                                u64::from(s.out_at),
+                                u64::from(s.stride),
                                 page,
-                                e[5] as usize,
-                                e[6] as usize,
+                                s.j0 as usize,
+                                s.cols as usize,
                             ));
                         }
                     }
@@ -96,22 +82,12 @@ fn dense_rows_writes_put_each_row_in_its_slot() {
                 runs.push(mine);
             }
             let what = format!("{what}, {how:?}");
-            // As the session builds it: `matmul_grouped` chooses the runs.
-            let dense = super::matmul_grouped(
-                &mut alloc,
-                &a,
-                &b,
-                &pid,
-                ff / 32,
-                super::Routed::Rows,
-                route,
-                Fidelity::HiFi2,
-                units,
-                0,
-                crate::matmul::Out::Fp32,
-                None,
-                Some(how),
-            )
+            // As the session builds it: `GroupedProduct::work` chooses the runs.
+            let dense = super::GroupedProduct {
+                dense: Some(how),
+                ..super::grouped([&a, &b, &pid], super::Routed::Rows, ff / 32, units)
+            }
+            .work(&mut alloc)
             .unwrap();
             let d = &dense.out;
             assert_eq!(
@@ -181,15 +157,26 @@ fn dense_rows_writes_put_each_row_in_its_slot() {
                             };
                             assert_eq!(writes, want, "{what}: job {j}'s writes");
                             for e in entries {
-                                assert_eq!(e[0], op::WRITE, "{what}: job {j}: plain writes");
-                                assert_eq!(e[3] % 64, e[4] % 64, "{what}: ends congruent mod 64");
-                                assert!(e[5] <= 4096 && e[5] % 64 == 0, "{what}: {e:?}");
-                                for w in 0..u64::from(e[5]) / 4 {
+                                let m = words::Move::of(e).unwrap();
+                                let words::Move {
+                                    offset,
+                                    l1: from,
+                                    len,
+                                    ..
+                                } = m;
+                                assert_eq!(
+                                    m.op,
+                                    words::MoveOp::Write,
+                                    "{what}: job {j}: plain writes"
+                                );
+                                assert_eq!(offset % 64, from % 64, "{what}: ends congruent mod 64");
+                                assert!(len <= 4096 && len % 64 == 0, "{what}: {e:?}");
+                                for w in 0..u64::from(len) / 4 {
                                     let v =
-                                        *l1.get(&(u64::from(e[4]) + 4 * w)).unwrap_or_else(|| {
+                                        *l1.get(&(u64::from(from) + 4 * w)).unwrap_or_else(|| {
                                             panic!("{what}: job {j} writes L1 not packed")
                                         });
-                                    let at = (e[1] as u8, u64::from(e[3]) + 4 * w);
+                                    let at = (m.channel as u8, u64::from(offset) + 4 * w);
                                     assert!(
                                         gddr.insert(at, v).is_none(),
                                         "{what}: {at:?} written twice"
@@ -241,7 +228,6 @@ fn dense_rows_writes_put_each_row_in_its_slot() {
 #[test]
 #[ignore = "a census: prints entry counts, checks nothing"]
 fn combine_entry_census() {
-    use crate::matmul::{Fidelity, SrcRoute};
     use tensix_isa::dm::op;
     use tensix_isa::format::TileFormat;
     let (t, k, h, experts, ff, units) = (1024usize, 8usize, 2048usize, 256usize, 512usize, 120);
@@ -256,9 +242,7 @@ fn combine_entry_census() {
         kernels: usize,
     }
     fn count_into(c: &mut Count, entries: &[[u32; 8]], side_nc: Option<bool>) {
-        let mut i = 0;
-        while i < entries.len() {
-            let n = record::len(entries[i][0]);
+        for rec in records(entries) {
             let mut one = |e: [u32; 8]| {
                 match e[0] {
                     op::WRITE => c.writes += 1,
@@ -269,12 +253,10 @@ fn combine_entry_census() {
                 }
                 Ok(())
             };
-            if n == 1 {
-                one(entries[i]).unwrap();
-            } else {
-                record::expand(&entries[i..i + n], &mut one).unwrap();
+            match rec {
+                [entry] => one(*entry).unwrap(),
+                _ => record::expand(rec, &mut one).unwrap(),
             }
-            i += n;
         }
     }
     let census = |jobs: &[Job], times: usize| -> Vec<Count> {
@@ -338,23 +320,12 @@ fn combine_entry_census() {
     let b = DramTensor::alloc_elem(&mut alloc, experts * ff, h, bfp8).unwrap();
     let a = DramTensor::alloc(&mut alloc, pages * 32, ff).unwrap();
     let pid = DramTensor::alloc_elem(&mut alloc, pages, 1, Elem::I32).unwrap();
-    let route = SrcRoute::edges(a.format(), b.format()).unwrap();
     let down = |alloc: &mut DramAlloc, dense| {
-        super::matmul_grouped(
-            alloc,
-            &a,
-            &b,
-            &pid,
-            ff / 32,
-            super::Routed::Rows,
-            route,
-            Fidelity::HiFi2,
-            units,
-            0,
-            crate::matmul::Out::Fp32,
-            None,
+        super::GroupedProduct {
             dense,
-        )
+            ..super::grouped([&a, &b, &pid], super::Routed::Rows, ff / 32, units)
+        }
+        .work(alloc)
         .unwrap()
     };
     let idx = DramTensor::alloc_elem(&mut alloc, 1, t, Elem::I32).unwrap();

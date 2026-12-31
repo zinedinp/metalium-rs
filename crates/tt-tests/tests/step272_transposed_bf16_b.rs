@@ -1,4 +1,4 @@
-//! A product with a transposed `B` stored BF16 (roadmap W1): `record::GATHER_B_UNPACK_TRANSPOSE`
+//! A product with a transposed `B` stored BF16 (roadmap W1): `record::GatherFlags::B_UNPACK_TRANSPOSE`
 //! with a BF16 `B` has the mover read each of `B`'s tiles whole from its own 2,112-byte slot, as it
 //! lies, and the kernel's unpacker transposes it within each face (`Haloize_mode`) as it moves the
 //! BF16 datums to `SrcA` as they are (`SrcRoute::Edges`). Before it, a transposed BF16 `B` was
@@ -14,7 +14,7 @@
 
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
-use tt_kernels::tensor::{DramTensor, Elem, Pad};
+use tt_kernels::tensor::{DramTensor, Elem, Operand, Pad};
 use tt_ttsim::fork_scope;
 
 #[cfg(not(feature = "silicon"))]
@@ -120,11 +120,8 @@ fn check<T: tt_device::Transport>(
     let product = |s: &mut Session<T>, b: &DramTensor, out: Elem| {
         s.matmul_dram_as(
             &a,
-            false,
-            b,
-            true,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
+            Operand::transposed(b),
+            (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
             1 << 40,
             out,
         )
@@ -180,11 +177,8 @@ fn a_transposed_bf16_b_is_not_read_untransposed() {
             let c = s
                 .matmul_dram_as(
                     &a,
-                    false,
-                    &b,
-                    transposed,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    Operand::new(&b, transposed),
+                    (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                     1 << 40,
                     Elem::F32,
                 )

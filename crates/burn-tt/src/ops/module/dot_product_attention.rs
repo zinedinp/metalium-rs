@@ -2,6 +2,7 @@
 //! whose scores stay in the products' own tile rows.
 
 use super::*;
+use crate::server::{AttentionOperands, RowsAttention};
 
 /// Pinned Burn's attention ordering, with replayable causal geometry.
 /// BF16 inputs widen once; every intermediate remains F32 until the output.
@@ -171,23 +172,6 @@ pub(crate) fn reads_block_float(
         && block_float(key) == block_float(value)
 }
 
-/// The element of an attention's keys and values as the card's ops read them: F32, BF16 (a BF16 KV
-/// cache) or one block float (a BFP8 or BFP4 one). `None` where the two differ.
-pub(super) fn kv_elem(key: &TtTensor, value: &TtTensor) -> Option<tt_kernels::tensor::Elem> {
-    use tt_kernels::tensor::Elem;
-    match (key.dtype(), value.dtype()) {
-        (DType::F32, DType::F32) => {
-            let (k, v) = (crate::ops::block_float(key), crate::ops::block_float(value));
-            (k == v).then(|| match k {
-                None => Elem::F32,
-                Some(f) => Elem::Packed(tensix_isa::format::TileFormat::new(f.l1_format())),
-            })
-        }
-        (DType::BF16, DType::BF16) => Some(Elem::BF16),
-        _ => None,
-    }
-}
-
 /// `a @ b` for an F32 `a` and a `b` of F32 or BF16 (attention's keys or values over a BF16
 /// cache), or stored block-float (over a BFP8 or BFP4 one): a narrow `b` read as it lies by the
 /// batched product, else widened once (bit for bit the same product).
@@ -288,10 +272,7 @@ fn attention_rows(
     // Read as they lie, whatever a KV cache is stored in.
     let kv = kv_elem(key, value)?;
     let fits = |dims, r0| fits_as(dims, r0, kv);
-    if !ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed)
-        || crate::matmul_mode::effective(device) != crate::MatmulMode::Fast
-        || crate::matmul_mode::fidelity_override().is_some()
-        || !crate::server::supports_batched_layout(device)
+    if !ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed) || !has_attention_kernels(device)
     {
         return None;
     }
@@ -343,28 +324,25 @@ fn attention_rows(
             o_step: rows.step,
             out: [qv.src.buffer.rows, qv.src.buffer.cols],
         };
-        let (id, out_dims) = crate::server::attention_rows(
+        let made = crate::server::attention_rows(
             device,
-            [qv.src.buffer.id, kb, vb, mask_dram.buffer.id],
-            items,
-            place,
-            dims,
-            scale as f32,
-            None,
-        );
-        let out = device_view(device, id, out_dims, None, DType::F32)
-            .to_dram()
-            .clone();
-        return Some(TtTensor::view(
-            crate::views::Strided {
-                src: out,
-                base: qv.base,
-                strides: qv.strides,
+            AttentionOperands {
+                q: qv.src.buffer.id,
+                k: kb,
+                v: vb,
+                mask: mask_dram.buffer.id,
             },
-            Shape::new([qs[0], qs[1], m, dv]),
-            DType::F32,
-            device,
-        ));
+            None,
+            RowsAttention {
+                items,
+                place,
+                dims,
+                scale: scale as f32,
+            },
+        );
+        let out = result_dram(device, made);
+        let shape = [qs[0], qs[1], m, dv];
+        return Some(result_view(out, qv.base, qv.strides, shape));
     }
     let qk = float::batched_plan(query, &key_t)?;
     let (vb, value_blocks) = float::operand_blocks(value, &qk.batch)?;
@@ -382,29 +360,29 @@ fn attention_rows(
         })
         .collect::<Option<_>>()?;
     let place = tt_kernels::attention::Placement::stacked(items.len(), m, dv);
-    let (id, out_dims) = crate::server::attention_rows(
+    let made = crate::server::attention_rows(
         device,
-        [qk.a, qk.b, vb, mask_dram.buffer.id],
-        items,
-        place,
-        dims,
-        scale as f32,
+        AttentionOperands {
+            q: qk.a,
+            k: qk.b,
+            v: vb,
+            mask: mask_dram.buffer.id,
+        },
         None,
+        RowsAttention {
+            items,
+            place,
+            dims,
+            scale: scale as f32,
+        },
     );
     // The heads' rows in row-major order along one row: `[b, heads, m, dv]` viewed over it,
     // so the context's `swap_dims(1, 2).reshape([b, t, heads dv])` is the row itself.
-    let out = device_view(device, id, out_dims, None, DType::F32)
-        .to_dram()
-        .clone();
-    Some(TtTensor::view(
-        crate::views::Strided {
-            src: out,
-            base: [0, 0],
-            strides: vec![[0, qs[1] * m * dv], [0, m * dv], [0, dv], [0, 1]],
-        },
-        Shape::new([qs[0], qs[1], m, dv]),
-        DType::F32,
-        device,
+    Some(result_view(
+        result_dram(device, made),
+        [0, 0],
+        vec![[0, qs[1] * m * dv], [0, m * dv], [0, dv], [0, 1]],
+        [qs[0], qs[1], m, dv],
     ))
 }
 
@@ -528,10 +506,7 @@ fn padded_attention(
 ) -> Option<TtTensor> {
     use tt_kernels::session::BatchedLayout;
     let device = query.device;
-    if crate::matmul_mode::effective(device) != crate::MatmulMode::Fast
-        || crate::matmul_mode::fidelity_override().is_some()
-        || !crate::server::supports_batched_layout(device)
-    {
+    if !has_attention_kernels(device) {
         return None;
     }
     let part = crate::report::part;

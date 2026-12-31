@@ -3,7 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::docs::{self, External, Files};
 use super::ratchet::{render, Problem, Ratchet};
 use super::source::{scan, Source};
-use super::{survey, Counts, Found, Metric, Texts, LONG_FILE, METRICS, NOTED_FILE};
+use super::{
+    dependencies_past, survey, toml, Counts, Found, MayUse, Metric, Texts, LONG_FILE, METRICS,
+    NOTED_FILE,
+};
 
 fn lines(src: &str, metric: Metric) -> Vec<usize> {
     let source = scan(src, false).unwrap();
@@ -477,7 +480,7 @@ fn manifests_and_files_outside_the_count_are_problems() {
         |path| path == "crates/a/src/code.inc",
     )
     .unwrap();
-    assert_eq!(found.crates["a"].of(Metric::ClippyAllows), 1);
+    assert_eq!(found.crates["a"].of(Metric::ClippyAllows), 2);
     let expected = [
         "crates/a/src/lib.rs:1: brings in crates/a/src/code.inc",
         "stray.rs: not in a crate",
@@ -492,6 +495,63 @@ fn manifests_and_files_outside_the_count_are_problems() {
     for (found, expected) in found.problems.iter().zip(expected) {
         assert!(found.starts_with(expected), "{found}");
     }
+}
+
+/// A crate may use a registry crate it names at the workspace's version, however it is written, and one for its tests there
+/// alone; `tt-firmware` names none.
+#[test]
+fn the_crates_of_the_card_use_only_what_they_may() {
+    let depends_on = |manifest: &'static str, text: &str| {
+        let found = survey(&workspace(&[(manifest, text)]), |_| false).unwrap();
+        let names = found.problems.iter().map(|p| {
+            let (_, rest) = p.split_once("depends on ").expect("only dependencies");
+            rest.split_once(',').expect("what follows").0.to_string()
+        });
+        names.collect::<Vec<_>>()
+    };
+    let isa = MayUse {
+        manifest: "",
+        own: &[],
+        external: &["bitflags"],
+        dev: &["proptest"],
+    };
+    let past = |text: &str| {
+        let found = dependencies_past(&toml::parse(text).unwrap(), &isa).into_iter();
+        found.map(|(_, name)| name).collect::<Vec<_>>()
+    };
+    for allowed in [
+        "[dependencies]\nbitflags = { workspace = true }\n",
+        "[dependencies]\nbitflags.workspace = true\n",
+        "[dependencies.bitflags]\nworkspace = true\n",
+        "[dev-dependencies]\nproptest = { workspace = true }\n",
+        "[target.'cfg(unix)'.dev-dependencies]\nproptest.workspace = true\n",
+    ] {
+        assert!(past(allowed).is_empty(), "{allowed}");
+    }
+    for (refused, name) in [
+        ("[dependencies]\nlibc = { workspace = true }\n", "libc"),
+        ("[dependencies]\nlibc.workspace = true\n", "libc"),
+        ("[dependencies.libc]\nworkspace = true\n", "libc"),
+        ("[dependencies]\nbitflags = \"1\"\n", "bitflags"),
+        (
+            "[dependencies]\nbitflags = { package = \"libc\", version = \"0.2\" }\n",
+            "bitflags",
+        ),
+        ("[dependencies]\nproptest.workspace = true\n", "proptest"),
+        (
+            "[build-dependencies]\nproptest.workspace = true\n",
+            "proptest",
+        ),
+        ("[dev-dependencies]\nproptest = \"1\"\n", "proptest"),
+        ("[dev-dependencies]\nlibc.workspace = true\n", "libc"),
+    ] {
+        assert_eq!(past(refused), [name], "{refused}");
+    }
+    let firmware = "[workspace]\n[dependencies]\nbitflags = { workspace = true }\ntensix-isa.path = \"../tensix-isa\"\n";
+    assert_eq!(
+        depends_on("crates/tt-firmware/Cargo.toml", firmware),
+        ["bitflags"]
+    );
 }
 
 fn counts(unwraps: usize, long: &[(&str, usize)]) -> Counts {
@@ -743,7 +803,7 @@ fn a_plan_may_name_a_file_only_where_it_says_that_it_is_new() {
 fn a_plan_item_whose_files_all_exist_is_pointed_out() {
     let plan = "docs/plans/p.md".to_string();
     let docs = Texts::from([(
-        plan.clone(),
+        plan,
         "`a.rs` → `a/{mod,b}.rs`\n\n`a.rs` → `a/{mod,c}.rs`\n".to_string(),
     )]);
     let files = ["a.rs", "a/mod.rs", "a/b.rs"].map(String::from);

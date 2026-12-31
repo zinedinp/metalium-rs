@@ -3,8 +3,8 @@
 //! the row's strips of `A` from GDDR and multicasts them along the row, each column's unit in grid
 //! row 0 reads the column's strips of `B` and multicasts them down the column
 //! (`op::WRITE_L1_MCAST` on RISCV NC, credited both ways through the op-level credit words). The
-//! readers gather only what they do not receive (`record::GATHER_A_RESIDENT`,
-//! `record::GATHER_B_RESIDENT`).
+//! readers gather only what they do not receive (`record::GatherFlags::A_RESIDENT`,
+//! `record::GatherFlags::B_RESIDENT`).
 //!
 //! The claims:
 //! - **A multicast product is the unshared one bit for bit**, ragged in every dimension, either
@@ -32,7 +32,7 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{BlockStream, DramTensor, Reuse};
-use tt_kernels::tile_op::multicast;
+use tt_kernels::tile_op::{multicast, reuse};
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
 
@@ -137,7 +137,9 @@ fn credit_words<T: tt_device::Transport>(s: &mut Session<T>) -> Vec<[u32; CREDIT
     let w = d.alloc_window(WindowKind::TwoMib).unwrap();
     let words = tiles
         .iter()
-        .map(|&t| std::array::from_fn(|i| d.read32(&w, t, credit_word(i as u32) as u64).unwrap()))
+        .map(|&t| {
+            std::array::from_fn(|i| d.read32(&w, t, u64::from(credit_word(i as u32))).unwrap())
+        })
         .collect();
     d.free_window(w);
     words
@@ -298,7 +300,7 @@ fn a_misrouted_multicast_changes_the_product() {
         let a = s.upload(&values(128 * 256, 5), 128, 256).unwrap();
         let b = s.upload(&values(256 * 288, 6), 256, 288).unwrap();
         let (plain, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
-        for operand in [0, 1] {
+        for operand in [reuse::Operand::A, reuse::Operand::B] {
             multicast::probe_misroute(operand, true);
             let (shared, strips) = product(
                 s,
@@ -316,7 +318,7 @@ fn a_misrouted_multicast_changes_the_product() {
                     .iter()
                     .zip(&shared)
                     .any(|(x, y)| x.to_bits() != y.to_bits()),
-                "a misrouted multicast of operand {operand} left the product unchanged"
+                "a misrouted multicast of {operand:?} left the product unchanged"
             );
         }
     });

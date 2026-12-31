@@ -2,19 +2,20 @@
 //! only transfer bytes. Logical values are decoded F32, not a Burn dtype.
 use crate::{
     code::Programs,
-    datapath,
+    datapath, emit,
     matmul::{late_math, LateMath},
     memo::KeptPrograms,
     sfpu::kernel::{self, LayoutKey},
     tensor::{DramAlloc, DramTensor, Elem, Job, Pad, Placement, Result, Step, TensorError, Work},
 };
+use tensix_isa::dm::words;
+use tensix_isa::l1::{SLOT_BYTES, SLOT_DATA};
 use tensix_isa::{
     backend::{self, Before, ConfigWords},
     cfg::generated::{alu, thcon},
-    dm::{op, TILE_DATA},
     dram::DramRange,
     format::TileFormat,
-    isa::{generated::encode, Instruction},
+    isa::{generated::typed, Bits, Instruction},
     matrix::Banks,
     sync::{self, Unit},
     tile::{L1Format, TileImage},
@@ -135,17 +136,20 @@ impl BfpTensor {
     }
 }
 
-fn transfer(range: DramRange, read: bool, offset: u64, l1: u64, bytes: u32) -> [u32; 8] {
-    [
-        if read { op::READ } else { op::WRITE },
-        range.channel().index() as u32,
-        0,
-        (range.offset() + offset) as u32,
-        l1 as u32,
-        bytes,
-        0,
-        0,
-    ]
+fn transfer(range: DramRange, read: bool, offset: u32, l1: u32, bytes: u32) -> [u32; 8] {
+    words::Move {
+        op: if read {
+            words::MoveOp::Read
+        } else {
+            words::MoveOp::Write
+        },
+        channel: u32::from(range.channel().index()),
+        port: 0,
+        offset: range.offset32() + offset,
+        l1,
+        len: bytes,
+    }
+    .encode()
 }
 
 fn roles(
@@ -177,27 +181,28 @@ fn roles(
             layout.a_at,
             format.code(),
         );
-        words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
-        words
-            .set(alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 1)
-            .unwrap();
+        emit::built(words.set_all(&[
+            (alu::ALU_ACC_CTRL_Fp32_enabled, 1),
+            (alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 1),
+        ]));
         unpack.extend(datapath::config_program(&words));
         unpack.push(datapath::set_adc_x(datapath::Unpacker::SrcA, 0, 127));
-        let (i, banks) = Banks::after_reset()
-            .unpack_a(encode::UnpacrRegular::ZERO.multi_context_mode(1))
-            .unwrap();
+        let (i, banks) = Banks::after_reset().unpack_a(datapath::UNPACK);
         unpack.push(i);
-        let (i, banks) = banks.mova2d(encode::Mova2D::ZERO.move8_rows(1)).unwrap();
+        let (i, banks) = banks.mova2d(typed::Mova2D {
+            move8_rows: Bits::ONE,
+            ..typed::Mova2D::ZERO
+        });
         math.push(i);
-        math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-        let (i, _) = banks.release_a().unwrap();
+        math.push(backend::wait_for_matrix(Before::EVERYTHING));
+        let (i, _) = banks.release_a();
         math.push(i);
     }
     unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
     math.extend(sync::post_after(Unit::Matrix, s.computed));
     let mut pack = vec![datapath::state_id()];
     pack.extend(sync::take(s.computed, Before::PACKER));
-    pack.push(backend::wait_for_packer(Before::CONFIG).unwrap());
+    pack.push(backend::wait_for_packer(Before::CONFIG));
     let mut words = ConfigWords::new();
     // Expanded, FP32; compressed, `format`'s.
     let out = if compress {
@@ -205,24 +210,22 @@ fn roles(
     } else {
         TileFormat::FP32
     };
-    datapath::pack_config(&mut words, layout.out_at + out.data_offset());
-    words.set(alu::ALU_ROUNDING_MODE_Packer_srnd_en, 0).unwrap();
+    datapath::pack_config(&mut words, layout.out_at + out.l1_data());
+    emit::built(words.set(alu::ALU_ROUNDING_MODE_Packer_srnd_en, 0));
     if compress {
-        words
-            .set(thcon::THCON_SEC0_REG1_Out_data_format, format.code())
-            .unwrap();
-        words
-            .set(
+        emit::built(words.set_all(&[
+            (thcon::THCON_SEC0_REG1_Out_data_format, format.code()),
+            (
                 thcon::THCON_SEC0_REG1_Exp_section_size,
                 (format.tile_image().exponent_section_bytes() / 16) as u32,
-            )
-            .unwrap();
+            ),
+        ]));
     }
     pack.extend(datapath::config_program(&words));
     pack.extend(datapath::pack_rows(if compress { 64 } else { 8 }));
     pack.extend(sync::post_after(Unit::Packer, s.free));
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     [unpack, math, pack]
 }
 
@@ -264,13 +267,7 @@ pub(crate) fn compress(
             vec![
                 Step::List {
                     what: "BFP pack gather",
-                    entries: vec![transfer(
-                        input.slot(t),
-                        true,
-                        0,
-                        layout.a_at,
-                        tensix_isa::dm::TILE_SLOT as u32,
-                    )],
+                    entries: vec![transfer(input.slot(t), true, 0, layout.a_at, SLOT_BYTES)],
                 },
                 Step::kernel(programs.clone(), layout.init.clone(), None),
                 Step::List {
@@ -278,8 +275,8 @@ pub(crate) fn compress(
                     entries: vec![transfer(
                         out.slot(t),
                         false,
-                        stored.data_offset(),
-                        layout.out_at + stored.data_offset(),
+                        stored.l1_data(),
+                        layout.out_at + stored.l1_data(),
                         stored.data_bytes() as u32,
                     )],
                 },
@@ -295,7 +292,7 @@ pub(crate) fn expand(alloc: &mut DramAlloc, input: &BfpTensor) -> Result<Work> {
     let layout = kernel::plan_layout(1, kernel::Operands::Binary)
         .map_err(|e| TensorError::Shape(e.to_string()))?;
     let scratch = layout.b_at.expect("declared exponent and datum scratch");
-    let values = TileFormat::new(input.format.l1_format()).data_offset();
+    let values = TileFormat::new(input.format.l1_format()).l1_data();
     let exponents = scratch + values;
     let programs = programs(&layout, input.format, false);
     let out = DramTensor::alloc(alloc, input.rows, input.cols)?;
@@ -306,10 +303,10 @@ pub(crate) fn expand(alloc: &mut DramAlloc, input: &BfpTensor) -> Result<Work> {
             what: "BFP exponent gather",
             entries: vec![transfer(input.slot(t), true, values, exponents, 64)],
         }];
-        for chunk in 0..8u64 {
+        for chunk in 0..8u32 {
             let offset = values
-                + input.format.tile_image().exponent_section_bytes() as u64
-                + chunk * chunk_bytes as u64;
+                + input.format.tile_image().exponent_section_bytes() as u32
+                + chunk * chunk_bytes;
             // NoC reads require congruent GDDR/L1 low six address bits.
             // Read into declared scratch, then byte-preserving halfword copy
             // to the compact unpack image. Exponents remain live at +16..80.
@@ -318,26 +315,28 @@ pub(crate) fn expand(alloc: &mut DramAlloc, input: &BfpTensor) -> Result<Work> {
                 what: "BFP unpack gather",
                 entries: vec![
                     transfer(input.slot(t), true, offset, datums, chunk_bytes),
-                    [
-                        op::COPY_HALFWORDS,
-                        datums as u32,
-                        (layout.a_at + 32) as u32,
-                        chunk_bytes / 2,
-                        2,
-                        2,
-                        0,
-                        0,
-                    ],
-                    [
-                        op::COPY_HALFWORDS,
-                        (exponents + chunk * 8) as u32,
-                        (layout.a_at + 16) as u32,
-                        4,
-                        2,
-                        2,
-                        0,
-                        0,
-                    ],
+                    words::L1Copy {
+                        op: words::CopyOp::Halfwords,
+                        src: datums,
+                        dst: layout.a_at + 32,
+                        count: chunk_bytes / 2,
+                        src_stride: 2,
+                        dst_stride: 2,
+                        reps: 0,
+                        steps: words::RepSteps::NONE,
+                    }
+                    .encode(),
+                    words::L1Copy {
+                        op: words::CopyOp::Halfwords,
+                        src: exponents + chunk * 8,
+                        dst: layout.a_at + 16,
+                        count: 4,
+                        src_stride: 2,
+                        dst_stride: 2,
+                        reps: 0,
+                        steps: words::RepSteps::NONE,
+                    }
+                    .encode(),
                 ],
             });
             job.push(Step::kernel(programs.clone(), layout.init.clone(), None));
@@ -346,8 +345,8 @@ pub(crate) fn expand(alloc: &mut DramAlloc, input: &BfpTensor) -> Result<Work> {
                 entries: vec![transfer(
                     out.slot(t),
                     false,
-                    TILE_DATA + chunk * 512,
-                    layout.out_at + TILE_DATA,
+                    SLOT_DATA + chunk * 512,
+                    layout.out_at + SLOT_DATA,
                     512,
                 )],
             });
@@ -403,7 +402,7 @@ mod tests {
     fn a_math_role_whose_tile_is_unpacked_to_dst_does_not_clear_it() {
         let layout = crate::sfpu::kernel::plan_layout(1, crate::sfpu::kernel::Operands::Unary);
         let layout = layout.unwrap();
-        let clear = tensix_isa::isa::generated::encode::zeroacc(3, 0, 0, 0).unwrap();
+        let clear = datapath::CLEAR_DST;
         assert!(!roles(&layout, BfpFormat::Bfp8, true, Default::default())[1].contains(&clear));
         assert!(roles(&layout, BfpFormat::Bfp8, false, Default::default())[1].contains(&clear));
     }

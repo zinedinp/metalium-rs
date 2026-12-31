@@ -57,7 +57,7 @@ impl Weights for InMemory<'_> {
 
 pub(crate) fn sharded(model: &Glimmer<Flex>, shards: usize) -> ShardedGlimmer<Flex> {
     let storage = Storage {
-        matrix: &|s, _, d| f32s(&*s, d),
+        matrix: &|s, _, d| Ok(f32s(&*s, d)),
         table: &|s, d| f32s(&*s, d),
         operand: DType::F32,
         parts: None,
@@ -72,6 +72,7 @@ pub(crate) fn sharded(model: &Glimmer<Flex>, shards: usize) -> ShardedGlimmer<Fl
         &vec![FlexDevice; shards],
         Arc::new(crate::parallel::SameDevice),
     )
+    .unwrap()
 }
 
 pub(crate) fn at(x: &[i64]) -> Tensor<Flex, 1, Int> {

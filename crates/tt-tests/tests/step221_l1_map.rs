@@ -25,6 +25,7 @@ use tensix_isa::noc::{Noc0, NocCoord};
 use tt_device::tlb::WindowKind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
@@ -50,7 +51,7 @@ fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
-fn op(kind: u32) -> Eltwise {
+fn op(kind: SfpuOp) -> Eltwise {
     Eltwise {
         kind,
         scalar: 0.0,
@@ -207,7 +208,7 @@ fn check_gaps<T: tt_device::Transport>(s: &mut Session<T>, tiles: &[NocCoord<Noc
 fn the_gaps_of_the_l1_map_are_what_fixed_does_not_hold() {
     let g = gaps();
     let free: u64 = g.iter().map(|r| r.end - r.start).sum();
-    let held: u64 = FIXED.iter().map(|b| b.len()).sum();
+    let held: u64 = FIXED.iter().map(tensix_isa::l1::Region::len).sum();
     assert_eq!(free + held, CAPTURE_ONLY.len() + MAILBOXES.len());
     assert!(g.iter().all(|r| r.start % 4 == 0 && r.end % 4 == 0));
     assert!(free > 0, "something to poison");

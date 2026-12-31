@@ -3,14 +3,14 @@
 use tt_device::Transport;
 use tt_kernels::index::Repeats;
 use tt_kernels::matmul::Fidelity;
-use tt_kernels::session::{BatchedLayout, Session};
+use tt_kernels::session::Session;
 use tt_kernels::tensor::{Block, BlockOperand, DramTensor, Elem};
 
 use super::layout::{covers, meet, merged, rebased};
-use super::{Part, Parts, Pending, Placed, Rows, TpEngine};
+use super::{both, Part, Parts, Pending, Placed, Rows, TpEngine};
 use crate::error::TtError;
 use crate::server::engine::BufferOps;
-use crate::server::{BlockArg, BufferId};
+use crate::server::{AttentionOperands, Batch, BlockArg, BufferId, IndexShape, RowsAttention};
 
 impl<T: Transport> TpEngine<T>
 where
@@ -49,22 +49,17 @@ where
             }
         }
         let ids = match self.placed.get(&values.id) {
-            Some(Placed::Rep(ids)) | Some(Placed::Pending(Pending { ids, .. })) => *ids,
+            Some(Placed::Rep(ids) | Placed::Pending(Pending { ids, .. })) => *ids,
             _ => self.rep_ids_mapped(values.id, "a write of a state placed by heads")?,
         };
-        let mut out = Vec::new();
-        for c in 0..2 {
-            let t = self.bufs[c].operand(ids[c])?;
-            out.push((
-                t,
-                BlockArg {
-                    id: ids[c],
-                    at: [values.at[0], values.at[1] + parts[c].col0],
-                    dims: [values.dims[0], parts[c].cols],
-                },
-            ));
-        }
-        Ok(out.try_into().map_err(|_| unreachable!()).unwrap())
+        both(|c| {
+            let block = BlockArg {
+                id: ids[c],
+                at: [values.at[0], values.at[1] + parts[c].col0],
+                dims: [values.dims[0], parts[c].cols],
+            };
+            self.bufs[c].operand(ids[c]).map(|t| (t, block))
+        })
     }
 
     /// A row write of a state placed by heads (a KV cache's), each card its part's columns of
@@ -75,7 +70,7 @@ where
         parts: [Part; 2],
         indices: BufferId,
         values: BlockArg,
-        column: bool,
+        at: IndexShape,
         into: Option<Repeats>,
     ) -> Result<Option<(BufferId, [usize; 2])>, TtError> {
         let Some(Placed::Parts(p)) = self.placed.get(&table).cloned() else {
@@ -96,11 +91,11 @@ where
                 };
                 let s = self.mesh.card(c);
                 if let Some(repeats) = into {
-                    s.scatter_rows_with(&part, &ti, block, column, repeats)
+                    s.scatter_rows_with(&part, &ti, block, at.is_column(), repeats)
                         .map_err(TtError::from)?;
                 } else {
                     let copy = s.copy(&part).map_err(TtError::from)?;
-                    if let Err(e) = s.scatter_rows_into_block(&copy, &ti, block, column) {
+                    if let Err(e) = s.scatter_rows_into_block(&copy, &ti, block, at.is_column()) {
                         let _ = s.free(copy);
                         return Err(e.into());
                     }
@@ -137,17 +132,12 @@ where
     /// split, gathered when read whole (the `o` product's `A`). An item whose keys and values are
     /// on different cards, or whose block straddles them, two cards' output columns meeting, a
     /// result of more than 32 rows and sinks are refused by name.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn attention_heads(
         &mut self,
-        [q, _, _, mask]: [BufferId; 4],
-        kp: [Part; 2],
-        vp: [Part; 2],
-        items: &[tt_kernels::attention::Item],
-        place: tt_kernels::attention::Placement,
-        dims: [usize; 4],
-        scale: f32,
+        AttentionOperands { q, mask, .. }: AttentionOperands,
+        [kp, vp]: [[Part; 2]; 2],
         sinks: bool,
+        asked: &RowsAttention,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         use tt_kernels::attention::Item;
         let refuse = |why: String| {
@@ -158,6 +148,12 @@ where
         if sinks {
             return refuse("with a bias and sinks (not built)".into());
         }
+        let &RowsAttention {
+            ref items,
+            place,
+            dims,
+            scale,
+        } = asked;
         let [m, d, _, dv] = dims;
         let [out_rows, out_cols] = place.out;
         if out_rows > 32 {
@@ -208,7 +204,7 @@ where
             }
         }
         let qs = match self.placed.get(&q) {
-            Some(Placed::Rep(ids)) | Some(Placed::Pending(Pending { ids, .. })) => *ids,
+            Some(Placed::Rep(ids) | Placed::Pending(Pending { ids, .. })) => *ids,
             _ => self.rep_ids_mapped(q, "attention's queries")?,
         };
         let masks = self.rep_ids_mapped(mask, "attention's mask")?;
@@ -244,15 +240,7 @@ where
                     )
                     .map_err(TtError::from)?;
             }
-            let ids = self.rep_ids(id)?;
-            self.placed.insert(
-                id,
-                Placed::Pending(Pending {
-                    ids,
-                    cols: outs,
-                    made: "attention by head",
-                }),
-            );
+            self.hold_split(id, outs, "attention by head")?;
             Ok(())
         })();
         if let Err(e) = result {
@@ -268,21 +256,19 @@ where
     /// rows garbage here); each card's own items' rows valid. `A` replicated, held split with
     /// each item's block in its card's columns (else gathered first), or valid rows a card with
     /// each item's block in its card's rows. The result is never gathered ([`Rows`]).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn batched_heads(
         &mut self,
         a: BufferId,
         bp: [Part; 2],
-        items: &[(Block, Block)],
-        mkn: [usize; 3],
+        batch: Batch<'_>,
         fidelity: Fidelity,
-        layout: BatchedLayout,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let refuse = |why: String| {
             Err(TtError::unsupported(format!(
                 "tensor parallelism: a batched product over a tensor placed by heads: {why}"
             )))
         };
+        let Batch { items, mkn, layout } = batch;
         let [m, k, n] = mkn;
         let inside = |p: &Part, c0: usize, w: usize| c0 >= p.col0 && c0 + w <= p.col0 + p.cols;
         let a_extent = |x: &Block| if x.transposed { [k, m] } else { [m, k] };
@@ -313,7 +299,7 @@ where
             }
         }
         let a_ids = match self.placed.get(&a) {
-            Some(Placed::Rep(ids)) | Some(Placed::Pending(Pending { ids, .. })) => *ids,
+            Some(Placed::Rep(ids) | Placed::Pending(Pending { ids, .. })) => *ids,
             Some(Placed::Rows(r)) => {
                 for ((ba, _), &c) in items.iter().zip(&card_of) {
                     let [h, _] = a_extent(ba);
@@ -352,12 +338,12 @@ where
                     self.mesh.card(c),
                     a_ids[c],
                     bp[c].id,
-                    &mine,
-                    mkn,
-                    route,
-                    fidelity,
+                    Batch {
+                        items: &mine,
+                        ..batch
+                    },
+                    (route, fidelity).into(),
                     budget,
-                    layout,
                 )?);
             }
             Ok(())

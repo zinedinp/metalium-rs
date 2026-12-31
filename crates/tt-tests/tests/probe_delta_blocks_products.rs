@@ -100,7 +100,7 @@ struct Ctx {
 impl Ctx {
     fn rd(&self, x: f64) -> f64 {
         if self.arm.round() {
-            x as f32 as f64
+            f64::from(x as f32)
         } else {
             x
         }
@@ -227,7 +227,7 @@ fn sequential(h: &Head) -> (Mat, Mat) {
 /// Matrix Unit products (the outer product `k^T delta` has one term, exact before its F32 add).
 fn sequential_card(h: &Head) -> (Mat, Mat) {
     let (t, kd, vd) = (h.q.r, h.k.c, h.v.c);
-    let r = |x: f64| x as f32 as f64;
+    let r = |x: f64| f64::from(x as f32);
     let mut s = h.s.clone();
     let mut out = Mat::zeros(t, vd);
     for i in 0..t {
@@ -365,7 +365,7 @@ fn head(seed: u64, t: usize, mix: f64, beta_lo: f64, g_lo: f64) -> Head {
         v: uniform(s, r * c, lo, hi),
     };
     let f32ize = |mut m: Mat| {
-        m.v.iter_mut().for_each(|x| *x = *x as f32 as f64);
+        m.v.iter_mut().for_each(|x| *x = f64::from(*x as f32));
         m
     };
     let q = f32ize(unit_rows(
@@ -380,7 +380,11 @@ fn head(seed: u64, t: usize, mix: f64, beta_lo: f64, g_lo: f64) -> Head {
             .for_each(|(a, b)| *a = (1.0 - mix) * *a + mix * b);
     }
     let k = f32ize(unit_rows(k, 1.0));
-    let f32v = |v: Vec<f64>| v.into_iter().map(|x| x as f32 as f64).collect::<Vec<_>>();
+    let f32v = |v: Vec<f64>| {
+        v.into_iter()
+            .map(|x| f64::from(x as f32))
+            .collect::<Vec<_>>()
+    };
     Head {
         q,
         k,
@@ -517,7 +521,7 @@ fn probe_which_product_loses_the_wide_part() {
 #[test]
 #[ignore = "host measurement probe: cargo test --release -p tt-tests --test probe_delta_blocks_products -- --ignored --nocapture"]
 fn probe_the_fused_op_s_bound_by_part() {
-    use tt_models::delta_bound::{wy_head, Bounded, Units, WyUnits};
+    use tt_models::delta_bound::{self, wy_head, Bounded, Units, WyUnits};
     let parts = [
         ("all", WyUnits::CARD),
         (
@@ -591,17 +595,16 @@ fn probe_the_fused_op_s_bound_by_part() {
                     solve: true,
                 },
             );
+            let reads = delta_bound::Head {
+                s: b(&h.s),
+                q: b(&h.q),
+                k: b(&h.k),
+                v: b(&h.v),
+                g: col(&h.g),
+                beta: col(&h.beta),
+            };
             for (name, u) in &parts {
-                let (o, s) = wy_head(
-                    &b(&h.s),
-                    &b(&h.q),
-                    &b(&h.k),
-                    &b(&h.v),
-                    &col(&h.g),
-                    &col(&h.beta),
-                    32,
-                    u,
-                );
+                let (o, s) = wy_head(&reads, 32, u);
                 let shape = |x: &Bounded| {
                     let rms = (x.v.iter().map(|v| v * v).sum::<f64>() / x.v.len() as f64).sqrt();
                     (

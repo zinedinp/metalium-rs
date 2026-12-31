@@ -1,4 +1,5 @@
 use super::*;
+use tensix_isa::dm::words;
 
 #[test]
 fn a_local_credit_is_the_streams_cb_entry_and_passes_its_ownership_rule() {
@@ -10,16 +11,12 @@ fn a_local_credit_is_the_streams_cb_entry_and_passes_its_ownership_rule() {
                 let entry = channel.credit(action);
                 assert_eq!(
                     entry,
-                    [
-                        tensix_isa::dm::op::CB,
-                        stream.word(),
-                        action.word(),
-                        depth as u32,
-                        0,
-                        0,
-                        0,
-                        0
-                    ]
+                    words::Buffer {
+                        stream,
+                        action,
+                        capacity: u32::from(depth)
+                    }
+                    .encode()
                 );
                 let owner = match action {
                     Action::Reserve | Action::Push => channel.producer.endpoint,
@@ -148,8 +145,8 @@ fn a_ring_lowers_to_entries_its_movers_run_and_its_protocol_admits() {
         // third page on, a wait for the first lap's frees, counted over every consumer.
         let waits: Vec<u32> = list
             .iter()
-            .filter(|e| e[0] == op::WAIT_CREDIT)
-            .map(|e| e[2])
+            .filter_map(words::WaitCredit::of)
+            .map(|w| w.target)
             .collect();
         assert_eq!(
             waits,
@@ -168,9 +165,22 @@ fn a_ring_lowers_to_entries_its_movers_run_and_its_protocol_admits() {
         // The consumer's side: waits for page k at k + 1, and frees to the producer.
         assert_eq!(
             r.receive(4),
-            [op::WAIT_CREDIT, r.received, 5, 0, 0, 0, 0, 0]
+            words::WaitCredit {
+                addr: r.received,
+                target: 5
+            }
+            .encode()
         );
-        assert_eq!(r.free(), [op::CREDIT, 1, 2, r.freed, 1, 0, 0, 0]);
+        assert_eq!(
+            r.free(),
+            words::Credit {
+                x: 1,
+                y: 2,
+                addr: r.freed,
+                value: 1
+            }
+            .encode()
+        );
         assert!(Mover::B.permits(r.receive(0)[0]) && Mover::B.permits(r.free()[0]));
     }
     let gddr = &rings()[2];
@@ -244,8 +254,8 @@ fn a_producer_that_breaks_the_protocol_is_refused() {
         assert!(
             matches!(
                 r.check_send(&late),
-                Err(ChannelError::Unwritten { page: 0, .. })
-                    | Err(ChannelError::WriteAfterCredit { page: 0, .. })
+                Err(ChannelError::Unwritten { page: 0, .. }
+                    | ChannelError::WriteAfterCredit { page: 0, .. })
             ),
             "{:?}",
             r.check_send(&late)
@@ -269,7 +279,7 @@ fn a_producer_that_breaks_the_protocol_is_refused() {
         ));
         // A wait for one free too few.
         let mut short = good.clone();
-        short[at(op::WAIT_CREDIT, 0)][2] -= 1;
+        words::WaitCredit::edit(&mut short[at(op::WAIT_CREDIT, 0)], |w| w.target -= 1);
         assert!(matches!(
             r.check_send(&short),
             Err(ChannelError::NotFreed { page: 2, .. })
@@ -304,6 +314,23 @@ fn a_ring_that_cannot_be_lowered_is_refused() {
     r.depth = 2;
     r.page_bytes = 24;
     assert!(r.send(0, base).is_err());
+}
+
+#[test]
+fn a_ring_to_ethernet_deeper_than_sixteen_bits_is_refused_not_cut() {
+    let tile = tensix_isa::eth::Ethernet::FULL
+        .tile(1)
+        .expect("an endpoint at X 1");
+    let ring = |depth| {
+        let geometry = crate::link::RingGeometry {
+            depth,
+            slot_bytes: 4096,
+        };
+        Ring::eth((1, 2), tile, geometry, 0x1000).expect("a translated tile")
+    };
+    let base = tensix_isa::l1::DATA.base as u32;
+    assert!(ring(2).send(0, base).is_ok());
+    assert!(ring((1 << 16) + 2).send(0, base).is_err());
 }
 
 fn edge(from: (usize, Endpoint, u32), to: (usize, Endpoint, u32), depth: u16) -> Channel {

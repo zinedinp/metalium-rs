@@ -2,6 +2,7 @@
 //! the native casts between F32, BF16 and F16.
 
 use super::*;
+use crate::server::{Float, HalfCast};
 
 /// The block-float format `t` (logical F32) is stored in, if any: a BFP8 or BFP4 KV cache's keys or
 /// values, which attention's products read where they lie.
@@ -115,7 +116,10 @@ fn cast_f16(tensor: &TtTensor, dtype: DType) -> Option<TtTensor> {
                 tensor.device,
                 source.buffer.id,
                 [source.buffer.rows, source.buffer.cols],
-                dtype == DType::F16,
+                match dtype {
+                    DType::F16 => HalfCast::Narrow,
+                    _ => HalfCast::Widen,
+                },
             );
             let mut result = device_view(tensor.device, id, dims, None, dtype)
                 .to_dram()
@@ -156,7 +160,7 @@ fn cast_view_in_place(tensor: &TtTensor, dtype: DType) -> Option<TtTensor> {
                     at: w.base,
                     dims,
                 },
-                true,
+                Float::Bf16,
             );
             let src = device_view(tensor.device, id, made, None, dtype)
                 .to_dram()
@@ -192,7 +196,7 @@ fn cast_view_in_place(tensor: &TtTensor, dtype: DType) -> Option<TtTensor> {
         tensor.device,
         v.src.buffer.id,
         [rows, cols],
-        dtype == DType::BF16,
+        Float::of(dtype),
     );
     let src = device_view(tensor.device, id, dims, None, dtype)
         .to_dram()
@@ -247,7 +251,7 @@ pub(crate) fn cast_native(tensor: TtTensor, dtype: DType) -> TtTensor {
         tensor.device,
         source.buffer.id,
         [source.buffer.rows, source.buffer.cols],
-        dtype == DType::BF16,
+        Float::of(dtype),
     );
     let mut result = device_view(tensor.device, id, dims, None, dtype)
         .to_dram()

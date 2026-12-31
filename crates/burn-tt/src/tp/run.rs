@@ -7,9 +7,10 @@ use tt_device::Transport;
 use tt_kernels::session::Session;
 
 use super::probes::NO_ROW_OPS;
-use super::{intern, Experts, Local, Part, Parts, Placed, RowParts, Rows, TpEngine};
+use super::{Experts, Local, Parts, Placed, RowParts, Rows, TpEngine};
 use crate::error::TtError;
 use crate::server::{BlockArg, BufferId, DramBuffers, PowArg};
+use tt_kernels::trace::op_name;
 
 /// A row-parallel weight read by anything but a product with it as `B`: refused by name.
 pub(super) fn row_parts_refused(p: &RowParts, op: &str) -> TtError {
@@ -28,7 +29,10 @@ pub(super) fn experts_refused(x: &Experts, op: &str) -> TtError {
     TtError::unsupported(format!(
         "tensor parallelism: an expert matrix dealt by expert ([{}, {}], {} experts a card along \
          dimension {}: `place_experts`, read only by a routed product over its experts), not by {op}",
-        x.rows, x.cols, x.held, x.dim
+        x.rows,
+        x.cols,
+        x.held,
+        x.by.dim()
     ))
 }
 
@@ -57,6 +61,18 @@ pub(super) struct Map<'a> {
 }
 
 impl Map<'_> {
+    /// [`Map::id`] of each of `ids`.
+    pub(super) fn each<const N: usize>(
+        &self,
+        ids: [BufferId; N],
+    ) -> Result<[BufferId; N], TtError> {
+        let mut own = ids;
+        for id in &mut own {
+            *id = self.id(*id)?;
+        }
+        Ok(own)
+    }
+
     pub(super) fn id(&self, id: BufferId) -> Result<BufferId, TtError> {
         match self.placed.get(&id) {
             Some(Placed::Rep(ids)) => Ok(ids[self.card]),
@@ -203,6 +219,13 @@ where
         }
     }
 
+    /// Free buffer `ids[c]` of each card `c`.
+    pub(super) fn free_both(&mut self, ids: [BufferId; 2]) {
+        for (c, id) in ids.into_iter().enumerate() {
+            self.bufs[c].free(self.mesh.card(c), id);
+        }
+    }
+
     /// Free what each card made after its newest buffer was `newest`'s.
     fn free_since(&mut self, newest: [BufferId; 2]) {
         for (c, newest) in newest.into_iter().enumerate() {
@@ -222,9 +245,7 @@ where
         r: [(BufferId, [usize; 2]); 2],
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         if r[0].1 != r[1].1 {
-            for (c, (i, _)) in r.into_iter().enumerate() {
-                self.bufs[c].free(self.mesh.card(c), i);
-            }
+            self.free_both([r[0].0, r[1].0]);
             return Err(TtError::Device(format!(
                 "tensor parallelism: the cards made [{}, {}] and [{}, {}] of one op",
                 r[0].1[0], r[0].1[1], r[1].1[0], r[1].1[1]
@@ -264,7 +285,7 @@ where
             &Map<'_>,
         ) -> Result<(BufferId, [usize; 2]), TtError>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        if NO_ROW_OPS.load(std::sync::atomic::Ordering::Relaxed) {
+        if NO_ROW_OPS.on() {
             return self.rep_op(op, f);
         }
         let seen = std::cell::RefCell::new(Vec::new());
@@ -281,9 +302,7 @@ where
             })
         };
         if r[0].1 != r[1].1 || !seen.iter().all(|x| x.rows == first.rows && tall(self, x)) {
-            for c in 0..2 {
-                self.bufs[c].free(self.mesh.card(c), r[c].0);
-            }
+            self.free_both([r[0].0, r[1].0]);
             return Err(TtError::unsupported(format!(
                 "tensor parallelism: {op} of attention by head's rows a card whose operands hold \
                  different rows, or broadcast one row down the others"
@@ -349,77 +368,87 @@ where
             BufferId,
         ) -> Result<(BufferId, [usize; 2]), TtError>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        if let Some(Placed::Experts(x)) = self.placed.get(&id).cloned() {
-            // Each card's experts (a cast to their stored format), the op once on them.
-            let mut ids = [BufferId::MAX; 2];
-            for c in 0..2 {
-                let (pid, dims) = f(&mut self.bufs[c], self.mesh.card(c), x.ids[c])?;
-                ids[c] = pid;
-                let own = self.bufs[c].operand(x.ids[c]).map(|t| [t.rows, t.cols]);
-                if own.as_ref().ok() != Some(&dims) {
-                    for (i, &b) in ids.iter().enumerate().take(c + 1) {
-                        self.bufs[i].free(self.mesh.card(i), b);
-                    }
-                    return Err(TtError::Device(format!(
-                        "tensor parallelism: {op} of a card's experts made [{}, {}]",
-                        dims[0], dims[1]
-                    )));
-                }
-            }
-            let dims = [x.rows, x.cols];
-            return Ok((self.name(Placed::Experts(Experts { ids, ..x })), dims));
-        }
         if self.any_local(&[Some(id)]) {
             return self.local_op(op, |b, s, m| f(b, s, m.id(id)?));
         }
-        if let Some(Placed::RowParts(r)) = self.placed.get(&id).cloned() {
-            // Each card's rows, the op once on them.
-            let mut ids = [0; 2];
-            for c in 0..2 {
-                let (pid, dims) = f(&mut self.bufs[c], self.mesh.card(c), r.ids[c])?;
-                ids[c] = pid;
-                if dims != [r.k[c].1, r.cols] {
-                    for i in 0..=c {
-                        self.bufs[i].free(self.mesh.card(i), ids[i]);
-                    }
-                    return Err(TtError::Device(format!(
-                        "tensor parallelism: {op} of a card's [{}, {}] rows made [{}, {}]",
-                        r.k[c].1, r.cols, dims[0], dims[1]
-                    )));
-                }
+        match self.placed.get(&id).cloned() {
+            Some(Placed::Experts(x)) => {
+                let halves = [0, 1].map(|c| {
+                    let own = self.bufs[c].operand(x.ids[c]).map(|t| [t.rows, t.cols]);
+                    own.map(|dims| (x.ids[c], dims))
+                });
+                let [a, b] = halves;
+                let ids = self.on_each_half(op, [Some(a?), Some(b?)], f)?;
+                let dims = [x.rows, x.cols];
+                Ok((self.name(Placed::Experts(Experts { ids, ..x })), dims))
             }
-            let dims = [r.rows, r.cols];
-            return Ok((self.name(Placed::RowParts(RowParts { ids, ..r })), dims));
+            Some(Placed::RowParts(r)) => {
+                let halves = [0, 1].map(|c| Some((r.ids[c], [r.k[c].1, r.cols])));
+                let ids = self.on_each_half(op, halves, f)?;
+                let dims = [r.rows, r.cols];
+                Ok((self.name(Placed::RowParts(RowParts { ids, ..r })), dims))
+            }
+            Some(Placed::Parts(p)) => {
+                // A card's parts are one tensor: the op once on it.
+                let halves = [0, 1].map(|c| {
+                    let width = p.cards[c].iter().map(|part| part.cols).sum();
+                    p.cards[c].first().map(|part| (part.id, [p.rows, width]))
+                });
+                let ids = self.on_each_half(op, halves, f)?;
+                let dims = [p.rows, p.cols];
+                let mut cards = p.cards;
+                for (parts, id) in cards.iter_mut().zip(ids) {
+                    for part in parts {
+                        part.id = id;
+                    }
+                }
+                let parts = Parts {
+                    rows: p.rows,
+                    cols: p.cols,
+                    cards,
+                };
+                Ok((self.name(Placed::Parts(parts)), dims))
+            }
+            _ => self.rep_op(op, |b, s, m| f(b, s, m.id(id)?)),
         }
-        let Some(Placed::Parts(p)) = self.placed.get(&id).cloned() else {
-            return self.rep_op(op, |b, s, m| f(b, s, m.id(id)?));
-        };
-        let mut cards: [Vec<Part>; 2] = Default::default();
-        for c in 0..2 {
-            // A card's parts are one tensor: the op once on it.
-            let Some(first) = p.cards[c].first() else {
+    }
+
+    /// `f` once on each card's half of a split weight, its buffer and extents; [`BufferId::NONE`]
+    /// where a card holds none. Each result has its half's extents. An op one card refuses is
+    /// neither's: what either made of it is freed.
+    fn on_each_half(
+        &mut self,
+        op: &'static str,
+        halves: [Option<(BufferId, [usize; 2])>; 2],
+        mut f: impl FnMut(
+            &mut DramBuffers,
+            &mut Session<T>,
+            BufferId,
+        ) -> Result<(BufferId, [usize; 2]), TtError>,
+    ) -> Result<[BufferId; 2], TtError> {
+        let newest = [0, 1].map(|c| self.bufs[c].newest());
+        let mut ids = [BufferId::NONE; 2];
+        for (c, half) in halves.into_iter().enumerate() {
+            let Some((half, [rows, cols])) = half else {
                 continue;
             };
-            let width: usize = p.cards[c].iter().map(|part| part.cols).sum();
-            let (pid, dims) = f(&mut self.bufs[c], self.mesh.card(c), first.id)?;
-            if dims != [p.rows, width] {
-                return Err(TtError::Device(format!(
-                    "tensor parallelism: {op} of a card's [{}, {width}] parts made [{}, {}]",
-                    p.rows, dims[0], dims[1]
-                )));
+            let made = match f(&mut self.bufs[c], self.mesh.card(c), half) {
+                Ok((id, dims)) if dims == [rows, cols] => Ok(id),
+                Ok((_, dims)) => Err(TtError::Device(format!(
+                    "tensor parallelism: {op} of card {c}'s [{rows}, {cols}] half made [{}, {}]",
+                    dims[0], dims[1]
+                ))),
+                Err(e) => Err(e),
+            };
+            match made {
+                Ok(id) => ids[c] = id,
+                Err(e) => {
+                    self.free_since(newest);
+                    return Err(e);
+                }
             }
-            cards[c] = p.cards[c]
-                .iter()
-                .map(|part| Part { id: pid, ..*part })
-                .collect();
         }
-        let dims = [p.rows, p.cols];
-        let id = self.name(Placed::Parts(Parts {
-            rows: p.rows,
-            cols: p.cols,
-            cards,
-        }));
-        Ok((id, dims))
+        Ok(ids)
     }
 
     /// Whether any of `ids` holds each card's own values ([`Local`]).
@@ -442,9 +471,7 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let r = self.each_with(op, None, true, f)?;
         if r[0].1 != r[1].1 {
-            for (c, (i, _)) in r.into_iter().enumerate() {
-                self.bufs[c].free(self.mesh.card(c), i);
-            }
+            self.free_both([r[0].0, r[1].0]);
             return Err(TtError::Device(format!(
                 "tensor parallelism: the cards made [{}, {}] and [{}, {}] of one op",
                 r[0].1[0], r[0].1[1], r[1].1[0], r[1].1[1]
@@ -452,7 +479,7 @@ where
         }
         let id = self.name(Placed::Local(Local {
             ids: [r[0].0, r[1].0],
-            made: intern(format!("{op} of each card's experts")),
+            made: op_name(&format!("{op} of each card's experts")),
         }));
         Ok((id, r[0].1))
     }

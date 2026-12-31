@@ -54,17 +54,18 @@
 //! makes ttsim and silicon draw different (equally good) streams.
 
 use std::sync::Arc;
+use tensix_isa::backend;
 use tensix_isa::dataflow::seed_directive;
-use tensix_isa::dm::record;
-use tensix_isa::isa::generated::encode;
 use tensix_isa::isa::Instruction;
 use tensix_isa::numerics::stochastic::advance;
 use tt_device::Transport;
 
 use crate::code::{Code, Programs};
+use crate::job::{read_run, write_run};
 use crate::memo::KeptPrograms;
 use crate::session::Session;
 use crate::sfpu::kernel::{plan_layout, roles_code, Layout, Operands, OUT_ROW};
+use crate::sfpu::SfpuOp;
 use crate::sfpu::{Format, LReg, Program};
 use crate::tensor::{DramTensor, Elem, Pad, Step, TensorError};
 
@@ -306,8 +307,7 @@ impl Kernel {
 /// The head of a role program that restarts the PRNG from `seed` before the rest is pushed
 /// ([`seed_directive`]), its words carried as NOPs.
 pub fn seed_program(seed: u32) -> [Instruction; 2] {
-    let nop = encode::nop().unwrap();
-    seed_directive(seed).map(|w| Instruction::new(w, nop.def()))
+    seed_directive(seed).map(|w| Instruction::new(w, backend::nop().def()))
 }
 
 /// What a tile is drawn for. Each is a stream of its own ([`tile_seed`]), so that two draws of one
@@ -321,11 +321,6 @@ pub enum Stream {
     NormalAngle = 4,
     IntRange = 5,
     IntWord = 6,
-}
-
-/// [`Stream::Unit`] by the name `burn-tt`'s `server/buffers/transfer.rs` has for it.
-pub mod role {
-    pub const UNIT: super::Stream = super::Stream::Unit;
 }
 
 /// The largest range an integer `Uniform(lo, hi)` takes: the multiply-shift is
@@ -380,41 +375,15 @@ impl<T: Transport> Session<T> {
         };
         let out = DramTensor::alloc_elem(self.dram_alloc()?, dims[0], dims[1], elem)?;
         let [rt, ct] = out.grid();
-        let reference = out.tensor_ref().encode();
+        let reference = out.tensor_ref();
         let layout = &kernel.layout;
         let mut jobs = Vec::with_capacity(rt * ct);
         for tile in 0..rt * ct {
             let programs = kernel.seeded(output, tile_seed(base, tile as u64, stream));
             // The kernel unpacks an A tile it does not use: gather the (still
             // unwritten) output tile, so the streaming credits stay balanced.
-            let gather = vec![
-                [
-                    record::READ_RUN,
-                    tile as u32,
-                    1,
-                    layout.a_at as u32,
-                    0,
-                    ct as u32,
-                    0,
-                    0,
-                ],
-                reference[0],
-                reference[1],
-            ];
-            let scatter = vec![
-                [
-                    record::WRITE_RUN,
-                    tile as u32,
-                    1,
-                    layout.out_at as u32,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-                reference[0],
-                reference[1],
-            ];
+            let gather = read_run(&reference, tile..tile + 1, ct, layout.a_at).to_vec();
+            let scatter = write_run(layout.out_at, &reference, tile..tile + 1).to_vec();
             jobs.push(vec![
                 Step::List {
                     what: "random gather",
@@ -437,7 +406,7 @@ impl<T: Transport> Session<T> {
     /// One element-wise step, freeing its input.
     fn random_step(
         &mut self,
-        kind: u32,
+        kind: SfpuOp,
         scalar: f32,
         a: DramTensor,
         b: Option<&DramTensor>,

@@ -66,13 +66,13 @@ impl<N: NocId> DataMover<N> {
         for (f, &word) in found.iter_mut().zip(FOUND_WORDS.iter()) {
             *f = d.read32(w, tile, mover.at(word))?;
         }
-        d.write32(w, tile, mover.at(dm::MY_X), tile.x() as u32)?;
-        d.write32(w, tile, mover.at(dm::MY_Y), tile.y() as u32)?;
-        d.write32(w, tile, mover.at(dm::USABLE), dram.usable_mask() as u32)?;
+        d.write32(w, tile, mover.at(dm::MY_X), u32::from(tile.x()))?;
+        d.write32(w, tile, mover.at(dm::MY_Y), u32::from(tile.y()))?;
+        d.write32(w, tile, mover.at(dm::USABLE), u32::from(dram.usable_mask()))?;
         // L1 survives between processes, and so does every word of the mover's own: a stale
         // `TRACE` from a profiled run would have the mover store to a timestamper ttsim does not
         // model; the queue's words, its slots and its single descriptor are written whole.
-        let slots = (0..dm::QUEUE_LEN as u64).map(|i| dm::QUEUE_SLOTS + 4 * i);
+        let slots = (0..u64::from(dm::QUEUE_LEN)).map(|i| dm::QUEUE_SLOTS + 4 * i);
         for word in FOUND_WORDS
             .iter()
             .copied()
@@ -134,7 +134,7 @@ impl<N: NocId> DataMover<N> {
         d.write32(w, tile, status_at, 0)?;
         match mover.core {
             tensix_isa::tensix::Core::NC => {
-                d.load_and_start_nc(w, tile, image, mover.image_base)?
+                d.load_and_start_nc(w, tile, image, mover.image_base)?;
             }
             core => d.load_and_start(w, tile, core, image, mover.image_base)?,
         }
@@ -179,6 +179,7 @@ impl<N: NocId> DataMover<N> {
             found,
             l1_writes: L1Writes::default(),
             held: Vec::new(),
+            bytes: Vec::new(),
             eth_writes: EthWrites::default(),
             write_noc: std::cell::Cell::new(WriteNoc::Noc0),
             arena: tensix_isa::l1::DATA,

@@ -6,6 +6,7 @@ use tensix_isa::{
     cfg::generated::thcon,
     tile::{L1Format, TileImage},
 };
+use tt_kernels::datapath::UNPACK;
 use tt_kernels::{datapath, sfpu::kernel};
 use tt_tests::harness::{self, Roles, Run};
 
@@ -17,7 +18,7 @@ fn reference(values: &[f32], image: TileImage) -> Vec<u8> {
     for (group, row) in values.chunks_exact(16).enumerate() {
         let exponent = row.iter().map(|v| (v.to_bits() >> 23) as u8).max().unwrap();
         result[image.header_bytes() + group] = exponent;
-        let quantum = 2.0f64.powi(exponent as i32 - 127 - 6);
+        let quantum = 2.0f64.powi(i32::from(exponent) - 127 - 6);
         for (col, value) in row.iter().enumerate() {
             let bits = value.to_bits() & 0xffff0000;
             let scaled = if bits & 0x7f800000 == 0 {
@@ -25,9 +26,9 @@ fn reference(values: &[f32], image: TileImage) -> Vec<u8> {
             } else if bits & 0x7f800000 == 0x7f800000 {
                 // Interpret the exponent-255 significand directly; IEEE f64
                 // arithmetic cannot represent the packer's NaN magnitude.
-                64.0 + ((bits >> 16) & 127) as f64 / 2.0
+                64.0 + f64::from((bits >> 16) & 127) / 2.0
             } else {
-                f32::from_bits(bits).abs() as f64 / quantum
+                f64::from(f32::from_bits(bits).abs()) / quantum
             };
             let magnitude = scaled.round().min(127.0) as u8;
             let width = image.format().datum_bits();
@@ -85,7 +86,7 @@ fn pack_block_formats() {
             datapath::tile_unpack_config(&mut words, layout.a_at);
             up.extend(datapath::config_program(&words));
             up.extend(datapath::unpack_tile_to_dst(layout.a_at, 0));
-            up.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+            up.push(backend::wait_for_unpacker0(Before::EVERYTHING));
             let mut pack = vec![datapath::state_id()];
             let mut words = ConfigWords::new();
             datapath::pack_config(&mut words, layout.out_at + 16);
@@ -106,7 +107,7 @@ fn pack_block_formats() {
                 .unwrap();
             pack.extend(datapath::config_program(&words));
             pack.extend(datapath::pack_rows(64));
-            pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+            pack.push(backend::wait_for_packer(Before::EVERYTHING));
             let sentinel = vec![0xa5; image.total_bytes() + 64];
             let out = harness::run(
                 dev,
@@ -115,8 +116,11 @@ fn pack_block_formats() {
                     math: &[],
                     pack: &pack,
                 })
-                .stage(&[(layout.a_at, &input), (layout.out_at, &sentinel)])
-                .read_back(&[(layout.out_at, sentinel.len())]),
+                .stage(&[
+                    (layout.a_at.into(), &input),
+                    (layout.out_at.into(), &sentinel),
+                ])
+                .read_back(&[(layout.out_at.into(), sentinel.len())]),
             );
             let bytes = &out.l1[0];
             println!(
@@ -168,12 +172,12 @@ fn pack_block_formats() {
                 let decoded = if bits & 0x7f80 == 0 {
                     0.0
                 } else {
-                    f32::from_bits((bits as u32) << 16)
+                    f32::from_bits(u32::from(bits) << 16)
                 };
-                let quantum = 2.0f64.powi(exp as i32 - 127 - (width as i32 - 2));
-                let bound = (value as f64).abs() / 128.0 + quantum + 2.0f64.powi(-126);
+                let quantum = 2.0f64.powi(i32::from(exp) - 127 - (width as i32 - 2));
+                let bound = f64::from(value).abs() / 128.0 + quantum + 2.0f64.powi(-126);
                 assert!(
-                    (decoded as f64 - value as f64).abs() <= bound,
+                    (f64::from(decoded) - f64::from(value)).abs() <= bound,
                     "{format:?} datum {i}: compression bound {bound}"
                 );
             }
@@ -186,7 +190,7 @@ fn pack_block_formats() {
             let mut mutant_pack = vec![datapath::state_id()];
             mutant_pack.extend(datapath::config_program(&words));
             mutant_pack.extend(datapath::pack_rows(64));
-            mutant_pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+            mutant_pack.push(backend::wait_for_packer(Before::EVERYTHING));
             let mutant = harness::run(
                 dev,
                 &Run::roles(Roles {
@@ -194,8 +198,11 @@ fn pack_block_formats() {
                     math: &[],
                     pack: &mutant_pack,
                 })
-                .stage(&[(layout.a_at, &input), (layout.out_at, &sentinel)])
-                .read_back(&[(layout.out_at, sentinel.len())]),
+                .stage(&[
+                    (layout.a_at.into(), &input),
+                    (layout.out_at.into(), &sentinel),
+                ])
+                .read_back(&[(layout.out_at.into(), sentinel.len())]),
             );
             assert_ne!(
                 &mutant.l1[0][16..image.total_bytes()],
@@ -240,7 +247,7 @@ fn unpack_raw_block_formats() {
                     expected.push(if value & 0x7f80 == 0 {
                         0
                     } else {
-                        (value as u32) << 16
+                        u32::from(value) << 16
                     });
                 }
                 let mut up = datapath::src_thread_config();
@@ -255,16 +262,14 @@ fn unpack_raw_block_formats() {
                 words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
                 up.extend(datapath::config_program(&words));
                 up.push(datapath::set_adc_x(Unpacker::SrcA, 0, 127));
-                let (instruction, banks) = Banks::after_reset()
-                    .unpack_a(encode::UnpacrRegular::ZERO.multi_context_mode(1))
-                    .unwrap();
+                let (instruction, banks) = Banks::after_reset().unpack_a(UNPACK);
                 up.push(instruction);
                 let mut math = tt_kernels::matmul::math_prelude();
                 let (instruction, banks) =
-                    banks.mova2d(encode::Mova2D::ZERO.move8_rows(1)).unwrap();
+                    banks.mova2d(encode::Mova2D::ZERO.move8_rows(1).checked().unwrap());
                 math.push(instruction);
-                math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-                let (instruction, _) = banks.release_a().unwrap();
+                math.push(backend::wait_for_matrix(Before::EVERYTHING));
+                let (instruction, _) = banks.release_a();
                 math.push(instruction);
                 let out = harness::run(
                     dev,

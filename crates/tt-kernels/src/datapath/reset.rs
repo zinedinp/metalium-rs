@@ -2,12 +2,15 @@
 //! values: silicon keeps them between programs.
 
 use super::unpack::{
-    set_adc_x, src_thread_config, unpack_src_config, unpack_src_instruction, Unpacker,
+    clear_adcs, set_adc_x, src_thread_config, unpack_src_config, unpack_src_instruction, Unpacker,
 };
 use super::{flat_descriptor, SCRATCH_GPR, STAGE};
-use tensix_isa::backend::{ConfigWords, ThreadConfigEntry};
-use tensix_isa::isa::generated::{defs, encode};
-use tensix_isa::isa::Instruction;
+use crate::emit;
+use tensix_isa::adc::Targets;
+use tensix_isa::backend::{Before, ConfigWords, ThreadConfigEntry};
+use tensix_isa::constant;
+use tensix_isa::isa::generated::{defs, encode, typed};
+use tensix_isa::isa::{Bits, Instruction};
 use tensix_isa::tile::L1Format;
 
 /// Release every Tensix semaphore: `SEMINIT` each to `Value` 1, `Max` 2.
@@ -21,12 +24,9 @@ use tensix_isa::tile::L1Format;
 /// reset runs first. Every kernel initialises the semaphores it uses in its own
 /// setup, so nothing depends on these values.
 pub fn release_semaphores() -> Vec<Instruction> {
-    (0..8)
-        .map(|i| {
-            let sem = tensix_isa::sync::Semaphore::new(i).expect("eight semaphores");
-            tensix_isa::sync::init(sem, 1, 2).expect("four-bit fields")
-        })
-        .collect()
+    tensix_isa::sync::Semaphore::ALL
+        .map(|sem| tensix_isa::sync::init(sem, 1, 2).expect("four-bit fields"))
+        .to_vec()
 }
 
 /// Hand both banks of `SrcA` and of `SrcB` to the Matrix Unit, by four plain
@@ -61,12 +61,8 @@ pub fn src_feeder() -> Vec<Instruction> {
             p.push(unpack_src_instruction(u, true));
         }
     }
-    p.push(
-        tensix_isa::backend::wait_for_unpacker0(tensix_isa::backend::Before::EVERYTHING).unwrap(),
-    );
-    p.push(
-        tensix_isa::backend::wait_for_unpacker1(tensix_isa::backend::Before::EVERYTHING).unwrap(),
-    );
+    p.push(emit::wait_for_unpacker0(Before::EVERYTHING));
+    p.push(emit::wait_for_unpacker1(Before::EVERYTHING));
     p
 }
 
@@ -91,50 +87,22 @@ pub fn thread_state_reset() -> Vec<Instruction> {
             .collect();
     // `Config` first: it is shared, and tt-metal (or an earlier gate) may have
     // left any of it set (`backend::reset_config`).
-    let mut p: Vec<Instruction> = tensix_isa::backend::reset_config(SCRATCH_GPR)
-        .unwrap()
-        .to_vec();
+    let mut p: Vec<Instruction> = tensix_isa::backend::reset_config(SCRATCH_GPR).to_vec();
     p.extend(
         entries
             .into_iter()
-            .map(|addr32| ThreadConfigEntry::zeroed(addr32).encode().unwrap()),
+            .map(|addr32| emit::built(ThreadConfigEntry::zeroed(addr32).encode())),
     );
     // RWCs: set each counter (and its carry register) to zero, and the fidelity
     // phase; no bank flips (`SETRWC.md`).
-    p.push(
-        encode::Setrwc::ZERO
-            .src_a(1)
-            .src_b(1)
-            .dst(1)
-            .fidelity(1)
-            .encode()
-            .unwrap(),
-    );
+    p.push(constant!(encode::Setrwc::ZERO
+        .src_a(1)
+        .src_b(1)
+        .dst(1)
+        .fidelity(1)
+        .encode()));
     // ADCs: X, Y, Z, W of both channels, for both unpackers and the packers.
-    p.push(
-        encode::Setadcxy::ZERO
-            .u0(1)
-            .u1(1)
-            .pk(1)
-            .x0(1)
-            .y0(1)
-            .x1(1)
-            .y1(1)
-            .encode()
-            .unwrap(),
-    );
-    p.push(
-        encode::Setadczw::ZERO
-            .u0(1)
-            .u1(1)
-            .pk(1)
-            .z0(1)
-            .w0(1)
-            .z1(1)
-            .w1(1)
-            .encode()
-            .unwrap(),
-    );
+    p.extend(clear_adcs(Targets::ALL));
     p
 }
 
@@ -157,40 +125,39 @@ pub fn vector_unit_reset() -> Vec<Instruction> {
 
 /// [`vector_unit_reset`] but for the flag stack: what ttsim runs too.
 pub fn vector_unit_registers() -> Vec<Instruction> {
-    use tensix_isa::sfpu::{self, load_macro};
-    const VALUE: u32 = 1; // `MOD1_IMM16_IS_VALUE`
-    const LANE_CONFIG: u32 = 15;
+    use tensix_isa::sfpu::{self, load_macro, ConfigLReg, Destination};
+    const VALUE: Bits<4> = Bits::ONE; // `MOD1_IMM16_IS_VALUE`
+    const LANE_CONFIG: Bits<4> = Bits::of::<15>();
+    // `SFPCONFIG` from `LReg[0]`.
+    let config = |target| typed::sfpconfig(Bits::ZERO, target, Bits::ZERO);
     // What an earlier program scheduled, then every lane enabled: `SFPCONFIG` heeds the flags.
     let mut p = load_macro::drain().to_vec();
-    p.push(encode::sfpencc(2, 0, 2 | 8).unwrap());
+    p.push(constant!(encode::sfpencc(2, 0, 2 | 8)));
     // `LaneConfig` first, from the instruction's own zero: its `ROW_MASK` could keep a value
     // loaded into `LReg[0]` out of the lanes `SFPCONFIG` reads.
     p.extend([
-        encode::sfpconfig(0, LANE_CONFIG, VALUE).unwrap(),
+        typed::sfpconfig(Bits::ZERO, LANE_CONFIG, VALUE),
         sfpu::nop(),
     ]);
-    p.extend_from_slice(load_macro::MacroConfig::teardown().unwrap().as_slice());
+    p.extend_from_slice(emit::built(load_macro::MacroConfig::teardown()).as_slice());
     for (l, bits) in [
-        (11, 0xbf80_0000), // -1.0
-        (12, 0x3b00_0000), // 1 / 512
-        (13, 0xbf2c_c4c7), // -0.67487759
-        (14, 0xbeb0_8ff9), // -0.34484843
+        (ConfigLReg::L11, 0xbf80_0000), // -1.0
+        (ConfigLReg::L12, 0x3b00_0000), // 1 / 512
+        (ConfigLReg::L13, 0xbf2c_c4c7), // -0.67487759
+        (ConfigLReg::L14, 0xbeb0_8ff9), // -0.34484843
     ] {
-        p.extend(sfpu::load_f32(0, bits).unwrap());
-        p.extend([
-            sfpu::nop(),
-            encode::sfpconfig(0, l, 0).unwrap(),
-            sfpu::nop(),
-        ]);
+        p.extend(Destination::ALL[0].load_bits(bits));
+        p.extend([sfpu::nop(), config(l.lreg().operand()), sfpu::nop()]);
     }
-    for l in 0..8 {
-        p.extend(sfpu::load_f32(l, 0).unwrap());
+    for l in Destination::ALL {
+        p.extend(l.load_bits(0));
     }
     p.push(sfpu::nop());
     // From `LReg[0]`'s zero: the macros' instruction templates, which no immediate reaches, and
     // `LaneConfig` whole, whose top two bits an immediate leaves.
-    for target in [0, 1, 2, 3, LANE_CONFIG] {
-        p.extend([encode::sfpconfig(0, target, 0).unwrap(), sfpu::nop()]);
+    let templates = [Bits::ZERO, Bits::ONE, Bits::of::<2>(), Bits::of::<3>()];
+    for target in templates.into_iter().chain([LANE_CONFIG]) {
+        p.extend([config(target), sfpu::nop()]);
     }
     p
 }
@@ -211,22 +178,22 @@ pub fn vector_unit_registers() -> Vec<Instruction> {
 /// `d` scopes left over sees `d` pushes past them, whose effect the page gives.
 pub fn empty_flag_stack() -> Vec<Instruction> {
     use tensix_isa::sfpu;
-    const VALUE: u32 = 1; // `MOD1_IMM16_IS_VALUE`
-    const DISABLE_BACKDOOR_LOAD: u32 = 1 << 1;
-    let lane_config = |v| [encode::sfpconfig(v, 15, VALUE).unwrap(), sfpu::nop()];
-    let every_lane = encode::sfpencc(2, 0, 2 | 8).unwrap();
+    const VALUE: Bits<4> = Bits::ONE; // `MOD1_IMM16_IS_VALUE`
+    const DISABLE_BACKDOOR_LOAD: Bits<16> = Bits::of::<{ 1 << 1 }>();
+    let lane_config = |v| [typed::sfpconfig(v, Bits::of::<15>(), VALUE), sfpu::nop()];
+    let every_lane = constant!(encode::sfpencc(2, 0, 2 | 8));
     // Flags clear and heeded: every lane off.
-    let mut p = vec![encode::sfpencc(1, 0, 2 | 8).unwrap()];
-    p.extend([encode::sfppushc(0, 0).unwrap(); 8]);
+    let mut p = vec![constant!(encode::sfpencc(1, 0, 2 | 8))];
+    p.extend([constant!(encode::sfppushc(0, 0)); 8]);
     // At most 15 entries: the count's largest value.
     for _ in 0..15 {
         p.push(every_lane);
         p.extend(lane_config(DISABLE_BACKDOOR_LOAD));
-        p.push(encode::sfppopc(0, 1).unwrap()); // the flags of the top entry, which stays
-        p.extend(lane_config(0));
-        p.push(encode::sfppopc(12, 0).unwrap());
+        p.push(constant!(encode::sfppopc(0, 1))); // the flags of the top entry, which stays
+        p.extend(lane_config(Bits::ZERO));
+        p.push(constant!(encode::sfppopc(12, 0)));
     }
     p.push(every_lane);
-    p.extend(lane_config(0));
+    p.extend(lane_config(Bits::ZERO));
     p
 }

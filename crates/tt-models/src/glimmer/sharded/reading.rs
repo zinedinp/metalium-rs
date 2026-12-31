@@ -4,6 +4,7 @@
 use burn::tensor::backend::Backend;
 use burn::tensor::{Int, Tensor, TensorData};
 
+use super::weights::place;
 use super::{ShardedGlimmer, Storage, Weights};
 use crate::generate::GenerateError;
 use crate::parallel::ShardSpec;
@@ -68,16 +69,9 @@ impl<B: Backend> Reads<B> for Eager<'_, B> {
     }
 
     fn hold(&mut self, l: usize, name: &str, weights: &dyn Weights) -> Result<(), GenerateError> {
-        let new = self.model.matrix(l, name, weights, self.storage);
+        let new = self.model.matrix(l, name, weights, self.storage)?;
         for (shard, new) in self.model.shards.iter_mut().zip(new) {
-            let layer = &mut shard.layers[l];
-            let slot = match name {
-                "self_attn.qkvg" => &mut layer.qkvg,
-                "self_attn.o_proj" => &mut layer.o,
-                "mlp.gate_up" => &mut layer.gate_up,
-                "mlp.down_proj" => &mut layer.down,
-                other => panic!("no matrix '{other}'"),
-            };
+            let slot = &mut *shard.layers[l].matrices_mut()[place(name)];
             assert_eq!(slot.dims(), new.dims(), "layer {l}'s '{name}'");
             *slot = new;
         }
@@ -115,7 +109,7 @@ fn summed<B: Backend>(parts: impl Iterator<Item = Tensor<B, 2>>) -> Vec<f64> {
     let parts = parts.map(|p| p.sum_dim(1).into_data().convert::<f32>());
     let parts: Vec<Vec<f32>> = parts.map(|p| p.to_vec().expect("F32")).collect();
     (0..parts[0].len())
-        .map(|row| parts.iter().map(|p| p[row] as f64).sum())
+        .map(|row| parts.iter().map(|p| f64::from(p[row])).sum())
         .collect()
 }
 
@@ -252,7 +246,7 @@ impl<B: Backend> ShardedGlimmer<B> {
         name: &str,
         weights: &dyn Weights,
         storage: &Storage<'_, B>,
-    ) -> Vec<Tensor<B, 2>> {
+    ) -> Result<Vec<Tensor<B, 2>>, burn_tt::TtError> {
         let shards = self.shards.iter().enumerate();
         shards
             .map(|(i, s)| {
@@ -264,17 +258,10 @@ impl<B: Backend> ShardedGlimmer<B> {
 
     /// Layer `l`'s matrix `name` as each shard holds it.
     pub(crate) fn held(&self, l: usize, name: &str) -> Vec<Tensor<B, 2>> {
-        let held = self.shards.iter().map(|shard| {
-            let layer = &shard.layers[l];
-            match name {
-                "self_attn.qkvg" => layer.qkvg.clone(),
-                "self_attn.o_proj" => layer.o.clone(),
-                "mlp.gate_up" => layer.gate_up.clone(),
-                "mlp.down_proj" => layer.down.clone(),
-                other => panic!("no matrix '{other}'"),
-            }
-        });
-        held.collect()
+        let shards = self.shards.iter();
+        shards
+            .map(|s| s.layers[l].matrices()[place(name)].clone())
+            .collect()
     }
 }
 
@@ -305,8 +292,10 @@ mod tests {
     /// KL divergence of `q`'s softmax from `p`'s, in F64.
     fn divergence(p: &[f32], q: &[f32]) -> f64 {
         let soft = |z: &[f32]| {
-            let sum: f64 = z.iter().map(|&z| (z as f64).exp()).sum();
-            z.iter().map(|&z| z as f64 - sum.ln()).collect::<Vec<_>>()
+            let sum: f64 = z.iter().map(|&z| f64::from(z).exp()).sum();
+            z.iter()
+                .map(|&z| f64::from(z) - sum.ln())
+                .collect::<Vec<_>>()
         };
         let (p, q) = (soft(p), soft(q));
         p.iter().zip(&q).map(|(p, q)| p.exp() * (p - q)).sum()
@@ -359,7 +348,7 @@ mod tests {
         };
         let at = [1, 5, 11];
         let storage = Storage {
-            matrix: &|s, _, d| f32s::<Flex>(&*s, d),
+            matrix: &|s, _, d| Ok(f32s::<Flex>(&*s, d)),
             table: &|s, d| f32s::<Flex>(&*s, d),
             operand: DType::F32,
             parts: None,

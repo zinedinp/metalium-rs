@@ -175,10 +175,11 @@ impl TraceSamples {
     /// Each op's breakdown, from the replay whose span is the median, or `None` for an op no replay
     /// stamped. Of the replays with that span, the first whose barrier could be split.
     pub fn breakdowns(&self) -> Vec<Option<Breakdown>> {
-        self.samples
+        self.by_op
             .iter()
             .enumerate()
-            .map(|(i, s)| {
+            .map(|(i, op)| {
+                let s = &op.times;
                 let exchange = self.ops.get(i).is_some_and(|o| o.other_card);
                 let span = super::median(s.iter().map(|t| t.span).collect());
                 s.iter()
@@ -394,7 +395,10 @@ mod tests {
             ..OpTime::default()
         };
         let trace = TraceSamples {
-            samples: vec![vec![t(80, 10, 60), t(90, 30, 50), t(200, 120, 70)]],
+            by_op: vec![OpSamples {
+                times: vec![t(80, 10, 60), t(90, 30, 50), t(200, 120, 70)],
+                ..OpSamples::default()
+            }],
             ..TraceSamples::default()
         };
         let b = trace.breakdowns()[0].unwrap();
@@ -408,8 +412,17 @@ mod tests {
     /// issued (less a fetch stamped inside them) and their landing, each in its part.
     #[test]
     fn a_batchs_credits_split_the_remainder() {
-        use tensix_isa::dm::{entry_detail, op, trace_mode as m};
-        let cb = |a: Action| entry_detail(&[op::CB, Stream::Input.word(), a.word(), 0, 0, 0, 0, 0]);
+        use tensix_isa::dm::{entry_detail, op, trace_mode as m, words};
+        let cb = |action| {
+            entry_detail(
+                &words::Buffer {
+                    stream: Stream::Input,
+                    action,
+                    capacity: 0,
+                }
+                .encode(),
+            )
+        };
         let mut v = vec![super::super::tests::e(ev::LIST_BEGIN, 1, 0)];
         for (what, a, b) in [
             (op::LAUNCH, 0, 5),
@@ -453,14 +466,11 @@ mod tests {
             ..OpTime::default()
         };
         let of = |other_card| {
-            let t = TraceSamples {
-                ops: vec![OpInfo {
-                    other_card,
-                    ..OpInfo::default()
-                }],
-                samples: vec![vec![time]],
-                ..TraceSamples::default()
-            };
+            let mut t = TraceSamples::of(vec![OpInfo {
+                other_card,
+                ..OpInfo::default()
+            }]);
+            t.by_op[0].times.push(time);
             let b = t.breakdowns()[0].unwrap();
             (b.part(Part::OtherCard), b.part(Part::Unexplained))
         };

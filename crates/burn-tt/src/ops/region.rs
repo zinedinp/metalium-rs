@@ -211,7 +211,7 @@ pub(crate) fn cat_native(tensors: &[TtTensor], dim: usize) -> Option<TtTensor> {
     let out = cat_shape(&shapes.iter().map(|s| &s[..]).collect::<Vec<_>>(), dim);
     let dims = stored_dims(&out)?;
     // One source a buffer: the pieces of a `repeat_kv` are views of a few buffers.
-    let mut buffers: Vec<crate::server::BufferId> = Vec::new();
+    let mut buffers: Vec<crate::server::BufferName> = Vec::new();
     let index: Vec<usize> = views
         .iter()
         .map(|v| {
@@ -377,7 +377,7 @@ mod tests {
     fn view(id: u64, shape: &[usize]) -> Strided {
         let [rows, cols] = stored_dims(shape).unwrap();
         let buffer = Arc::new(Buffer {
-            id,
+            id: crate::server::BufferName::of_number(id),
             device: crate::TtDevice::new(u16::MAX),
             rows,
             cols,
@@ -557,11 +557,11 @@ mod tests {
     fn views_are_read_where_they_lie_and_only_whole_rows_go_by_row() {
         // A head of a `[1, 3, 8, 64]` cache, `[1, 1, 5, 64]`: whole rows at an offset.
         let cache = view(0, &[1, 3, 8, 64]);
-        let mut head = cache.clone();
+        let mut head = cache;
         head.base = [8, 0];
         // A slice of the last dimension, `[2, 4, 32]` of a `[2, 4, 64]`: rows from column 32.
         let wide = view(1, &[2, 4, 64]);
-        let mut half = wide.clone();
+        let mut half = wide;
         half.base = [0, 32];
         // A transposed `[5, 7]` of a `[7, 5]` buffer.
         let t = view(2, &[7, 5]).swapped(0, 1);

@@ -129,7 +129,7 @@ impl<T: Transport> Session<T> {
         self.execute_on(work, units, RESET_BUDGET)
     }
 
-    /// Element-wise `a (op) b` in GDDR, on the SFPU ([`tensor::sfpu_eltwise`]).
+    /// Element-wise `a (op) b` in GDDR, on the SFPU ([`tensor::SfpuEltwise`]).
     /// An op with no SFPU program is refused: the data mover does no
     /// arithmetic.
     pub fn eltwise(
@@ -168,7 +168,7 @@ impl<T: Transport> Session<T> {
         use tensor::OpPadding;
         // The session's math mode picks the program: an Approx twin has a kind
         // of its own, so every memo and cache key below carries the mode.
-        let op = op.in_mode(self.math);
+        let op = op.in_mode(self.settings.math);
         let units = self.spread_for(tiles_of(a).max(b.map_or(0, tiles_of)));
         let overlap = self.overlap();
         let (kind, bcast) = tensor::broadcast_of(op, a, b)?;
@@ -182,21 +182,28 @@ impl<T: Transport> Session<T> {
             false => a.rows,
         };
         let twin = self.new_twin(rows, a.cols, out_elem)?;
+        let asked = tensor::SfpuEltwise {
+            op,
+            a,
+            b,
+            c,
+            twin: twin.as_ref(),
+            out,
+        };
         let alloc = &mut self.dram_state()?.alloc;
         // The SFPU's, or refused: the mover only moves data.
-        let work =
-            match tensor::sfpu_eltwise_as(alloc, op, a, b, c, units, overlap, twin.as_ref(), out) {
-                Ok(Some(work)) => work,
-                other => {
-                    if let Some(twin) = twin {
-                        self.free(twin)?;
-                    }
-                    other?;
-                    return Err(TensorError::Shape(format!(
-                        "element-wise {kind:#x} with {bcast:?}: no SFPU program computes it"
-                    )));
+        let work = match asked.work(alloc, units, overlap) {
+            Ok(Some(work)) => work,
+            other => {
+                if let Some(twin) = twin {
+                    self.free(twin)?;
                 }
-            };
+                other?;
+                return Err(TensorError::Shape(format!(
+                    "element-wise {kind:#x} with {bcast:?}: no SFPU program computes it"
+                )));
+            }
+        };
         let out = self.execute_on(work, units, RESET_BUDGET)?;
         self.keep_twin(&out, twin);
         out.set_pad(match tensor::eltwise_rows(kind, a.rows) {
@@ -211,7 +218,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// [`Session::eltwise3`] over blocks of resident tensors
-    /// ([`tensor::sfpu_eltwise_blocks`]): each operand read where it lies, at
+    /// (`tile_op::eltwise_as`): each operand read where it lies, at
     /// its parent's row stride, the result a new tensor of `a`'s block's dims.
     pub fn eltwise_blocks(
         &mut self,
@@ -234,7 +241,7 @@ impl<T: Transport> Session<T> {
         out: Option<tensor::Elem>,
     ) -> Result<DramTensor, TensorError> {
         use tensor::OpPadding;
-        let op = op.in_mode(self.math);
+        let op = op.in_mode(self.settings.math);
         let tiles = |x: &tensor::BlockOperand<'_>| x.dims[0].div_ceil(32) * x.dims[1].div_ceil(32);
         let units = self.spread_for(tiles(&a).max(b.as_ref().map_or(0, tiles)));
         let overlap = self.overlap();
@@ -297,7 +304,7 @@ impl<T: Transport> Session<T> {
     ) -> Result<(), TensorError> {
         use tensor::OpPadding;
         self.drop_twin(into)?;
-        let op = op.in_mode(self.math);
+        let op = op.in_mode(self.settings.math);
         let tiles = |x: &tensor::BlockOperand<'_>| x.dims[0].div_ceil(32) * x.dims[1].div_ceil(32);
         let units = self.spread_for(tiles(&a).max(b.as_ref().map_or(0, tiles)));
         let overlap = self.overlap();
@@ -371,7 +378,7 @@ impl<T: Transport> Session<T> {
         c: Option<&DramTensor>,
         spread: [usize; 2],
     ) -> Result<DramTensor, TensorError> {
-        let op = op.in_mode(self.math);
+        let op = op.in_mode(self.settings.math);
         let units = self.spread_for(tiles_of(a));
         let overlap = self.overlap();
         let twin = self.new_twin(a.rows, a.cols, tensor::output_elem(op.kind))?;
@@ -415,11 +422,9 @@ impl<T: Transport> Session<T> {
         precision: tensix_isa::numerics::stochastic::Precision,
         rounding: tensix_isa::numerics::stochastic::Rounding,
     ) -> Result<DramTensor, TensorError> {
-        use tensix_isa::numerics::stochastic::Precision;
-        let offset = if precision == Precision::Bf16 { 0 } else { 3 };
         self.eltwise(
             tensor::Eltwise {
-                kind: crate::sfpu::ops::kind_sfpu::HARDWARE_ROUND + offset + rounding as u32,
+                kind: crate::sfpu::SfpuOp::HardwareRound(precision, rounding),
                 scalar: 0.0,
                 scalar2: 0.0,
             },

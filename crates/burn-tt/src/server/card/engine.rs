@@ -9,8 +9,10 @@ use crate::server::engine::{
 #[cfg(doc)]
 use crate::server::Engine;
 use crate::server::{
-    BlockArg, BoundedSegment, BufferId, CardEngine, DramBuffers, EngineSnapshot, EngineTrace,
-    GenericTraceRun, InputPayload, OutputKind, RowGroup, SessionSlot, TraceRun,
+    AttentionOperands, Batch, BlockArg, BoundedAttention, BoundedSegment, BufferId, CardEngine,
+    DeltaJobs, DramBuffers, EngineSnapshot, EngineTrace, Float, GenericTraceRun, HalfCast,
+    InputPayload, MatmulArg, OnlineAttention, OutputKind, PartialsAttention, PartialsOperands,
+    Rounding, RowGroup, RowsAttention, SessionSlot, TraceRun, Update,
 };
 use crate::MatmulMode;
 use std::ops::DerefMut;
@@ -18,6 +20,7 @@ use tt_device::Transport;
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::matrix_eltwise::ElementwiseMode;
 use tt_kernels::session::{BatchedLayout, Session};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{Block, Elem};
 
 impl<S, T> SessionBacked for CardEngine<S>
@@ -73,6 +76,9 @@ where
     fn supports_batched_layout(&self) -> bool {
         true
     }
+    fn reads_numbers(&self) -> bool {
+        self.buffers.elementwise_mode() == ElementwiseMode::Sfpu
+    }
     fn device_traffic(&mut self) -> Option<tt_device::Traffic> {
         Some(self.session.device().traffic())
     }
@@ -115,10 +121,9 @@ where
     fn cast_bf16_storage(
         &mut self,
         id: BufferId,
-        store: bool,
+        how: HalfCast,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.buffers
-            .cast_bf16_storage(&mut *self.session, id, store)
+        self.buffers.cast_bf16_storage(&mut *self.session, id, how)
     }
     fn place_split(
         &mut self,
@@ -138,58 +143,43 @@ where
 {
     fn matmul_dram(
         &mut self,
-        a: BufferId,
-        ta: bool,
-        b: BufferId,
-        tb: bool,
+        a: MatmulArg,
+        b: MatmulArg,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers.matmul(
             &mut *self.session,
             a,
-            ta,
             b,
-            tb,
-            self.route,
-            self.fidelity,
+            (self.route, self.fidelity).into(),
             self.budget,
         )
     }
     fn matmul_dram_as(
         &mut self,
-        a: BufferId,
-        ta: bool,
-        b: BufferId,
-        tb: bool,
+        a: MatmulArg,
+        b: MatmulArg,
         out: Elem,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers.matmul_as(
             &mut *self.session,
             a,
-            ta,
             b,
-            tb,
-            self.route,
-            self.fidelity,
+            (self.route, self.fidelity).into(),
             self.budget,
             out,
         )
     }
     fn matmul_dram_at(
         &mut self,
-        a: BufferId,
-        ta: bool,
-        b: BufferId,
-        tb: bool,
+        a: MatmulArg,
+        b: MatmulArg,
         fidelity: Fidelity,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers.matmul(
             &mut *self.session,
             a,
-            ta,
             b,
-            tb,
-            self.route,
-            fidelity,
+            (self.route, fidelity).into(),
             self.budget,
         )
     }
@@ -205,12 +195,13 @@ where
             &mut *self.session,
             a,
             b,
-            items,
-            mkn,
-            self.route,
-            fidelity,
+            Batch {
+                items,
+                mkn,
+                layout: BatchedLayout::STACKED,
+            },
+            (self.route, fidelity).into(),
             self.budget,
-            BatchedLayout::STACKED,
         )
     }
     fn matmul_dram_batched(
@@ -224,12 +215,13 @@ where
             &mut *self.session,
             a,
             b,
-            items,
-            mkn,
-            self.route,
-            self.fidelity,
+            Batch {
+                items,
+                mkn,
+                layout: BatchedLayout::STACKED,
+            },
+            (self.route, self.fidelity).into(),
             self.budget,
-            BatchedLayout::STACKED,
         )
     }
     fn matmul_dram_batched_layout(
@@ -244,12 +236,9 @@ where
             &mut *self.session,
             a,
             b,
-            items,
-            mkn,
-            self.route,
-            self.fidelity,
+            Batch { items, mkn, layout },
+            (self.route, self.fidelity).into(),
             self.budget,
-            layout,
         )
     }
 }
@@ -262,143 +251,68 @@ where
     fn delta_rule(
         &mut self,
         operands: [BufferId; 6],
-        in_place: bool,
-        items: &[tt_kernels::delta_rule::Item],
-        out: [usize; 2],
-        dims: [usize; 2],
+        update: Update,
+        jobs: &DeltaJobs<tt_kernels::delta_rule::Item>,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
-        self.buffers.delta_rule(
-            &mut *self.session,
-            operands,
-            in_place,
-            items,
-            out,
-            dims,
-            self.route,
-            self.fidelity,
-            self.budget,
-        )
+        let how = (self.route, self.fidelity).into();
+        self.buffers
+            .delta_rule(&mut *self.session, operands, update, jobs, how, self.budget)
     }
     fn delta_blocks(
         &mut self,
         operands: [BufferId; 8],
-        in_place: bool,
-        items: &[tt_kernels::delta_blocks::Item],
-        out: [usize; 2],
-        dims: [usize; 2],
+        update: Update,
+        jobs: &DeltaJobs<tt_kernels::delta_blocks::Item>,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
-        self.buffers.delta_blocks(
-            &mut *self.session,
-            operands,
-            in_place,
-            items,
-            out,
-            dims,
-            self.route,
-            self.fidelity,
-            self.budget,
-        )
+        let how = (self.route, self.fidelity).into();
+        self.buffers
+            .delta_blocks(&mut *self.session, operands, update, jobs, how, self.budget)
     }
     fn delta_blocks_raw(
         &mut self,
         operands: [BufferId; 6],
-        in_place: bool,
+        update: Update,
         dims: [usize; 4],
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
-        self.buffers.delta_blocks_raw(
-            &mut *self.session,
-            operands,
-            in_place,
-            dims,
-            self.route,
-            self.fidelity,
-            self.budget,
-        )
+        let how = (self.route, self.fidelity).into();
+        self.buffers
+            .delta_blocks_raw(&mut *self.session, operands, update, dims, how, self.budget)
     }
     fn attention_rows(
         &mut self,
-        buffers: [BufferId; 4],
-        items: &[tt_kernels::attention::Item],
-        place: tt_kernels::attention::Placement,
-        dims: [usize; 4],
-        scale: f32,
+        of: AttentionOperands,
         sinks: Option<[BufferId; 2]>,
+        asked: &RowsAttention,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.buffers.attention_rows(
-            &mut *self.session,
-            buffers,
-            items,
-            place,
-            dims,
-            scale,
-            self.route,
-            self.fidelity,
-            self.budget,
-            sinks,
-        )
+        let how = (self.route, self.fidelity).into();
+        self.buffers
+            .attention_rows(&mut *self.session, of, sinks, asked, how, self.budget)
     }
     fn attention_online(
         &mut self,
-        buffers: [BufferId; 4],
-        chains: &[tt_kernels::attention::OnlineChain],
-        dims: [usize; 3],
-        rows: usize,
-        scale: f32,
+        of: AttentionOperands,
+        asked: &OnlineAttention,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.buffers.attention_online(
-            &mut *self.session,
-            buffers,
-            chains,
-            dims,
-            rows,
-            scale,
-            self.fidelity,
-            self.budget,
-        )
+        self.buffers
+            .attention_online(&mut *self.session, of, asked, self.fidelity, self.budget)
     }
     fn attention_bounded(
         &mut self,
         q: BufferId,
         segments: &[BoundedSegment],
-        chains: &[tt_kernels::attention_bounded::Chain],
-        dims: [usize; 3],
-        out: [usize; 2],
-        scale: f32,
+        asked: &BoundedAttention,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.buffers.attention_bounded(
-            &mut *self.session,
-            q,
-            segments,
-            chains,
-            dims,
-            out,
-            scale,
-            self.fidelity,
-            self.budget,
-        )
+        let (fidelity, budget) = (self.fidelity, self.budget);
+        self.buffers
+            .attention_bounded(&mut *self.session, q, segments, asked, fidelity, budget)
     }
     fn attention_partials(
         &mut self,
-        buffers: [BufferId; 5],
-        items: &[tt_kernels::attention::BlockItem],
-        index: Option<(BufferId, usize)>,
-        dims: [usize; 4],
-        layout: [usize; 2],
-        rows: usize,
-        scale: f32,
+        of: PartialsOperands,
+        asked: &PartialsAttention,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.buffers.attention_partials(
-            &mut *self.session,
-            buffers,
-            items,
-            index,
-            dims,
-            layout,
-            rows,
-            scale,
-            self.fidelity,
-            self.budget,
-        )
+        self.buffers
+            .attention_partials(&mut *self.session, of, asked, self.fidelity, self.budget)
     }
 }
 
@@ -412,10 +326,10 @@ where
         a: BufferId,
         gamma: Option<BufferId>,
         eps: f32,
-        bf16: bool,
+        out: Float,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let bufs = &mut self.buffers;
-        let out = if bf16 { Elem::BF16 } else { Elem::F32 };
+        let out = out.elem();
         bufs.rms_norm_as(&mut *self.session, a, gamma, eps, out)
     }
     fn eltwise_op_as(
@@ -424,10 +338,10 @@ where
         a: BufferId,
         b: Option<BufferId>,
         c: Option<BufferId>,
-        bf16: bool,
+        round: Rounding,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers
-            .eltwise_op_as(&mut *self.session, op, a, b, c, bf16.then_some(Elem::BF16))
+            .eltwise_op_as(&mut *self.session, op, a, b, c, round.elem())
     }
     fn eltwise_blocks_as(
         &mut self,
@@ -435,10 +349,10 @@ where
         a: BlockArg,
         b: Option<BlockArg>,
         c: Option<BlockArg>,
-        bf16: bool,
+        round: Rounding,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers
-            .eltwise_blocks_as(&mut *self.session, op, a, b, c, bf16.then_some(Elem::BF16))
+            .eltwise_blocks_as(&mut *self.session, op, a, b, c, round.elem())
     }
 }
 
@@ -531,6 +445,26 @@ where
         trace: EngineTrace,
     ) -> Result<Vec<Option<tt_kernels::trace::UnitFootprint>>, TtError> {
         self.buffers.trace_footprint(&*self.session, trace)
+    }
+    fn write_inputs(&mut self, inputs: &[(BufferId, InputPayload)]) -> Result<(), TtError> {
+        self.buffers.write_trace_inputs(&mut *self.session, inputs)
+    }
+    fn numbers(&mut self, values: &[f32]) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.buffers.numbers(&mut *self.session, values)
+    }
+    fn write_numbers(&mut self, numbers: BufferId, values: &[f32]) -> Result<(), TtError> {
+        self.buffers
+            .write_numbers(&mut *self.session, numbers, values)
+    }
+    fn eltwise_with_number(
+        &mut self,
+        kind: SfpuOp,
+        a: BlockArg,
+        n: (BufferId, usize),
+        round: Rounding,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.buffers
+            .eltwise_with_number(&mut *self.session, kind, a, n, round)
     }
     fn run_generic_trace(
         &mut self,

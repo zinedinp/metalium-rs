@@ -40,7 +40,7 @@ fn name(head: u32) -> String {
         (record::WRITE_RUN, "WRITE_RUN record"),
     ];
     let found = known.iter().find(|k| k.0 == head);
-    found.map_or(format!("{head:#x}"), |k| k.1.into())
+    found.map_or_else(|| format!("{head:#x}"), |k| k.1.into())
 }
 
 #[test]
@@ -99,10 +99,12 @@ fn a_long_attention_s_lists_stay_short() {
                 &q,
                 &segments,
                 &chains,
-                [D, lb, D],
+                &tt_kernels::attention::OnlineHeads {
+                    dims: [D, lb, D],
+                    scale: 1.0,
+                    fidelity: Fidelity::HiFi2,
+                },
                 [ROWS, HEADS * D],
-                1.0,
-                Fidelity::HiFi2,
                 u64::MAX,
             )
             .unwrap();
@@ -213,10 +215,12 @@ fn only_a_chunk_exponentiates_as_it_packs() {
                 &q,
                 &segments,
                 &chains,
-                [D, lb, D],
+                &tt_kernels::attention::OnlineHeads {
+                    dims: [D, lb, D],
+                    scale: 1.0,
+                    fidelity: Fidelity::HiFi2,
+                },
                 [len, D],
-                1.0,
-                Fidelity::HiFi2,
                 u64::MAX,
             )
             .unwrap();

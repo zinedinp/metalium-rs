@@ -34,7 +34,7 @@ impl FreeSnapshot {
     }
 
     /// What [`FreeSnapshot::write_to`] wrote, for a chip of the channels `of`.
-    pub(crate) fn read_from(r: &mut Reader, of: &[DramChannel]) -> Option<FreeSnapshot> {
+    pub(crate) fn read_from(r: &mut Reader<'_>, of: &[DramChannel]) -> Option<FreeSnapshot> {
         let channels = r.all(Reader::u64)?;
         let ours = of.iter().map(|c| u64::from(c.index()));
         let free = r.all(IntervalFreeList::read_from)?;
@@ -541,7 +541,7 @@ impl DramAlloc {
                 .enumerate()
                 .map(|(i, f)| format!("{i}: {:.1}/{:.1}", mib(f.total()), mib(f.largest())))
                 .collect();
-            return Err(TensorError::Shape(format!(
+            return Err(TensorError::NoTraceRoom(format!(
                 "no {len} contiguous bytes left on channel {channel}: {total} free, largest block {largest}; \
                  its free runs of 1 MiB or more (offset+length MiB): [{}], and {} smaller ({:.1} MiB); \
                  by channel (free/largest MiB): [{}]",

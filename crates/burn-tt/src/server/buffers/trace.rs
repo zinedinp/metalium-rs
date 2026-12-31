@@ -139,9 +139,11 @@ impl DramBuffers {
                     true => t,
                     false => t.rows_view(at, rows)?,
                 };
-                return Ok(tt_kernels::tensor::DramTensor::from_bfp(t).placement);
+                return Ok(tt_kernels::tensor::DramTensor::from_bfp(t)
+                    .placement
+                    .clone());
             }
-            Ok(self.get(id)?.rows_view(at, rows)?.placement)
+            Ok(self.get(id)?.rows_view(at, rows)?.placement.clone())
         };
         let of = groups.iter().map(|g| g.iter().map(one).collect());
         of.collect()

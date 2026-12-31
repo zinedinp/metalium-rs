@@ -16,12 +16,21 @@ pub(super) enum Model {
     Transformer,
 }
 
+/// What the weights are updated by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Update {
+    /// Plain SGD at a fixed rate.
+    Sgd,
+    /// `--adam`: Adam, its rate falling to nothing over the run.
+    Adam,
+}
+
 /// How a training step runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Training {
     /// Op by op.
     Eager,
-    /// From a hardware trace: step 0 captured, the steps after it replayed.
+    /// From a hardware trace: the first steps op by op, one captured, the steps after it replayed.
     Traced(Batches),
 }
 
@@ -75,6 +84,7 @@ pub(super) struct Args {
     /// The MLP's hidden layer sizes.
     pub(super) hidden: Vec<usize>,
     pub(super) activation: Act,
+    pub(super) update: Update,
 }
 
 const USAGE: &str = "\
@@ -90,9 +100,12 @@ usage: tt-mnist [--card N | --cards 0,1 | --data-parallel 0,1] [--tiles T] [--ep
   --host        also train on the host CPU (burn-flex), for comparison
   --bf16        store MNIST weights and activations in BF16 (single card);
                 matrix accumulation, loss and trace input/output remain F32
+  --adam        train MNIST with Adam, its learning rate falling linearly from 0.001 to 0 over the run,
+                instead of with SGD at 0.1: numbers that change from step to step, which a trace takes
+                as inputs (one device, not --data-parallel)
   --hidden H    hidden layer sizes, comma-separated (default 512,256: 784-512-256-10, 535k params)
-  --eager       train op by op instead of with a hardware trace (the trace, capturing step 0 and
-                replaying the steps after it, is the default on one card without --fusion)
+  --eager       train op by op instead of with a hardware trace (the trace, which captures one of
+                the first steps and replays the rest, is the default on one card without --fusion)
   --train-trace train with a hardware trace (the default where it applies)
   --fusion      enable Burn kernel fusion on device
   --data-parallel 0,1
@@ -142,6 +155,7 @@ struct Flags {
     bf16: bool,
     hidden: Vec<usize>,
     activation: Act,
+    adam: bool,
 }
 
 impl Default for Flags {
@@ -165,6 +179,7 @@ impl Default for Flags {
             bf16: false,
             hidden: vec![512, 256],
             activation: Act::Relu,
+            adam: false,
         }
     }
 }
@@ -179,7 +194,10 @@ impl Flags {
     fn read(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
         let mut f = Self::default();
         while let Some(arg) = args.next() {
-            let mut value = || args.next().ok_or(format!("{arg} needs a value\n\n{USAGE}"));
+            let mut value = || {
+                args.next()
+                    .ok_or_else(|| format!("{arg} needs a value\n\n{USAGE}"))
+            };
             let number = |v: String| {
                 v.parse::<usize>()
                     .map_err(|_| format!("{arg} {v}: not a number"))
@@ -192,12 +210,13 @@ impl Flags {
                 }
                 "--cards" => f.topology = Topology::parse(&value()?).map_err(|e| e.to_string())?,
                 "--tiles" => {
-                    f.tiles = Some(burn_tt::parse_tiles(&value()?).map_err(|e| e.to_string())?)
+                    f.tiles = Some(burn_tt::parse_tiles(&value()?).map_err(|e| e.to_string())?);
                 }
                 "--epochs" => f.epochs = number(value()?)?,
                 "--steps" => f.steps = Some(number(value()?)?),
                 "--host" => f.host = true,
                 "--bf16" => f.bf16 = true,
+                "--adam" => f.adam = true,
                 "--hidden" => f.hidden = hidden(&value()?)?,
                 "--data-parallel" => f.data_parallel = Some(distinct_cards(&value()?)?),
                 "--ethernet" => f.ethernet = true,
@@ -211,9 +230,9 @@ impl Flags {
                 "--passes" => f.passes = number(value()?)?,
                 "--activation" => {
                     let v = value()?;
-                    f.activation = Act::named(&v).ok_or(format!(
-                        "--activation {v}: not one of the choices\n\n{USAGE}"
-                    ))?;
+                    f.activation = Act::named(&v).ok_or_else(|| {
+                        format!("--activation {v}: not one of the choices\n\n{USAGE}")
+                    })?;
                 }
                 "--model" => {
                     f.model = match value()?.as_str() {
@@ -251,6 +270,12 @@ impl Flags {
             return Err("--bf16 currently requires MNIST execution on one card".into());
         }
         let cards = self.data_parallel.as_ref().map(Vec::len);
+        if self.adam && (self.model == Model::Transformer || self.infer || cards.is_some()) {
+            return Err(
+                "--adam trains MNIST on one device: no --model transformer, --infer or --data-parallel"
+                    .into(),
+            );
+        }
         let data_parallel = match self.data_parallel {
             None => None,
             Some(_) if self.bf16 || self.infer || self.fusion || self.model == Model::Cnn => {
@@ -312,6 +337,7 @@ impl Flags {
             dtype: if self.bf16 { DType::BF16 } else { DType::F32 },
             hidden: self.hidden,
             activation: self.activation,
+            update: if self.adam { Update::Adam } else { Update::Sgd },
         })
     }
 }
@@ -373,6 +399,8 @@ mod tests {
         assert_eq!((a.topology, a.dtype), (Topology::single(0), DType::F32));
         assert_eq!((a.hidden, a.activation), (vec![512, 256], Act::Relu));
         assert_eq!((a.data_parallel, a.infer), (None, None));
+        assert_eq!(a.update, Update::Sgd);
+        assert_eq!(of("--adam").unwrap().update, Update::Adam);
     }
 
     #[test]
@@ -411,6 +439,9 @@ mod tests {
             ("--ethernet", "joins the two cards"),
             ("--resident-data --eager", "--resident-data is for"),
             ("--resident-data --infer", "--resident-data is for"),
+            ("--adam --infer", "--adam trains MNIST"),
+            ("--adam --data-parallel 0,1", "--adam trains MNIST"),
+            ("--adam --model transformer", "--adam trains MNIST"),
             ("--hidden 5,", "--hidden : not a number"),
             ("--activation step", "not one of the choices"),
             ("--model gpt", "not mnist, cnn"),

@@ -97,7 +97,8 @@ instead: opt-in, at reduced precision and without IEEE special values
 
 Building a model's operations costs the host far more than running them costs the card, so a repeated computation is
 captured once and replayed: `Trace` (one input, one output), `TracedInference` (several inputs, state such as a KV
-cache), `SharedStateTraces` (several traces over one state), `TracedTrainingStep`. What a capture refuses, and how
+cache), `SharedStateTraces` (several traces over one state), `TracedTrainingStep` (a training step with its optimizer,
+whose numbers may change from step to step). What a capture refuses, and how
 replays are fed, is in [traced-execution.md](../../docs/guide/traced-execution.md).
 
 ## Functions beyond Burn's traits
@@ -145,7 +146,10 @@ A few things that surprise:
 | `matmul_mode.rs`, `numerics.rs`, `scope.rs` | the matmul modes, the numeric contracts, the scopes that choose them |
 | `trace.rs`, `trace/`, `resident.rs` | traces; a data set kept on the card |
 | `tp.rs`, `tp/`, `mesh_group.rs`, `mesh_group/`, `mesh_pair.rs`, `distributed.rs` | tensor parallelism, joined devices, the same for two, the all-reduce |
-| `report.rs`, `profile.rs` | what ran where, and for how long |
+| `snapshot.rs`, `host_rows.rs` | a model's traces kept for the next process; rows of a tensor moved to host memory and back as they lie |
+| `random.rs` | the seeded random numbers of each device |
+| `report.rs`, `profile.rs`, `probe.rs` | what ran where, and for how long; what a fusion could save, measured by leaving ops out |
+| `error.rs`, `unsupported.rs` | `TtError`; the refusal of what the card cannot do, by name |
 | `config.rs` | the environment's settings of the process and of an attachment |
 
 To add an operation, read [adding-an-op.md](../../docs/guide/adding-an-op.md).

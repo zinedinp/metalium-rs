@@ -25,13 +25,15 @@ use super::cache::{Index, Pass};
 use super::layer::bounded;
 use super::norm::{ScaledNorm, TILE_ROWS};
 use super::product::{cast, product, product_as, split, swiglu, Part};
-use super::{ShardedCache, ShardedGlimmer, Storage, Weights, STEP_ROWS};
+use super::{ShardedCache, ShardedGlimmer, State, Storage, Weights, STEP_ROWS};
 use crate::generate::{float_input, input, TracedBackend};
+use crate::load::{may_load, LoadError};
 use crate::parallel::ShardSpec;
 use crate::rope::Rope;
 
 /// A shard's storage of the matrices named, side by side, of the input rows given.
-type Matrices<'a, B> = &'a dyn Fn(&[(&str, Range<usize>)], Range<usize>) -> Tensor<B, 2>;
+type Matrices<'a, B> =
+    &'a dyn Fn(&[(&str, Range<usize>)], Range<usize>) -> Result<Tensor<B, 2>, LoadError>;
 
 /// The two-tap filters around a sublayer.
 #[derive(Clone, Debug)]
@@ -192,7 +194,7 @@ pub struct Round<B: Backend> {
     pub tokens: Vec<Tensor<B, 2, Int>>,
     /// The target's logits after each, as [`ShardedGlimmer::step`]'s.
     pub logits: Vec<Tensor<B, 2>>,
-    pub state: Vec<Vec<Tensor<B, 4>>>,
+    pub state: State<B>,
 }
 
 impl<B: Backend> Conv<B> {
@@ -202,7 +204,7 @@ impl<B: Backend> Conv<B> {
         weights: &dyn Weights,
         matrix: Matrices<'_, B>,
         device: &B::Device,
-    ) -> Self {
+    ) -> Result<Self, LoadError> {
         let h = cfg.hidden;
         let base = weights.vector(&format!("{name}.base_kernel"));
         let rows = match burn_tt::grouped_filter_on::<B>(device, h, cfg.block) {
@@ -215,33 +217,62 @@ impl<B: Backend> Conv<B> {
             Tensor::from_data(row, (device, DType::F32))
         };
         let projection = format!("{name}.kernel_projection");
-        Self {
+        Ok(Self {
             fixed: [0, 1].map(|side| [0, 1].map(|tap| fixed(side, tap))),
-            projection: matrix(&[(&projection, 0..4 * (h / cfg.conv_group))], 0..h),
+            projection: matrix(&[(&projection, 0..4 * (h / cfg.conv_group))], 0..h)?,
             group: cfg.conv_group,
-        }
+        })
     }
 
-    /// Filter `side` over the block's rows, the sum of `parts` (`[1, m, hidden]`), by the projected
-    /// `coefficients`, and the stream `add` added: the card's one op, or its composition, which is
-    /// not bit for bit the same. The result is rounded once to `dtype`.
-    #[allow(clippy::too_many_arguments)]
-    fn filter(
+    /// The filters around a sublayer whose normed stream is `x` (`[1, m, hidden]`), the block's rows.
+    fn over<'a>(
+        &'a self,
+        shard: &'a DraftShard<B>,
+        block: &'a Block<B>,
+        x: Tensor<B, 3>,
+        operand: DType,
+    ) -> Filters<'a, B> {
+        Filters {
+            conv: self,
+            spread: &shard.spread,
+            block,
+            coefficients: product(cast(x, operand), &self.projection),
+        }
+    }
+}
+
+/// The filters around one sublayer over a block's rows ([`Conv::over`]).
+struct Filters<'a, B: Backend> {
+    conv: &'a Conv<B>,
+    spread: &'a Tensor<B, 2>,
+    block: &'a Block<B>,
+    /// Both sides', projected from the sublayer's normed stream: `[1, m, 4 groups]`.
+    coefficients: Tensor<B, 3>,
+}
+
+impl<B: Backend> Filters<'_, B> {
+    /// Filter `side` (0 before the sublayer, 1 after it) over the sum of `parts` (`[1, m, hidden]`),
+    /// and the stream `add` added: the card's one op, or its composition, which is not bit for bit the
+    /// same. The result is rounded once to `dtype`.
+    fn apply(
         &self,
-        spread: &Tensor<B, 2>,
-        block: &Block<B>,
-        parts: Vec<Tensor<B, 3>>,
-        coefficients: &Tensor<B, 3>,
         side: usize,
+        parts: Vec<Tensor<B, 3>>,
         add: Option<&Tensor<B, 3>>,
         dtype: DType,
     ) -> Tensor<B, 3> {
+        let Self {
+            conv,
+            spread,
+            block,
+            coefficients,
+        } = self;
         let [one, m, h] = parts[0].dims();
         let groups = spread.dims()[0];
         let taps = [0, 1].map(|tap| (2 * side + tap) * groups);
-        let fixed = &self.fixed[side];
+        let fixed = &conv.fixed[side];
         let rows = coefficients.clone().reshape([m, 4 * groups]);
-        let one_op = (self.group == burn_tt::FILTER_GROUP).then(|| {
+        let one_op = (conv.group == burn_tt::FILTER_GROUP).then(|| {
             let parts: Vec<_> = parts.iter().collect();
             let fixed = [&fixed[0], &fixed[1]];
             burn_tt::grouped_filter(&parts, &rows, taps, fixed, add, block.r, dtype)
@@ -274,10 +305,13 @@ impl<B: Backend> DraftShard<B> {
         weights: &dyn Weights,
         storage: &Storage<'_, B>,
         device: &B::Device,
-    ) -> Self {
+    ) -> Result<Self, LoadError> {
         let (h, d) = (cfg.hidden, cfg.head_dim);
         let matrix = |parts: &[(&str, Range<usize>)], inputs: Range<usize>| {
-            (storage.matrix)(weights.joined(parts, inputs), None, device)
+            let what = parts.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+            (storage.matrix)(weights.joined(parts, inputs), None, device).map_err(
+                LoadError::device(format!("the draft's {}", what.join(" + "))),
+            )
         };
         let norm = |name: &str| ScaledNorm::new(weights.vector(name), cfg.eps, device);
         // The scores' `1 / sqrt(d)` lies in the queries' gains: attention then scales by 1, as the
@@ -289,33 +323,34 @@ impl<B: Backend> DraftShard<B> {
         let (q, kv) = (shard.share(cfg.heads * d), shard.share(cfg.kv_heads * d));
         let ff = shard.share(cfg.ff);
         let layers = (0..cfg.layers).map(|l| {
+            may_load()?;
             let at = |name: &str| format!("layers.{l}.{name}");
             let conv = |name: &str| Conv::new(&at(name), cfg, weights, &matrix, device);
-            DraftLayer {
+            Ok(DraftLayer {
                 input_norm: norm(&at("input_layernorm")),
-                attention_conv: conv("attention_conv"),
-                q: matrix(&[(&at("self_attn.q_proj"), q.clone())], 0..h),
+                attention_conv: conv("attention_conv")?,
+                q: matrix(&[(&at("self_attn.q_proj"), q.clone())], 0..h)?,
                 kv: matrix(
                     &[
                         (&at("self_attn.k_proj"), kv.clone()),
                         (&at("self_attn.v_proj"), kv.clone()),
                     ],
                     0..h,
-                ),
-                o: matrix(&[(&at("self_attn.o_proj"), 0..h)], q.clone()),
+                )?,
+                o: matrix(&[(&at("self_attn.o_proj"), 0..h)], q.clone())?,
                 q_norm: ScaledNorm::new(scaled(&at("self_attn.q_norm")), cfg.eps, device),
                 k_norm: norm(&at("self_attn.k_norm")),
                 mlp_norm: norm(&at("post_attention_layernorm")),
-                mlp_conv: conv("mlp_conv"),
+                mlp_conv: conv("mlp_conv")?,
                 gate_up: matrix(
                     &[
                         (&at("mlp.gate_proj"), ff.clone()),
                         (&at("mlp.up_proj"), ff.clone()),
                     ],
                     0..h,
-                ),
-                down: matrix(&[(&at("mlp.down_proj"), 0..h)], ff.clone()),
-            }
+                )?,
+                down: matrix(&[(&at("mlp.down_proj"), 0..h)], ff.clone())?,
+            })
         });
         let groups = h / cfg.conv_group;
         let spread = (0..groups * h).map(|i| f32::from(i / h == i % h / cfg.conv_group));
@@ -327,16 +362,17 @@ impl<B: Backend> DraftShard<B> {
                 device,
             )
         };
-        Self {
-            fc: matrix(&[("fc", shard.share(h))], 0..cfg.taps.len() * h),
+        Ok(Self {
+            fc: matrix(&[("fc", shard.share(h))], 0..cfg.taps.len() * h)?,
             context_norm: norm("hidden_norm"),
-            layers: layers.collect(),
+            layers: layers.collect::<Result<_, LoadError>>()?,
             norm: norm("norm"),
-            spread: (storage.matrix)(Arc::new(spread), None, device),
+            spread: (storage.matrix)(Arc::new(spread), None, device)
+                .map_err(LoadError::device("the draft's filter spread"))?,
             selector: matrix(
                 &[("candidate_selector.hidden_projection", 0..cfg.rank)],
                 0..h,
-            ),
+            )?,
             starts: {
                 let first = shard.share(cfg.vocab).start as f32;
                 let row = [0.0, first].map(|x| vec![x; cfg.candidates]).concat();
@@ -345,7 +381,7 @@ impl<B: Backend> DraftShard<B> {
             },
             before: book("predecessor_codebook"),
             after: book("successor_codebook"),
-        }
+        })
     }
 }
 
@@ -437,13 +473,14 @@ impl<B: Backend> ShardedCache<B> {
 }
 
 impl<B: Backend> ShardedGlimmer<B> {
-    /// The model with `config`'s draft, which every later cache keeps a context for.
+    /// The model with `config`'s draft, which every later cache keeps a context for. An error once builds
+    /// were stopped ([`burn_tt::stop_builds`]).
     pub fn with_draft(
         mut self,
         config: &DFlashConfig,
         weights: &dyn Weights,
         storage: &Storage<'_, B>,
-    ) -> Self {
+    ) -> Result<Self, LoadError> {
         let of = self.of;
         let target = &self.config;
         assert_eq!(
@@ -478,7 +515,11 @@ impl<B: Backend> ShardedGlimmer<B> {
         let devices = self.devices();
         self.draft = Some(ShardedDraft {
             config: *config,
-            shards: devices.iter().enumerate().map(shard).collect(),
+            shards: devices
+                .iter()
+                .enumerate()
+                .map(shard)
+                .collect::<Result<_, _>>()?,
             q: config.heads / of,
             kv: config.kv_heads / of,
         });
@@ -486,7 +527,7 @@ impl<B: Backend> ShardedGlimmer<B> {
             ("", _) | (_, "") => String::new(),
             (target, draft) => format!("{target}{draft}"),
         };
-        self
+        Ok(self)
     }
 
     /// Its draft's shape, if it has one.
@@ -501,8 +542,8 @@ impl<B: Backend> ShardedGlimmer<B> {
         tapped: Vec<Vec<Tensor<B, 3>>>,
         passes: &[Pass<B>],
         cache: &ShardedCache<B>,
-        mut state: Vec<Vec<Tensor<B, 4>>>,
-    ) -> Vec<Vec<Tensor<B, 4>>> {
+        mut state: State<B>,
+    ) -> State<B> {
         let Some(draft) = &self.draft else {
             return state;
         };
@@ -540,7 +581,6 @@ impl<B: Backend> ShardedGlimmer<B> {
 
     /// The tokens a round checks (`[n, r]` a shard) and the state with the block's own rows in the
     /// draft's rings: each sequence's `last` token (`[n]`), and `r - 1` drafts after it.
-    #[allow(clippy::type_complexity)]
     fn drafted(
         &self,
         draft: &ShardedDraft<B>,
@@ -549,7 +589,7 @@ impl<B: Backend> ShardedGlimmer<B> {
         own: &[Tensor<B, 1, Int>],
         passes: &[Pass<B>],
         cache: &ShardedCache<B>,
-    ) -> (Vec<Tensor<B, 2, Int>>, Vec<Vec<Tensor<B, 4>>>) {
+    ) -> (Vec<Tensor<B, 2, Int>>, State<B>) {
         let (cfg, n) = (&draft.config, cache.batch);
         let (h, d, m) = (cfg.hidden, cfg.head_dim, n * r);
         let groups = draft.q / draft.kv;
@@ -588,14 +628,13 @@ impl<B: Backend> ShardedGlimmer<B> {
             }
         };
         for l in 0..cfg.layers {
-            let (mut parts, mut coefficients) = (Vec::new(), Vec::new());
+            let (mut parts, mut filters) = (Vec::new(), Vec::new());
             for (s, shard) in draft.shards.iter().enumerate() {
                 let layer = &shard.layers[l];
                 let x = layer.input_norm.forward(xs[s].clone(), DType::F32);
                 let conv = &layer.attention_conv;
-                let c = product(cast(x.clone(), self.operand), &conv.projection);
-                let (spread, block) = (&shard.spread, blocks[s]);
-                let x = conv.filter(spread, block, vec![x], &c, 0, None, self.operand);
+                let around = conv.over(shard, blocks[s], x.clone(), self.operand);
+                let x = around.apply(0, vec![x], None, self.operand);
                 let rope = &passes[s].own_rope;
                 let (rows, bias) = &at[s];
                 let new = draft.keys_values(layer, x.clone(), n, rope, self.kv);
@@ -620,34 +659,27 @@ impl<B: Backend> ShardedGlimmer<B> {
                 let y = y.reshape([n, draft.q, r, d]).swap_dims(1, 2);
                 let y = cast(y.reshape([1, m, draft.q * d]), self.operand);
                 parts.push(product_as(y, &layer.o, self.operand));
-                coefficients.push(c);
+                filters.push(around);
             }
             for (s, parts) in crossed(parts).into_iter().enumerate() {
-                let shard = &draft.shards[s];
-                let conv = &shard.layers[l].attention_conv;
-                let (c, x) = (&coefficients[s], Some(&xs[s]));
-                xs[s] = conv.filter(&shard.spread, blocks[s], parts, c, 1, x, DType::F32);
+                xs[s] = filters[s].apply(1, parts, Some(&xs[s]), DType::F32);
             }
-            let (mut parts, mut coefficients) = (Vec::new(), Vec::new());
+            let (mut parts, mut filters) = (Vec::new(), Vec::new());
             for (s, shard) in draft.shards.iter().enumerate() {
                 let layer = &shard.layers[l];
                 let x = layer.mlp_norm.forward(xs[s].clone(), DType::F32);
                 let conv = &layer.mlp_conv;
-                let c = product(cast(x.clone(), self.operand), &conv.projection);
-                let (spread, block) = (&shard.spread, blocks[s]);
-                let x = conv.filter(spread, block, vec![x], &c, 0, None, self.operand);
+                let around = conv.over(shard, blocks[s], x.clone(), self.operand);
+                let x = around.apply(0, vec![x], None, self.operand);
                 let part = Part {
                     operand: self.operand,
                     stored: None,
                 };
                 parts.push(swiglu(x, &layer.gate_up, &layer.down, part));
-                coefficients.push(c);
+                filters.push(around);
             }
             for (s, parts) in crossed(parts).into_iter().enumerate() {
-                let shard = &draft.shards[s];
-                let conv = &shard.layers[l].mlp_conv;
-                let (c, x) = (&coefficients[s], Some(&xs[s]));
-                xs[s] = conv.filter(&shard.spread, blocks[s], parts, c, 1, x, DType::F32);
+                xs[s] = filters[s].apply(1, parts, Some(&xs[s]), DType::F32);
             }
         }
         // Each shard's likeliest tokens of its share of the vocabulary, then of all of them.
@@ -705,7 +737,8 @@ impl<B: Backend> ShardedGlimmer<B> {
             r > 1 && r <= draft.config.block && STEP_ROWS.contains(&r),
             "a block of {r} rows"
         );
-        let (own, passes) = self.step_passes(positions, r, len, cache);
+        let own = self.step_rows(positions, r, cache);
+        let passes = self.step_passes(&own, len, cache);
         let (tokens, state) = self.drafted(draft, last, r, &own, &passes, cache);
         let drafted = ShardedCache {
             state,
@@ -755,7 +788,7 @@ impl<B: Backend> DraftShard<B> {
         for _ in 1..r {
             let place = best.clone().select(0, at);
             let here = first.clone() + place.clone();
-            chosen.push(here.clone().reshape([n, 1]));
+            chosen.push(here.reshape([n, 1]));
             first = first.add_scalar(k as i64);
             at = first.clone() + place;
         }
@@ -788,13 +821,14 @@ mod tests {
         for shards in [1, 2] {
             let plain = sharded(&target, shards);
             let storage = Storage {
-                matrix: &|s, _, d| super::super::f32s::<Flex>(&*s, d),
+                matrix: &|s, _, d| Ok(super::super::f32s::<Flex>(&*s, d)),
                 table: &|s, d| super::super::f32s::<Flex>(&*s, d),
                 operand: DType::F32,
                 parts: None,
                 kv: DType::F32,
             };
-            let m = sharded(&target, shards).with_draft(&TOY, &draft, &storage);
+            let m = sharded(&target, shards);
+            let m = m.with_draft(&TOY, &draft, &storage).unwrap();
             let mut texts: Vec<Vec<i32>> = [5usize, 17, 11]
                 .iter()
                 .map(|&n| {

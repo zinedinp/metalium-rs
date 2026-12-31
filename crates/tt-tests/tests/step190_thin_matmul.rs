@@ -1,5 +1,5 @@
 //! `docs/guide/matmul.md`: a GDDR matmul reads only the rows of `op(A)`'s
-//! last tile row it uses (`tensix_isa::dm::record::gather_rows`, at most 16), not
+//! last tile row it uses (`tensix_isa::dm::record::GatherWord::rows`, at most 16), not
 //! whole tiles. A decode step's products are `m = 1`, so each `A` tile was 32
 //! rows read for one used.
 //!
@@ -58,7 +58,7 @@ fn assert_bits(got: &[f32], want: &[f32], what: &str) {
 
 #[cfg(not(feature = "silicon"))]
 fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    with_tiles(TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1), f)
+    with_tiles(TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1), f);
 }
 
 #[cfg(not(feature = "silicon"))]
@@ -80,7 +80,7 @@ fn with_tiles(tiles: TileChoice, f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<
 
 #[cfg(feature = "silicon")]
 fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    with_tiles(TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1), f)
+    with_tiles(TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1), f);
 }
 
 #[cfg(feature = "silicon")]

@@ -7,6 +7,7 @@ use super::layout::{Layout, Slots};
 use super::pair_order::{pair_code, PairCode};
 use super::prelude::math_prelude;
 use super::probes::{skip_reload, with_throttle_override};
+use super::reload::ReloadSemaphores;
 use super::retarget::{gpr_step, write_bases, A_BASE_GPR, A_STRIDE_GPR, B_BASE_GPR, B_STRIDE_GPR};
 use super::subblocked::{
     block_stream_kernel_subblocked, dst_mutation, DstMutation, SUBBLOCKED_BUILT,
@@ -14,14 +15,17 @@ use super::subblocked::{
 use super::{MatmulSemaphores, OutputTile, TILE_DST_ROWS};
 use crate::code::Programs;
 use crate::datapath::{config_program, src_thread_config};
+use crate::emit;
+use crate::job::slot;
 use crate::loops::Item;
 use crate::memo::KeptPrograms;
-use tensix_isa::backend::{self, Before, ConfigWords};
+use tensix_isa::backend::{Before, ConfigWord, ConfigWords, Gpr};
 use tensix_isa::cfg::generated::thcon;
+use tensix_isa::constant;
 use tensix_isa::format::TileFormat;
-use tensix_isa::isa::generated::encode;
 use tensix_isa::isa::Instruction;
-use tensix_isa::sync::{self, Semaphore, Unit};
+use tensix_isa::l1::{SLOT_BYTES, SLOT_DATA};
+use tensix_isa::sync::{self, Unit};
 
 /// The L1 of a 2-D blocked product streamed over `K` ([`block_stream_layout`],
 /// `docs/guide/matmul.md`): a job's `mb x nb` output tiles, its `K` in chunks of at
@@ -35,19 +39,18 @@ use tensix_isa::sync::{self, Semaphore, Unit};
 pub(crate) struct BlockStreamLayout {
     /// `[mb, kq, nb]`: the block's output tiles and the longest chunk.
     pub tiles: [usize; 3],
-    pub a_at: [u64; 2],
-    pub b_at: [u64; 2],
+    pub a_at: [u32; 2],
+    pub b_at: [u32; 2],
     /// `A`'s and `B`'s tiles apart ([`SrcRoute::slots`]).
     pub slots: Slots,
     /// Each set's first output slot (its first byte: the packer writes past the header).
-    pub out: [u64; 2],
+    pub out: [u32; 2],
     pub sems: MatmulSemaphores,
-    pub cleared: Semaphore,
-    pub loaded: Semaphore,
+    pub reload: ReloadSemaphores,
     pub init: Vec<crate::runtime::SemaphoreInit>,
     /// `B`'s order in its half: by column (tile `(kk, j)` of a chunk of `count` `K` tiles at slot
     /// `j count + kk`), as the gather takes a `B` laid by column a column a request
-    /// (`record::REF_L1_BY_COLUMN`, `record::BSpan`); else by row (`kk cols + j`, a tile a read).
+    /// (`record::RefMarks::L1_BY_COLUMN`, `record::BSpan`); else by row (`kk cols + j`, a tile a read).
     pub b_by_column: bool,
     /// `A`'s one tile row read from a stack of this many rows a tile (`tensor::stack_rows`), its
     /// tiles a [`tensix_isa::dm::TILE_SLOT`] apart from the start of its half, and how many of `K` the
@@ -60,14 +63,14 @@ impl BlockStreamLayout {
     /// stacked one's rows are `rows` of a face's, so the unpacker, which reads two faces from here
     /// on, takes them as the tile's first and the next tiles' as its later ones: rows past those the
     /// product has.
-    pub fn a_offset(&self, q: usize) -> u64 {
+    pub fn a_offset(&self, q: usize) -> u32 {
         let Some([rows, before]) = self.a_stacked else {
-            return q as u64 * self.slots.a;
+            return q as u32 * self.slots.a;
         };
         let q = before + q;
-        let (tile, row) = ((q * rows / 32) as u64, (q * rows % 32) as u64);
+        let (tile, row) = ((q * rows / 32) as u32, (q * rows % 32) as u32);
         let line = crate::tensor::packed_row_bytes(TileFormat::BF16);
-        tile * tensix_isa::dm::TILE_SLOT + (row / 16) * 32 * line + (row % 16) * line
+        tile * SLOT_BYTES + (row / 16) * 32 * line + (row % 16) * line
     }
 
     /// Where `B` tile `(kk, j)` of a chunk of `count` `K` tiles and `cols` columns sits in its half,
@@ -81,16 +84,15 @@ impl BlockStreamLayout {
 
     /// Output tile `(i, j)` of a block `cols` wide: its slot in set `h`, header included, row-major
     /// as `record::SCATTER` writes a block out.
-    pub fn out_slot(&self, h: usize, cols: usize, i: usize, j: usize) -> u64 {
-        self.out[h] + (i * cols + j) as u64 * tensix_isa::dm::TILE_SLOT
+    pub fn out_slot(&self, h: usize, cols: usize, i: usize, j: usize) -> u32 {
+        slot(self.out[h], i * cols + j)
     }
 
     /// Chunk `c` of a block of `rows x cols` output tiles, its `count` `K` tiles, as the
     /// gather stages it (`record::GATHER`: `A` tile `(i, kk)` at `a_at + (i count + kk)`
     /// slots, `B` tile `(kk, j)` at `b_at` plus [`BlockStreamLayout::b_index`]): its layout, its
     /// outputs row-major, and their priors when it continues.
-    pub fn chunk(&self, c: usize, [rows, count, cols]: [usize; 3]) -> (Layout, Option<Vec<u64>>) {
-        use tensix_isa::dm::TILE_DATA;
+    pub fn chunk(&self, c: usize, [rows, count, cols]: [usize; 3]) -> (Layout, Option<Vec<u32>>) {
         let [mb, kq, nb] = self.tiles;
         assert!(
             (1..=mb).contains(&rows) && (1..=kq).contains(&count) && (1..=nb).contains(&cols),
@@ -106,13 +108,13 @@ impl BlockStreamLayout {
                     .map(|kk| {
                         (
                             a_at + self.a_offset(i * count + kk),
-                            b_at + self.b_index(kk, j, count, cols) as u64 * self.slots.b,
+                            b_at + self.b_index(kk, j, count, cols) as u32 * self.slots.b,
                         )
                     })
                     .collect();
                 outputs.push(OutputTile {
                     pairs,
-                    out: self.out_slot(h, cols, i, j) + TILE_DATA,
+                    out: self.out_slot(h, cols, i, j) + SLOT_DATA,
                 });
                 priors.push(self.out_slot(1 - h, cols, i, j));
             }
@@ -184,8 +186,7 @@ pub(crate) fn block_stream_requirements(
         req.against_end(b);
     }
     MatmulSemaphores::declare(&mut req, 0..1);
-    req.semaphore("matmul cleared", 0, 0..1);
-    req.semaphore("matmul loaded", 0, 0..1);
+    ReloadSemaphores::declare(&mut req);
     req
 }
 
@@ -208,7 +209,7 @@ impl BlockStreamLayout {
         let b_at = match b_top {
             true => {
                 let b = l1.addr(BLOCK_B_TOP);
-                let upper = b + (kq * nb) as u64 * slots.b;
+                let upper = b + (kq * nb) as u32 * slots.b;
                 // The first chunk's half is the upper one, which fewer of the ops before reach: the
                 // product waits for the first chunk's reads, and computes it under the second's.
                 [upper, b]
@@ -222,8 +223,7 @@ impl BlockStreamLayout {
             slots,
             out: BLOCK_OUT.map(|o| l1.addr(o)),
             sems: MatmulSemaphores::placed(l1),
-            cleared: l1.semaphore("matmul cleared"),
-            loaded: l1.semaphore("matmul loaded"),
+            reload: ReloadSemaphores::placed(l1),
             init: l1.semaphore_init(),
             b_by_column: false,
             a_stacked: None,
@@ -233,17 +233,17 @@ impl BlockStreamLayout {
 
 /// The bytes of a [`block_stream_layout`]'s slots: two halves of `A` and `B` and two output sets.
 pub(crate) fn block_stream_bytes([mb, kq, nb]: [usize; 3], slots: Slots) -> u64 {
-    2 * ((kq * mb) as u64 * slots.a
+    2 * ((kq * mb) as u64 * u64::from(slots.a)
         + (mb * nb) as u64 * tensix_isa::dm::TILE_SLOT
-        + (kq * nb) as u64 * slots.b)
+        + (kq * nb) as u64 * u64::from(slots.b))
 }
 
 /// The three role programs of a [`BlockStreamLayout`] chunk: every output tile of the block over
 /// the chunk's pairs, continuing from `priors` when given.
 pub(crate) fn block_stream_kernel(
     layout: &Layout,
-    priors: Option<&[u64]>,
-    reload: (Semaphore, Semaphore),
+    priors: Option<&[u32]>,
+    reload: ReloadSemaphores,
     how: Arithmetic,
     form: KernelForm,
 ) -> [Vec<Instruction>; 3] {
@@ -254,8 +254,7 @@ pub(crate) fn block_stream_kernel(
         how.fidelity,
         priors.map(|priors| Continuation {
             priors,
-            cleared: reload.0,
-            loaded: reload.1,
+            sems: reload,
         }),
         form,
     );
@@ -265,15 +264,15 @@ pub(crate) fn block_stream_kernel(
 /// GPRs the looped block kernel ([`block_stream_kernel_looped`]) steps its addresses with, beside
 /// [`A_BASE_GPR`]..[`B_STRIDE_GPR`]: a slot, `A`'s row of the block and its step, `B`'s column, the
 /// prior partial, zero, and the packer's output.
-pub(super) const SLOT_GPR: u32 = 28;
-pub(super) const A_ROW_GPR: u32 = 29;
-pub(super) const A_ROW_STEP_GPR: u32 = 30;
-pub(super) const B_COL_GPR: u32 = 31;
-pub(super) const PRIOR_GPR: u32 = 40;
-pub(super) const ZERO_GPR: u32 = 41;
-pub(super) const OUT_GPR: u32 = 42;
+pub(super) const SLOT_GPR: Gpr = Gpr::R28;
+pub(super) const A_ROW_GPR: Gpr = Gpr::R29;
+pub(super) const A_ROW_STEP_GPR: Gpr = Gpr::R30;
+pub(super) const B_COL_GPR: Gpr = Gpr::R31;
+pub(super) const PRIOR_GPR: Gpr = Gpr::R40;
+pub(super) const ZERO_GPR: Gpr = Gpr::R41;
+pub(super) const OUT_GPR: Gpr = Gpr::R42;
 /// `B`'s slot, which `B`'s column steps by ([`BlockStreamLayout::slots`]).
-pub(super) const B_SLOT_GPR: u32 = 43;
+pub(super) const B_SLOT_GPR: Gpr = Gpr::R43;
 
 /// [`block_stream_kernel`] with each output tile's block of each role stored once and repeated
 /// by the role runner (`crate::code::Loop`; `docs/guide/matmul.md`): its
@@ -291,7 +290,7 @@ pub(crate) fn block_stream_kernel_looped(
 ) -> Option<crate::code::LoopedRoles> {
     use crate::code::Loop;
     use crate::datapath::{pack_dest_units, tile_base_units as units};
-    use tensix_isa::dm::{TILE_DATA, TILE_SLOT};
+    use tensix_isa::dm::TILE_SLOT;
     let Arithmetic { route, fidelity } = how;
     let KernelForm {
         b_transposed,
@@ -307,8 +306,7 @@ pub(crate) fn block_stream_kernel_looped(
     let (a_at, b_at) = (layout.a_at[h], layout.b_at[h]);
     let fmts = route.src_formats();
     let slot = units(TILE_SLOT);
-    let set =
-        |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(backend::set_gpr(gpr, v).unwrap());
+    let set = |p: &mut Vec<Instruction>, gpr: Gpr, v: u32| p.extend(emit::set_gpr(gpr, v));
     let lowered = |items: Vec<Item>| crate::loops::lower_with(&items, false).words;
     let PairCode {
         prelude,
@@ -325,15 +323,15 @@ pub(crate) fn block_stream_kernel_looped(
     set(&mut unpack, A_STRIDE_GPR, units(layout.slots.a));
     // `B`'s step to the next `K` tile and to the next column ([`BlockStreamLayout::b_index`]).
     let (b_kstep, b_slot) = match layout.b_by_column {
-        true => (1, count as u64),
-        false => (cols as u64, 1),
+        true => (1, count as u32),
+        false => (cols as u32, 1),
     };
     let b_slot = units(b_slot * layout.slots.b);
     set(&mut unpack, B_STRIDE_GPR, units(b_kstep * layout.slots.b));
     set(&mut unpack, SLOT_GPR, slot);
     set(&mut unpack, B_SLOT_GPR, b_slot);
     set(&mut unpack, ZERO_GPR, 0);
-    let a_row_step = units(count as u64 * layout.slots.a);
+    let a_row_step = units(count as u32 * layout.slots.a);
     set(&mut unpack, A_ROW_STEP_GPR, a_row_step);
     set(&mut unpack, A_ROW_GPR, fmts.a_base(a_at) - a_row_step);
     let prior0 = layout.out_slot(1 - h, cols, 0, 0);
@@ -342,13 +340,13 @@ pub(crate) fn block_stream_kernel_looped(
     }
     let row_block = unpack.len() as u32;
     set(&mut unpack, B_COL_GPR, fmts.b_base(b_at) - b_slot);
-    unpack.push(encode::adddmareg(A_ROW_GPR, A_ROW_STEP_GPR, A_ROW_GPR).unwrap());
+    unpack.push(emit::add_gprs(A_ROW_GPR, A_ROW_STEP_GPR, A_ROW_GPR));
     let col_block = unpack.len() as u32;
     if continuing && skip_reload() {
-        unpack.extend(sync::take(layout.cleared, Before::UNPACKER));
-        unpack.extend(sync::post_after(Unit::Unpacker0, layout.loaded));
+        unpack.extend(sync::take(layout.reload.cleared, Before::UNPACKER));
+        unpack.extend(sync::post_after(Unit::Unpacker0, layout.reload.loaded));
     } else if continuing {
-        unpack.extend(sync::take(layout.cleared, Before::UNPACKER));
+        unpack.extend(sync::take(layout.reload.cleared, Before::UNPACKER));
         unpack.extend(crate::datapath::thread_config());
         unpack.extend(crate::datapath::clear_unpacker0_adcs());
         let mut prior_words = ConfigWords::new();
@@ -361,7 +359,7 @@ pub(crate) fn block_stream_kernel_looped(
             crate::datapath::TILE_DATUMS,
             0,
         ));
-        unpack.extend(sync::post_after(Unit::Unpacker0, layout.loaded));
+        unpack.extend(sync::post_after(Unit::Unpacker0, layout.reload.loaded));
         // The whole Src configuration again: `UnpackToDst` leaves different state behind.
         unpack.extend(src_thread_config());
         unpack.extend(crate::datapath::clear_unpacker0_adcs());
@@ -369,12 +367,12 @@ pub(crate) fn block_stream_kernel_looped(
         unpack.extend(adc.iter().copied());
     }
     // This output's first pair: `A`'s row and `B`'s column, as `gpr_retarget` sets them.
-    unpack.push(encode::adddmareg(B_COL_GPR, B_SLOT_GPR, B_COL_GPR).unwrap());
-    unpack.push(backend::wait_for_unpacker0(Before::CONFIG).unwrap());
-    unpack.push(backend::wait_for_unpacker1(Before::CONFIG).unwrap());
+    unpack.push(emit::add_gprs(B_COL_GPR, B_SLOT_GPR, B_COL_GPR));
+    unpack.push(emit::wait_for_unpacker0(Before::CONFIG));
+    unpack.push(emit::wait_for_unpacker1(Before::CONFIG));
     // `ADDDMAREG` names its result first.
-    unpack.push(encode::adddmareg(A_BASE_GPR, ZERO_GPR, A_ROW_GPR).unwrap());
-    unpack.push(encode::adddmareg(B_BASE_GPR, ZERO_GPR, B_COL_GPR).unwrap());
+    unpack.push(emit::add_gprs(A_BASE_GPR, ZERO_GPR, A_ROW_GPR));
+    unpack.push(emit::add_gprs(B_BASE_GPR, ZERO_GPR, B_COL_GPR));
     unpack.push(crate::datapath::gpr_settled());
     unpack.extend(write_bases());
     let body: Vec<Item> = ub.iter().copied().chain(gpr_step()).map(Item::I).collect();
@@ -395,25 +393,25 @@ pub(crate) fn block_stream_kernel_looped(
             count: rows as u32,
         });
     }
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    unpack.push(backend::wait_for_unpacker1(Before::EVERYTHING).unwrap());
+    unpack.push(emit::wait_for_unpacker0(Before::EVERYTHING));
+    unpack.push(emit::wait_for_unpacker1(Before::EVERYTHING));
 
     // Math: the same words every output.
     let mut math = math_prelude();
     math.extend(math_mods);
     let block = math.len() as u32;
     math.extend(sync::take(layout.sems.free, Before::MATRIX));
-    math.push(encode::zeroacc(3, 0, 0, 0).unwrap());
+    math.push(crate::datapath::CLEAR_DST);
     if continuing {
-        math.extend(sync::post_after(Unit::Matrix, layout.cleared));
-        math.extend(sync::take(layout.loaded, Before::MATRIX));
+        math.extend(sync::post_after(Unit::Matrix, layout.reload.cleared));
+        math.extend(sync::take(layout.reload.loaded, Before::MATRIX));
     }
     math.extend(lowered(vec![Item::Repeat {
         times: count as u32,
         body: pair_math,
     }]));
     if out.quantized() {
-        math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+        math.push(emit::wait_for_matrix(Before::EVERYTHING));
     }
     math.extend(lowered(finish_output(out, &[0], live, layout.sems.ready)));
     let outputs = (rows * cols) as u32;
@@ -424,34 +422,26 @@ pub(crate) fn block_stream_kernel_looped(
     }];
 
     // Pack: the whole configuration once, then each output's destination from its GPR.
-    let out0 = layout.out_slot(h, cols, 0, 0) + TILE_DATA;
+    let out0 = layout.out_slot(h, cols, 0, 0) + SLOT_DATA;
     let mut pw = ConfigWords::new();
     crate::datapath::pack_config(&mut pw, out0);
     with_throttle_override(&mut pw);
-    pw.set(thcon::THCON_SEC0_REG1_Out_data_format, out_format(out))
-        .unwrap();
+    emit::built(pw.set(thcon::THCON_SEC0_REG1_Out_data_format, out_format(out)));
     let mut pack = config_program(&pw);
     set(&mut pack, SLOT_GPR, slot);
     set(&mut pack, OUT_GPR, pack_dest_units(out0) - slot);
     let block = pack.len() as u32;
-    pack.push(backend::wait_for_packer(Before::CONFIG).unwrap());
-    pack.push(encode::adddmareg(OUT_GPR, SLOT_GPR, OUT_GPR).unwrap());
+    pack.push(emit::wait_for_packer(Before::CONFIG));
+    pack.push(emit::add_gprs(OUT_GPR, SLOT_GPR, OUT_GPR));
     pack.push(crate::datapath::gpr_settled());
-    pack.push(
-        backend::write_word(
-            OUT_GPR,
-            tensix_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32(),
-        )
-        .unwrap(),
-    );
+    pack.push(emit::write_word(
+        OUT_GPR,
+        constant!(ConfigWord::of(
+            tensix_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr
+        )),
+    ));
     pack.push(tensix_isa::sfpu::nop());
-    pack.push(
-        backend::stallwait(
-            backend::block::PACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
-    );
+    pack.push(emit::wait_for_config(Before::PACKER));
     pack.extend(sync::take(layout.sems.ready, Before::PACKER));
     pack.extend(lowered(crate::datapath::pack_rows_items(TILE_DST_ROWS)));
     pack.extend(sync::post_after(Unit::Packer, layout.sems.free));
@@ -460,7 +450,7 @@ pub(crate) fn block_stream_kernel_looped(
         len: pack.len() as u32 - block,
         count: outputs,
     }];
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(emit::wait_for_packer(Before::EVERYTHING));
 
     let code = [unpack, math, pack];
     let loops = [unpack_loops, math_loops, pack_loops];
@@ -505,7 +495,7 @@ pub(crate) fn block_stream_programs(
         tiles: [usize; 3],
         layout: [usize; 3],
         /// Where its rings and output sets are: a shape is laid two ways ([`block_stream_requirements`]).
-        at: [[u64; 2]; 3],
+        at: [[u32; 2]; 3],
         sems: MatmulSemaphores,
         b_by_column: bool,
         a_stacked: Option<[usize; 2]>,
@@ -562,13 +552,7 @@ pub(crate) fn block_stream_programs(
             })
             .unwrap_or_else(|| {
                 let (l, priors) = layout.chunk(c, tiles);
-                let roles = block_stream_kernel(
-                    &l,
-                    priors.as_deref(),
-                    (layout.cleared, layout.loaded),
-                    how,
-                    form,
-                );
+                let roles = block_stream_kernel(&l, priors.as_deref(), layout.reload, how, form);
                 (roles, Default::default())
             });
         (keep.programs(built), held)

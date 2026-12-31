@@ -24,6 +24,7 @@
 
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
@@ -80,7 +81,7 @@ fn host_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
         for j in 0..n {
             let mut acc = 0.0f64;
             for kk in 0..k {
-                acc += a[i * k + kk] as f64 * b[kk * n + j] as f64;
+                acc += f64::from(a[i * k + kk]) * f64::from(b[kk * n + j]);
             }
             c[i * n + j] = acc as f32;
         }
@@ -221,7 +222,7 @@ fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
-fn op(kind: u32) -> Eltwise {
+fn op(kind: SfpuOp) -> Eltwise {
     Eltwise {
         kind,
         scalar: 0.0,

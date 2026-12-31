@@ -105,7 +105,7 @@ fn random_placements_never_overlap() {
     for step in 0..3000 {
         let p = prog(next(40) as u32, 1 + next(600) as usize);
         match c.place(&p) {
-            Ok(Placed::Hit(at)) | Ok(Placed::Upload(at)) => {
+            Ok(Placed::Hit(at) | Placed::Upload(at)) => {
                 assert!(at % ALIGN == 0 && c.region.contains(at, p.len() as u64 * 4));
                 seen.push((at, p));
             }
@@ -580,6 +580,13 @@ fn a_log_reads_back() {
         assert_eq!(Event::parse(&e.line()).as_ref(), Some(e), "{}", e.line());
     }
     assert_eq!(Event::parse("bogus\t1"), None);
+    let place = |words: u64| format!("place\t1\t{words}\t0\tbypass\t0");
+    assert!(Event::parse(&place(4)).is_some());
+    assert_eq!(
+        Event::parse(&place((1 << 32) + 4)),
+        None,
+        "a count cut to 4"
+    );
 }
 
 /// A linked op's programs, reserved while its lists are queued (`Session::place_linked`):
@@ -719,4 +726,56 @@ fn free_run_matches_reference_across_multi_evictions_and_ties() {
             "case {case}: cache state differs after free_run"
         );
     }
+}
+
+/// Programs placed, used, held, protected, reserved, unpinned and put back in any order: the kept list of what goes
+/// next evicts what one made anew for every placement would.
+#[test]
+fn the_kept_list_of_the_least_used_evicts_as_a_new_one() {
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |m: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % m
+    };
+    let (mut listed, mut evicted) = (0, 0);
+    for _ in 0..30 {
+        let mut kept = ProgramCache::new(region(4096));
+        let mut anew = kept.clone();
+        let programs: Vec<Arc<[u32]>> = (0..60u32)
+            .map(|k| (0..4 + 4 * next(20) as u32).map(|i| k << 16 | i).collect())
+            .collect();
+        let mut places = Vec::new();
+        for step in 0..600 {
+            anew.least_used.clear();
+            let w = &programs[next(60) as usize];
+            let (what, held_too, pick) = (next(24), next(5) == 0, next(1 << 20) as usize);
+            let at = places.get(pick % places.len().max(1)).copied();
+            let both = [&mut kept, &mut anew].map(|c| {
+                match (what, at) {
+                    (0..14, _) => return c.place_hashed_evicting(w, hash(w), held_too).ok(),
+                    (14..19, _) => c.unpin_all(),
+                    (19, Some(at)) => drop(c.hold(at)),
+                    (20, Some(at)) => c.release(at),
+                    (21, Some(at)) => c.protect(at),
+                    (22, _) => c.set_reserving(!c.reserving),
+                    (23, _) if step % 2 == 0 => c.unprotect_all(),
+                    _ => c.unreserve_all(),
+                }
+                None
+            });
+            assert_eq!(both[0], both[1], "step {step}");
+            assert_eq!(kept.differs(&anew), None, "step {step}");
+            if let Some(Placed::Upload(at)) = both[0] {
+                places.push(at);
+            }
+            listed += usize::from(!kept.least_used.is_empty());
+        }
+        evicted += kept.stats().evictions;
+    }
+    assert!(
+        listed > 1000 && evicted > 1000,
+        "{listed} listed, {evicted} evicted"
+    );
 }

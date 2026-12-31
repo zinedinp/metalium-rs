@@ -5,14 +5,16 @@ use tensix_isa::dm::TILE_SLOT;
 use super::eltwise::Eltwise;
 use super::error::{Result, TensorError};
 use super::reduce::{finishing, ReduceThen};
+use super::work::Step;
 use crate::code::Programs;
 use crate::memo::{KeptPrograms, MemoCache, Scalar, MOST};
+use crate::sfpu::SfpuOp;
 
 pub(crate) type SfpuPrograms = (crate::sfpu::kernel::Layout, Programs);
 
 #[cfg(test)]
 pub(crate) fn sfpu_group_for_tests(
-    kind: u32,
+    kind: SfpuOp,
     scalar: f32,
     operands: crate::sfpu::kernel::Operands,
 ) -> usize {
@@ -51,7 +53,7 @@ pub(crate) fn sfpu_group(
     // scalar, broadcast and formats, not once per op.
     // By the arena's end too (`crate::l1::arena`): a group is sized from it.
     type Key = (
-        (u32, Scalar, Scalar),
+        (SfpuOp, Scalar, Scalar),
         crate::sfpu::ops::Broadcast,
         bool,
         crate::sfpu::kernel::Formats,
@@ -106,7 +108,7 @@ fn measure_sfpu_group(
         .min()
         .unwrap();
     let arena = if half {
-        crate::matmul::half()
+        u64::from(crate::matmul::half())
     } else {
         crate::l1::arena().len()
     };
@@ -116,66 +118,51 @@ fn measure_sfpu_group(
         .max(1)
 }
 
-/// One run's layout and role programs over the L1 it was given (`l1`, `tile_op::allocate`),
-/// memoised by op, scalar, length and `half` (the half of the arena a pipelined run is staged in;
-/// `None` for the whole arena), which with the arena's end fix where it was placed; `b_once`: a
-/// column's one tile of `B` held for the whole run ([`row_runs`]).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn sfpu_programs(
-    op: Eltwise,
-    bcast: crate::sfpu::ops::Broadcast,
-    operands: crate::sfpu::kernel::Operands,
-    len: usize,
-    half: Option<u8>,
-    rows: u32,
-    b_once: bool,
-    formats: crate::sfpu::kernel::Formats,
-    l1: &crate::l1::Placed,
-) -> Result<SfpuPrograms> {
-    #[derive(PartialEq, Eq, Hash)]
-    struct Key {
-        /// The op and the numbers its caller gives it.
-        op: (u32, Scalar, Scalar),
-        bcast: crate::sfpu::ops::Broadcast,
-        operands: crate::sfpu::kernel::Operands,
-        len: usize,
-        /// With the arena's end, where the run was placed.
-        half: Option<u8>,
-        rows: u32,
-        b_once: bool,
-        formats: crate::sfpu::kernel::Formats,
+/// One run of an element-wise op over tiles: all its role programs depend on, but the L1 it was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SfpuRun {
+    /// The op and the numbers its caller gives it ([`Eltwise::key`]).
+    pub op: (SfpuOp, Scalar, Scalar),
+    pub bcast: crate::sfpu::ops::Broadcast,
+    pub operands: crate::sfpu::kernel::Operands,
+    /// Its tiles.
+    pub len: usize,
+    /// The half of the arena a pipelined run is staged in, `None` for the whole arena: with the
+    /// arena's end, where the run was placed.
+    pub half: Option<u8>,
+    /// The rows of each tile that are computed (`tensor::eltwise_rows`).
+    pub rows: u32,
+    /// A column's one tile of `B` held for the whole run ([`row_runs`]).
+    ///
+    /// [`row_runs`]: crate::tile_op::distribute::row_runs
+    pub b_once: bool,
+    pub formats: crate::sfpu::kernel::Formats,
+}
+
+impl SfpuRun {
+    /// The run's layout and role programs over the L1 it was given (`l1`, `tile_op::allocate`), kept.
+    pub(crate) fn programs(self, l1: &crate::l1::Placed) -> SfpuPrograms {
+        static KEPT: KeptPrograms<SfpuRun, SfpuPrograms> = KeptPrograms::new("SFPU programs");
+        KEPT.get_or_build(self, l1, |keep, k, l1| {
+            // `B` held once uses the first of its slots.
+            let layout = crate::sfpu::kernel::Layout {
+                b_once: k.b_once,
+                b_per: None,
+                ..crate::sfpu::kernel::Layout::placed(k.len, k.operands, l1)
+            };
+            let (kind, scalar, scalar2) = k.op;
+            let (_, math) = crate::sfpu::ops::code_for_rows_as(
+                kind,
+                [scalar.get(), scalar2.get()],
+                k.bcast,
+                k.rows,
+                k.formats.out.quantized(),
+            )
+            .expect("checked by the caller");
+            let roles = crate::sfpu::kernel::roles_code_as(&layout, k.operands, &math, k.formats);
+            (layout, keep.programs(roles))
+        })
     }
-    static KEPT: KeptPrograms<Key, SfpuPrograms> = KeptPrograms::new("SFPU programs");
-    let key = Key {
-        op: op.key(),
-        bcast,
-        operands,
-        len,
-        half,
-        rows,
-        b_once,
-        formats,
-    };
-    let kept = KEPT.get_or_build(key, l1, |keep, k, l1| {
-        // `B` held once uses the first of its slots.
-        let layout = crate::sfpu::kernel::Layout {
-            b_once: k.b_once,
-            b_per: None,
-            ..crate::sfpu::kernel::Layout::placed(k.len, k.operands, l1)
-        };
-        let (kind, scalar, scalar2) = k.op;
-        let (_, math) = crate::sfpu::ops::code_for_rows_as(
-            kind,
-            [scalar.get(), scalar2.get()],
-            k.bcast,
-            k.rows,
-            k.formats.out.quantized(),
-        )
-        .expect("checked by the caller");
-        let roles = crate::sfpu::kernel::roles_code_as(&layout, k.operands, &math, k.formats);
-        (layout, keep.programs(roles))
-    });
-    Ok(kept)
 }
 
 pub(crate) type ReducePrograms = (crate::sfpu::reduce::Layout, Programs);
@@ -209,7 +196,7 @@ fn measure_reduce_group(
     use crate::sfpu::reduce::{math_programs, plan_layout, roles_code};
     const GROUP: usize = 64;
     let arena = if half {
-        crate::matmul::half()
+        u64::from(crate::matmul::half())
     } else {
         crate::l1::arena().len()
     };
@@ -256,87 +243,141 @@ fn measure_reduce_group(
     Some(GROUP.min(by_slots).min(by_program).max(1))
 }
 
-/// One run's layout and role programs over the L1 it was given; `half` and `l1` as for
-/// [`sfpu_programs`].
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn reduce_programs(
-    op: crate::sfpu::reduce::ReduceOp,
-    axis: crate::sfpu::reduce::Axis,
-    len: usize,
-    per: usize,
-    valid: u32,
-    half: Option<u8>,
-    then: ReduceThen,
-    l1: &crate::l1::Placed,
-) -> Result<ReducePrograms> {
-    use crate::sfpu::reduce::{math_programs, roles_code, Axis, Layout, ReduceOp};
-    #[derive(PartialEq, Eq, Hash)]
-    struct Key {
-        op: ReduceOp,
-        axis: Axis,
-        len: usize,
-        per: usize,
-        valid: u32,
-        /// With the arena's end, where the run was placed.
-        half: Option<u8>,
-        /// The kind applied to the result, and its number.
-        then: Option<(u32, Scalar)>,
+/// One run of a reduction: all its role programs depend on, but the L1 it was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ReduceRun {
+    pub op: crate::sfpu::reduce::ReduceOp,
+    pub axis: crate::sfpu::reduce::Axis,
+    /// Its output tiles.
+    pub len: usize,
+    /// Input tiles an output folds.
+    pub per: usize,
+    /// Valid rows (or columns) of the last of them.
+    pub valid: u32,
+    /// As [`SfpuRun::half`].
+    pub half: Option<u8>,
+    /// The kind applied to the result, and its number ([`ReduceThen`]).
+    pub then: Option<(SfpuOp, Scalar)>,
+}
+
+impl ReduceRun {
+    /// The run's layout and role programs over the L1 it was given, kept.
+    pub(crate) fn programs(self, l1: &crate::l1::Placed) -> Result<ReducePrograms> {
+        use crate::sfpu::reduce::{math_programs, roles_code, Layout};
+        static KEPT: KeptPrograms<ReduceRun, ReducePrograms> =
+            KeptPrograms::new("reduction programs");
+        KEPT.get_or_try_build(self, l1, |keep, k, l1| {
+            let layout = Layout::placed(k.len, k.per, l1);
+            let (inputs, _) = math_programs(k.op, k.axis, k.per, k.valid);
+            let then = k.then.map(|(kind, by)| (kind, by.get().to_bits()));
+            let fin = finishing(k.op, k.axis, then).ok_or_else(|| {
+                TensorError::Shape("a reduction's finishing kind is no exact one".into())
+            })?;
+            let roles = roles_code(&layout, &inputs, &fin);
+            Ok((layout, keep.programs(roles)))
+        })
     }
-    static KEPT: KeptPrograms<Key, ReducePrograms> = KeptPrograms::new("reduction programs");
-    let key = Key {
-        op,
-        axis,
-        len,
-        per,
-        valid,
-        half,
-        then: then.map(|(kind, by)| (kind, f32::from_bits(by).into())),
-    };
-    KEPT.get_or_try_build(key, l1, |keep, k, l1| {
-        let layout = Layout::placed(k.len, k.per, l1);
-        let (inputs, _) = math_programs(k.op, k.axis, k.per, k.valid);
-        let then = k.then.map(|(kind, by)| (kind, by.get().to_bits()));
-        let fin = finishing(k.op, k.axis, then).ok_or_else(|| {
-            TensorError::Shape("a reduction's finishing kind is no exact one".into())
-        })?;
-        let roles = roles_code(&layout, &inputs, &fin);
-        Ok((layout, keep.programs(roles)))
-    })
 }
 
 /// An element-wise program as [`code_for_rows_as`](crate::sfpu::ops::code_for_rows_as) names it.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct RowsOp {
-    pub kind: u32,
+    pub kind: SfpuOp,
     pub scalar: f32,
     pub bcast: crate::sfpu::ops::Broadcast,
     /// The tensor rows of each tile that are computed.
     pub rows: u32,
 }
 
+impl RowsOp {
+    /// `kind` over whole tiles, each with its own of the other operands'.
+    pub(crate) fn whole(kind: SfpuOp) -> Self {
+        RowsOp {
+            kind,
+            scalar: 0.0,
+            bcast: crate::sfpu::ops::Broadcast::None,
+            rows: 32,
+        }
+    }
+
+    /// Most tiles a run of it takes ([`sfpu_group`]), whatever its rows.
+    pub(crate) fn most_tiles(
+        self,
+        operands: crate::sfpu::kernel::Operands,
+        formats: crate::sfpu::kernel::Formats,
+    ) -> usize {
+        let op = Eltwise {
+            kind: self.kind,
+            scalar: self.scalar,
+            scalar2: 0.0,
+        };
+        sfpu_group(op, self.bcast, operands, false, formats)
+    }
+}
+
 /// Where the caller placed a run's operands and result.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RunSlots {
     pub tiles: usize,
-    pub a_at: u64,
-    pub b_at: Option<u64>,
+    pub a_at: u32,
+    pub b_at: Option<u32>,
     /// `B` is one slot for the whole run ([`Layout::b_once`](crate::sfpu::kernel::Layout::b_once)).
     pub b_once: bool,
-    pub c_at: Option<u64>,
-    pub out_at: u64,
+    pub c_at: Option<u32>,
+    pub out_at: u32,
 }
 
-/// `op` over a run placed by hand, one kernel of an op that has several: its layout and programs.
+impl RunSlots {
+    /// `tiles` tiles from `a_at`, their results from `out_at`.
+    pub(crate) fn unary(tiles: usize, a_at: u32, out_at: u32) -> Self {
+        RunSlots {
+            tiles,
+            a_at,
+            b_at: None,
+            b_once: false,
+            c_at: None,
+            out_at,
+        }
+    }
+
+    /// Each tile with its own of `B`'s, from `b_at`.
+    pub(crate) fn by(self, b_at: u32) -> Self {
+        RunSlots {
+            b_at: Some(b_at),
+            b_once: false,
+            ..self
+        }
+    }
+
+    /// Every tile with the one of `B` at `b_at`: a column.
+    pub(crate) fn by_column(self, b_at: u32) -> Self {
+        RunSlots {
+            b_at: Some(b_at),
+            b_once: true,
+            ..self
+        }
+    }
+
+    /// And each tile with its own of `C`'s, from `c_at`.
+    pub(crate) fn and(self, c_at: u32) -> Self {
+        RunSlots {
+            c_at: Some(c_at),
+            ..self
+        }
+    }
+}
+
+/// `op` over a run placed by hand: one kernel of a job that has several.
 pub(crate) fn placed_run(
     op: RowsOp,
     slots: RunSlots,
     formats: crate::sfpu::kernel::Formats,
-) -> Result<SfpuPrograms> {
+) -> Result<Step> {
     use crate::sfpu::kernel::{plan_layout, roles_code_as, Formats, Layout};
     use crate::sfpu::ops::{code_for_rows_as, Broadcast};
     #[derive(PartialEq, Eq, Hash)]
     struct Key {
-        kind: u32,
+        kind: SfpuOp,
         scalar: Scalar,
         bcast: Broadcast,
         rows: u32,
@@ -352,7 +393,7 @@ pub(crate) fn placed_run(
         slots,
         formats,
     };
-    KEPT.get_or_try_build(key, (), |keep, k, ()| {
+    let (layout, programs) = KEPT.get_or_try_build(key, (), |keep, k, ()| {
         let (quantized, slots) = (k.formats.out.quantized(), k.slots);
         let (operands, math) =
             code_for_rows_as(k.kind, [k.scalar.get(), 0.0], k.bcast, k.rows, quantized)
@@ -376,8 +417,9 @@ pub(crate) fn placed_run(
             init: planned.init,
         };
         let roles = roles_code_as(&layout, operands, &math, k.formats);
-        Ok((layout, keep.programs(roles)))
-    })
+        Ok::<_, TensorError>((layout, keep.programs(roles)))
+    })?;
+    Ok(Step::kernel(programs, layout.init, None))
 }
 
 /// One output of `op` over the columns of `per` tiles at `in_at`, the last one's first `valid`
@@ -386,15 +428,15 @@ pub(crate) fn placed_reduction(
     op: crate::sfpu::reduce::ReduceOp,
     per: usize,
     valid: u32,
-    [in_at, out_at]: [u64; 2],
-) -> Result<ReducePrograms> {
+    [in_at, out_at]: [u32; 2],
+) -> Result<Step> {
     use crate::sfpu::reduce::{math_programs, plan_layout, roles_code, Axis, Layout, ReduceOp};
     #[derive(PartialEq, Eq, Hash)]
     struct Key {
         op: ReduceOp,
         per: usize,
         valid: u32,
-        at: [u64; 2],
+        at: [u32; 2],
     }
     static KEPT: KeptPrograms<Key, ReducePrograms> = KeptPrograms::new("placed reductions");
     let key = Key {
@@ -403,7 +445,7 @@ pub(crate) fn placed_reduction(
         valid,
         at: [in_at, out_at],
     };
-    KEPT.get_or_try_build(key, (), |keep, k, ()| {
+    let (layout, programs) = KEPT.get_or_try_build(key, (), |keep, k, ()| {
         let (inputs, _) = math_programs(k.op, Axis::Cols, k.per, k.valid);
         let fin = finishing(k.op, Axis::Cols, None)
             .ok_or_else(|| TensorError::Shape(format!("{:?} has no plain fold", k.op)))?;
@@ -414,6 +456,7 @@ pub(crate) fn placed_reduction(
             ..planned
         };
         let roles = roles_code(&layout, &inputs, &fin);
-        Ok((layout, keep.programs(roles)))
-    })
+        Ok::<_, TensorError>((layout, keep.programs(roles)))
+    })?;
+    Ok(Step::kernel(programs, layout.init, None))
 }

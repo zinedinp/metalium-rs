@@ -80,7 +80,7 @@ pub use barriers::{unit_times, ReleasePhases, ReleaseSample, UnitBarrier, UnitMe
 pub(crate) use bytes::expand_every_row;
 use bytes::CHANNELS;
 pub use bytes::{Hidden, OpBytes, Reuse, Touched, READ_SIZES};
-pub use counters::CounterTable;
+pub use counters::{CounterSet, CounterTable};
 pub(crate) use coverage::note_readback;
 pub use coverage::{readback_took, ThinCoverage, COVERED_SHARE};
 pub use logs::{
@@ -95,7 +95,10 @@ pub use pipes::{
 };
 pub use profiler::Profiler;
 pub use reads::{card_reads, unit_reads, ReadBins, UnitReads, PREFETCH_MARKS, READ_BINS};
-pub use samples::{replay_wall, spans_past_walls, EagerSample, OpInfo, ReplayRecord, TraceSamples};
+pub use samples::{
+    replay_wall, spans_past_walls, EagerSample, OpInfo, OpSamples, OpStreams, ReplayRecord,
+    TraceSamples,
+};
 pub(crate) use windows::outruns_a_window;
 pub use windows::{probe_window_events, probe_window_unflagged};
 
@@ -155,6 +158,43 @@ fn named(label: &str) -> &str {
 }
 
 impl ProfileReport {
+    /// Whether some trace has an op for which `holds`.
+    fn any_op(&self, holds: fn(&OpSamples) -> bool) -> bool {
+        self.traces.values().any(|t| t.by_op.iter().any(holds))
+    }
+
+    /// Whether an op's entries were timed ([`Detail::Full`]): [`ProfileReport::entries_tsv`].
+    pub fn has_entries(&self) -> bool {
+        self.any_op(|op| !op.entries.is_empty())
+    }
+
+    /// Whether an op's batches were told ([`Detail::Pipeline`]): [`ProfileReport::pipeline_tsv`]
+    /// and [`ProfileReport::nc_tsv`].
+    pub fn has_batches(&self) -> bool {
+        self.any_op(|op| !op.streams.samples.is_empty())
+    }
+
+    /// Whether a tile's counters were read ([`ProfileOptions::counters`]):
+    /// [`ProfileReport::counters_tsv`].
+    pub fn has_counters(&self) -> bool {
+        self.any_op(|op| op.streams.counts.pairs > 0)
+    }
+
+    /// Whether a release was taken apart ([`Detail::Release`]): [`ProfileReport::release_tsv`].
+    pub fn has_releases(&self) -> bool {
+        self.any_op(|op| !op.releases.is_empty())
+    }
+
+    /// Whether what B did in an op was summed: [`ProfileReport::waits_tsv`].
+    pub fn has_waits(&self) -> bool {
+        self.any_op(|op| op.waits.units > 0)
+    }
+
+    /// Whether a window's stamps were kept as read: [`ProfileReport::raw_tsv`].
+    pub fn has_stamps(&self) -> bool {
+        self.traces.values().any(|t| !t.raw.units.is_empty())
+    }
+
     fn us(&self, cycles: u64) -> f64 {
         if self.ticks_per_us > 0.0 {
             cycles as f64 / self.ticks_per_us

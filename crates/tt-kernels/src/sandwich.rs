@@ -24,9 +24,10 @@
 //! the parts of a row are this module's ([`part_tiles`], a function of the shape alone), and a BF16
 //! result is rounded to nearest with ties away from zero. [`reference`] predicts every bit.
 
-use tensix_isa::dm::{op, record, TILE_SLOT};
+use tensix_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
 use crate::code::{Code, Programs};
+use crate::job::{read_run, read_tile, slot, write_run};
 use crate::memo::KeptPrograms;
 use crate::sfpu::kernel::{self as sk, Formats, Input, Operands, Out};
 use crate::sfpu::norm;
@@ -94,35 +95,11 @@ fn parts_input(elem: Elem) -> Result<Input> {
 
 /// The reads of a part's tiles `at..at + n` into slots from `to` on. A BFP tensor's slots are none
 /// a record names (`TensorRef::slot`): its tiles are read an entry each.
-pub(crate) fn part_reads(t: &DramTensor, at: usize, n: usize, to: u64) -> Entries {
+pub(crate) fn part_reads(t: &DramTensor, at: usize, n: usize, to: u32) -> Entries {
     if t.elem != Elem::BFP8 {
-        let r = t.tensor_ref().encode();
-        let ct = t.grid()[1] as u32;
-        let head = [
-            record::READ_RUN,
-            at as u32,
-            n as u32,
-            to as u32,
-            0,
-            ct,
-            0,
-            0,
-        ];
-        return vec![head, r[0], r[1]];
+        return read_run(&t.tensor_ref(), at..at + n, t.grid()[1], to).to_vec();
     }
-    let read = |k: usize| {
-        let tile = t.placement.slot(at + k);
-        [
-            op::READ,
-            tile.channel().index() as u32,
-            k as u32 % tensix_isa::dram::PORTS as u32,
-            tile.offset() as u32,
-            (to + k as u64 * TILE_SLOT) as u32,
-            tile.len() as u32,
-            0,
-            0,
-        ]
-    };
+    let read = |k: usize| read_tile(t.placement.slot(at + k), slot(to, k), k);
     (0..n).map(read).collect()
 }
 
@@ -293,48 +270,36 @@ fn over(alloc: &mut DramAlloc, x: &Over<'_>) -> Result<Work> {
                 e.insert((programs, layout));
             }
             let (programs, layout) = &made[&(tiles, live)];
-            let run = |t: &DramTensor, op: u32, at: usize, n: usize, slot: u64| {
-                let r = t.tensor_ref().encode();
-                let ct = match op {
-                    record::READ_RUN => t.grid()[1] as u32,
-                    _ => 0,
-                };
-                [
-                    [op, at as u32, n as u32, slot as u32, 0, ct, 0, 0],
-                    r[0],
-                    r[1],
-                ]
+            let read = |t: &DramTensor, at: usize, n: usize, slot: u32| {
+                read_run(&t.tensor_ref(), at..at + n, t.grid()[1], slot)
             };
-            let slot = |base: u64, n: usize| base + n as u64 * TILE_SLOT;
             let ct = cols / 32;
             let at = row * ct + first;
             let b_at = layout.b_at.expect("two operands at least");
             let mut reads = Vec::new();
             if let Some(h) = x.held {
-                reads.extend(run(h, record::READ_RUN, row, 1, layout.a_at));
+                reads.extend(read(h, row, 1, layout.a_at));
             }
             reads.extend(part_reads(x.a, at, tiles, slot(layout.a_at, head)));
             let b = if scaled { first } else { at };
             reads.extend(part_reads(x.b, b, tiles, slot(b_at, head)));
             if let (Some(c), Some(c_at)) = (x.c, layout.c_at) {
-                reads.extend(run(c, record::READ_RUN, at, tiles, slot(c_at, head)));
+                reads.extend(read(c, at, tiles, slot(c_at, head)));
             }
             let mut writes = Vec::new();
-            writes.extend(run(
-                &out,
-                record::WRITE_RUN,
-                at,
-                tiles,
+            writes.extend(write_run(
                 slot(layout.out_at, head),
+                &out.tensor_ref(),
+                at..at + tiles,
             ));
             if let (Some(stack), Some(height)) = (x.stack, tensor::stack_height(rows)) {
-                let at = slot(layout.out_at, head) + tensix_isa::dm::TILE_DATA;
+                let at = slot(layout.out_at, head) + SLOT_DATA;
                 let tiles = first..first + tiles;
-                writes.extend(tensor::stack_writes(stack, height, tiles, at, TILE_SLOT));
+                writes.extend(tensor::stack_writes(stack, height, tiles, at, SLOT_BYTES));
             }
             if let Some(s) = x.squares {
                 let from = slot(layout.out_at, head + tiles);
-                writes.extend(run(s, record::WRITE_RUN, j, 1, from));
+                writes.extend(write_run(from, &s.tensor_ref(), j..j + 1));
             }
             debug_assert!(j < rt * parts);
             jobs.push(vec![

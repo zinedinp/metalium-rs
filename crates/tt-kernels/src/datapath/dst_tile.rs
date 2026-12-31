@@ -3,10 +3,12 @@
 use super::pack::{pack_config, pack_rows, PackStages};
 use super::unpack::{set_adc_x_unpack, tile_base_units, unpack_config, unpack_instruction};
 use super::{config_program, flat_descriptor, SCRATCH_GPR};
-use tensix_isa::backend::ConfigWords;
+use crate::emit;
+use tensix_isa::backend::{self, Before, ConfigWord, ConfigWords, Gpr, Until};
 use tensix_isa::cfg::generated::{global, thcon};
-use tensix_isa::isa::generated::encode;
-use tensix_isa::isa::Instruction;
+use tensix_isa::constant;
+use tensix_isa::isa::generated::{encode, typed};
+use tensix_isa::isa::{Bits, Instruction};
 use tensix_isa::tile::{L1Format, TileDescriptor};
 
 /// Datums in a 32x32 FP32 tile.
@@ -14,6 +16,19 @@ pub const TILE_DATUMS: u32 = 1024;
 /// `Dst` rows one FP32 tile fills, sixteen datums to a row: its four faces in
 /// order, each sixteen rows of one face row apiece.
 pub const TILE_DST_ROWS: u32 = TILE_DATUMS / 16;
+
+/// `ZEROACC` of all of `Dst`: mode 3, `CLR_ALL` in LLK's encoding too (divergence row 40).
+pub const CLEAR_DST: Instruction =
+    typed::zeroacc(Bits::of::<3>(), Bits::ZERO, Bits::ZERO, Bits::ZERO);
+
+/// `ZEROACC` of block `block` of `Dst`: sixteen 16-bit rows, which are eight of FP32's.
+pub fn clear_dst_block(block: u32) -> Instruction {
+    let block = Bits::new(block).expect("a block of `Dst` is named by ten bits");
+    typed::zeroacc(Bits::ONE, Bits::ZERO, Bits::ZERO, block)
+}
+
+/// `SETRWC` taking the issuing thread's `Dst` row counter back to zero.
+pub const CLEAR_DST_RWC: Instruction = constant!(encode::Setrwc::ZERO.dst(1).encode());
 
 /// The `REG5_Dest_cntx0_address` that lands an unpack's first datum in `Dst`
 /// row `row`: `Dst` row is `OutAddr / 16 - 4` (`UNPACR_Regular.md`),
@@ -33,7 +48,7 @@ pub fn tile_descriptor() -> TileDescriptor {
 
 /// Unpacker 0's configuration for whole FP32 tiles into `Dst`, starting with
 /// the tile at `l1` into row 0 (`ThreadConfig` from [`thread_config`]).
-pub fn tile_unpack_config(words: &mut ConfigWords, l1: u64) {
+pub fn tile_unpack_config(words: &mut ConfigWords, l1: impl Into<u64>) {
     unpack_config(words, tile_descriptor(), l1);
 }
 
@@ -41,7 +56,7 @@ pub fn tile_unpack_config(words: &mut ConfigWords, l1: u64) {
 /// `Dst` rows `row..row + 64`, after whatever unpack came before: the
 /// previous one drains before the base and destination are rewritten, and
 /// the rewrite lands before this one starts (`ConfigurationUnit.md`).
-pub fn unpack_tile_to_dst(l1: u64, row: u32) -> Vec<Instruction> {
+pub fn unpack_tile_to_dst(l1: impl Into<u64>, row: u32) -> Vec<Instruction> {
     unpack_datums_to_dst(l1, 0, TILE_DATUMS, row)
 }
 
@@ -50,27 +65,24 @@ pub fn unpack_tile_to_dst(l1: u64, row: u32) -> Vec<Instruction> {
 /// row `row`. An uncompressed unpack always starts at the image's first datum
 /// (`UNPACR_Regular.md`: `XPos = 0`), so the run is reached by moving the base
 /// instead: the unpacker reads from `(Base_address + 1) * 16`, one header on.
-pub fn unpack_datums_to_dst(l1: u64, first: u32, count: u32, row: u32) -> Vec<Instruction> {
-    use tensix_isa::backend::{self, Before};
+pub fn unpack_datums_to_dst(
+    l1: impl Into<u64>,
+    first: u32,
+    count: u32,
+    row: u32,
+) -> Vec<Instruction> {
     assert!(first % 4 == 0 && count > 0 && first + count <= TILE_DATUMS);
-    let mut p = vec![backend::wait_for_unpacker0(Before::CONFIG).unwrap()];
+    let mut p = vec![emit::wait_for_unpacker0(Before::CONFIG)];
     let mut words = ConfigWords::new();
-    words
-        .set(
+    emit::built(words.set_all(&[
+        (
             thcon::THCON_SEC0_REG3_Base_address,
-            tile_base_units(l1 + 4 * first as u64),
-        )
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG5_Dest_cntx0_address, dst_address(row))
-        .unwrap();
+            tile_base_units(l1.into() + 4 * u64::from(first)),
+        ),
+        (thcon::THCON_SEC0_REG5_Dest_cntx0_address, dst_address(row)),
+    ]));
     p.extend(config_program(&words));
-    p.push(
-        backend::stallwait(
-            backend::block::UNPACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
-    );
+    p.push(emit::wait_for_config(Before::UNPACKER));
     p.push(set_adc_x_unpack(0, count - 1));
     p.push(unpack_instruction());
     p
@@ -84,32 +96,26 @@ pub fn unpack_datums_to_dst(l1: u64, first: u32, count: u32, row: u32) -> Vec<In
 /// the base one step back. The unpacker sees the same base and destination,
 /// written in the same drained window, as [`unpack_datums_to_dst`] writes them.
 pub fn unpack_datums_to_dst_gpr(
-    base_gpr: u32,
-    step: Option<u32>,
+    base_gpr: Gpr,
+    step: Option<Gpr>,
     count: u32,
     row: u32,
 ) -> Vec<Instruction> {
-    use tensix_isa::backend::{self, Before};
     assert!(count > 0 && count <= TILE_DATUMS);
-    let mut p = vec![backend::wait_for_unpacker0(Before::CONFIG).unwrap()];
+    let mut p = vec![emit::wait_for_unpacker0(Before::CONFIG)];
     if let Some(stride) = step {
         // `step38_gpr_add`, as the matmul's `gpr_step`.
-        p.push(encode::adddmareg(base_gpr, stride, base_gpr).unwrap());
+        p.push(emit::add_gprs(base_gpr, stride, base_gpr));
     }
     p.push(gpr_settled());
-    p.push(backend::write_word(base_gpr, thcon::THCON_SEC0_REG3_Base_address.addr32()).unwrap());
+    p.push(emit::write_word(
+        base_gpr,
+        constant!(ConfigWord::of(thcon::THCON_SEC0_REG3_Base_address)),
+    ));
     let mut words = ConfigWords::new();
-    words
-        .set(thcon::THCON_SEC0_REG5_Dest_cntx0_address, dst_address(row))
-        .unwrap();
+    emit::built(words.set(thcon::THCON_SEC0_REG5_Dest_cntx0_address, dst_address(row)));
     p.extend(config_program(&words));
-    p.push(
-        backend::stallwait(
-            backend::block::UNPACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
-    );
+    p.push(emit::wait_for_config(Before::UNPACKER));
     p.push(set_adc_x_unpack(0, count - 1));
     p.push(unpack_instruction());
     p
@@ -121,21 +127,20 @@ pub fn unpack_datums_to_dst_gpr(
 /// `1792793167`); tt-metal's Blackhole LLK puts the same wait between its GPR
 /// writes and the `WRCFG`s that read them (`STALLWAIT(STALL_CFG, THCON)`).
 pub fn gpr_settled() -> Instruction {
-    use tensix_isa::backend::{self, block, cond};
-    backend::stallwait(block::CONFIG, cond::SCALAR_OUTSTANDING).unwrap()
+    backend::stallwait(Before::CONFIG, Until::SCALAR_OUTSTANDING)
 }
 
 /// What `l1_dest` is in `THCON_SEC0_REG1_L1_Dest_addr` ([`pack_config`]): for
 /// [`pack_tile_from_dst_gpr`]'s GPR.
-pub fn pack_dest_units(l1_dest: u64) -> u32 {
-    (l1_dest / 16 - 1) as u32
+pub fn pack_dest_units(l1_dest: impl Into<u64>) -> u32 {
+    crate::l1::address(l1_dest.into() / 16 - 1)
 }
 
 /// [`pack_tile_from_dst`] with the destination taken from `dest_gpr` (in
 /// [`pack_dest_units`]), stepped first by `step`'s GPR as in
 /// [`unpack_datums_to_dst_gpr`]: every word [`pack_tile_from_dst`] writes,
 /// that one from the GPR.
-pub fn pack_tile_from_dst_gpr(dest_gpr: u32, step: Option<u32>, row: u32) -> Vec<Instruction> {
+pub fn pack_tile_from_dst_gpr(dest_gpr: Gpr, step: Option<Gpr>, row: u32) -> Vec<Instruction> {
     pack_tile_from_dst_gpr_as(dest_gpr, step, row, L1Format::Fp32)
 }
 
@@ -143,41 +148,39 @@ pub fn pack_tile_from_dst_gpr(dest_gpr: u32, step: Option<u32>, row: u32) -> Vec
 /// high half of each `Dst` datum, which [`crate::bf16`]'s quantize has already rounded; as
 /// `bf16::compress` packs). ttsim refuses the BF16 pack (`PACR` mode 0x105).
 pub fn pack_tile_from_dst_gpr_as(
-    dest_gpr: u32,
-    step: Option<u32>,
+    dest_gpr: Gpr,
+    step: Option<Gpr>,
     row: u32,
     out: L1Format,
 ) -> Vec<Instruction> {
-    use tensix_isa::backend::{self, Before};
-    let mut p = vec![backend::wait_for_packer(Before::CONFIG).unwrap()];
+    let mut p = vec![emit::wait_for_packer(Before::CONFIG)];
     if let Some(stride) = step {
-        p.push(encode::adddmareg(dest_gpr, stride, dest_gpr).unwrap());
+        p.push(emit::add_gprs(dest_gpr, stride, dest_gpr));
     }
     p.push(gpr_settled());
-    let dest = thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32();
-    p.push(backend::write_word(dest_gpr, dest).unwrap());
+    let dest = thcon::THCON_SEC0_REG1_L1_Dest_addr;
+    p.push(emit::write_word(
+        dest_gpr,
+        constant!(ConfigWord::of(thcon::THCON_SEC0_REG1_L1_Dest_addr)),
+    ));
     let mut words = ConfigWords::new();
     // Any address: its word is left out below, the GPR's written instead.
-    pack_config(&mut words, 16);
-    words
-        .set(global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, row)
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG1_Out_data_format, pack_out_code(out))
-        .unwrap();
+    pack_config(&mut words, 16u32);
+    emit::built(words.set_all(&[
+        (global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, row),
+        (thcon::THCON_SEC0_REG1_Out_data_format, pack_out_code(out)),
+    ]));
     for &(addr32, value) in words.words() {
-        if addr32 != dest {
-            p.extend(backend::set_gpr(SCRATCH_GPR, value).unwrap());
-            p.push(backend::write_word(SCRATCH_GPR, addr32).unwrap());
+        if addr32 != dest.addr32() {
+            p.extend(emit::set_gpr(SCRATCH_GPR, value));
+            p.push(emit::write_word(
+                SCRATCH_GPR,
+                emit::built(ConfigWord::new(addr32)),
+            ));
         }
     }
     p.push(tensix_isa::sfpu::nop());
-    p.push(
-        backend::stallwait(
-            backend::block::PACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
-    );
+    p.push(emit::wait_for_config(Before::PACKER));
     p.extend(pack_rows(TILE_DST_ROWS));
     p
 }
@@ -188,29 +191,21 @@ pub fn pack_tile_from_dst_gpr_as(
 /// tile), with the `Dst` read offset at `row`: the input address generator
 /// adds `DEST_TARGET_REG_CFG_PACK_SEC0_Offset << 4` datums, a row each
 /// (`Packers/InputAddressGenerator.md`).
-pub fn pack_tile_from_dst(l1_dest: u64, row: u32) -> Vec<Instruction> {
+pub fn pack_tile_from_dst(l1_dest: impl Into<u64>, row: u32) -> Vec<Instruction> {
     pack_tile_from_dst_as(l1_dest, row, L1Format::Fp32)
 }
 
 /// [`pack_tile_from_dst`] writing `out` to L1 ([`pack_tile_from_dst_gpr_as`]).
-pub fn pack_tile_from_dst_as(l1_dest: u64, row: u32, out: L1Format) -> Vec<Instruction> {
-    use tensix_isa::backend::{self, Before};
-    let mut p = vec![backend::wait_for_packer(Before::CONFIG).unwrap()];
+pub fn pack_tile_from_dst_as(l1_dest: impl Into<u64>, row: u32, out: L1Format) -> Vec<Instruction> {
+    let mut p = vec![emit::wait_for_packer(Before::CONFIG)];
     let mut words = ConfigWords::new();
     pack_config(&mut words, l1_dest);
-    words
-        .set(global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, row)
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG1_Out_data_format, pack_out_code(out))
-        .unwrap();
+    emit::built(words.set_all(&[
+        (global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, row),
+        (thcon::THCON_SEC0_REG1_Out_data_format, pack_out_code(out)),
+    ]));
     p.extend(config_program(&words));
-    p.push(
-        backend::stallwait(
-            backend::block::PACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
-    );
+    p.push(emit::wait_for_config(Before::PACKER));
     p.extend(pack_rows(TILE_DST_ROWS));
     p
 }
@@ -227,26 +222,17 @@ pub(super) fn pack_out_code(out: L1Format) -> u32 {
 /// [`pack_tile_from_dst`] with `stages` on: the packer's configuration is
 /// rewritten whole, so the stages ride in the same `WRCFG` run.
 pub fn pack_tile_from_dst_staged(
-    l1_dest: u64,
+    l1_dest: impl Into<u64>,
     row: u32,
     stages: &PackStages,
 ) -> Result<Vec<Instruction>, tensix_isa::packer::PackModeError> {
-    use tensix_isa::backend::{self, Before};
-    let mut p = vec![backend::wait_for_packer(Before::CONFIG).unwrap()];
+    let mut p = vec![emit::wait_for_packer(Before::CONFIG)];
     let mut words = ConfigWords::new();
     pack_config(&mut words, l1_dest);
-    words
-        .set(global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, row)
-        .unwrap();
+    emit::built(words.set(global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, row));
     stages.apply(&mut words)?;
     p.extend(config_program(&words));
-    p.push(
-        backend::stallwait(
-            backend::block::PACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
-    );
+    p.push(emit::wait_for_config(Before::PACKER));
     p.extend(pack_rows(TILE_DST_ROWS));
     Ok(p)
 }

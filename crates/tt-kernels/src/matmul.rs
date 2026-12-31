@@ -17,6 +17,7 @@ mod live_rows;
 mod pair_order;
 mod prelude;
 mod probes;
+mod reload;
 mod resident_block;
 mod retarget;
 mod src_route;
@@ -34,6 +35,7 @@ use tensix_isa::isa::Instruction;
 use tensix_isa::sync::Semaphore;
 use tensix_isa::tile::{L1Format, TileDescriptor};
 
+pub use crate::datapath::TILE_DST_ROWS;
 pub use block_stream::set_block_loops;
 pub(crate) use block_stream::{
     block_stream_bytes, block_stream_layout, block_stream_programs, block_stream_requirements,
@@ -63,9 +65,9 @@ pub use layout::{
 };
 pub(crate) use layout::{matmul_requirements_placed, slots_layout};
 pub use live_rows::{set_trim_rows, LiveRows};
-pub(crate) use pair_order::pair_code;
 #[cfg(test)]
 pub(crate) use pair_order::ORDER_HERE;
+pub(crate) use pair_order::{pair_code, PairCode};
 pub use pair_order::{
     pair_order, set_pair_order, PairOrder, MATH_AM_NEXT_HALF, MATH_AM_NEXT_PHASE,
 };
@@ -79,14 +81,13 @@ pub use probes::{
     probe_fp32_row_strides, probe_half_whole_srcb, probe_one_b_column, probe_skip_reload,
     probe_throttle, probe_throttle_override,
 };
+pub(crate) use reload::{PriorLoad, ReloadSemaphores};
 pub(crate) use resident_block::{BlockKernel, ResidentBlock};
 pub use src_route::{SrcFormats, SrcRoute};
 pub use staging::{
-    matmul, matmul_with, stage_matmul, stage_matmul_with, StagedMatmul, MATMUL_OUT, MATMUL_STAGE,
+    matmul, matmul_with, stage_matmul, HostProduct, StagedMatmul, MATMUL_OUT, MATMUL_STAGE,
 };
-pub(crate) use subblocked::{
-    dst_row_plan, dst_tile_blocks, reload_switch, src_set_ovrd, subblock_init,
-};
+pub(crate) use subblocked::{dst_row_plan, dst_tile_blocks, subblock_init};
 pub use subblocked::{
     dst_subblocks, probe_dst_mutation, set_dst_subblocks, subblocked_built, DstMutation,
 };
@@ -110,8 +111,8 @@ pub struct MatmulSemaphores {
 impl MatmulSemaphores {
     /// A pair of no plan's: for a block that is only sized ([`ResidentBlock::admitted`]).
     pub(crate) const UNPLANNED: Self = MatmulSemaphores {
-        ready: Semaphore::new(0).unwrap(),
-        free: Semaphore::new(1).unwrap(),
+        ready: Semaphore::ALL[0],
+        free: Semaphore::ALL[1],
     };
 
     /// Declare the pair in `req`, live in `live`: `ready` starting at zero
@@ -164,8 +165,8 @@ impl MatmulSemaphores {
 /// where its 1024 datums are packed.
 #[derive(Clone, Debug)]
 pub struct OutputTile {
-    pub pairs: Vec<(u64, u64)>,
-    pub out: u64,
+    pub pairs: Vec<(u32, u32)>,
+    pub out: u32,
 }
 
 /// The unpacker's view of a `tensix_layout::Layout::tt_metal_32x32` tile in
@@ -183,12 +184,10 @@ pub fn tile_descriptor(format: L1Format) -> TileDescriptor {
 }
 
 /// `OutDataFormat` BF16 (divergence row H).
-pub const BF16_CODE: u32 = 5;
+pub const BF16_CODE: u32 = crate::datapath::bf16_code();
 
 /// Datums in one face.
 pub const FACE_DATUMS: u32 = 256;
-/// `Dst` rows one 32x32 FP32 output tile occupies: four faces of sixteen.
-pub const TILE_DST_ROWS: u32 = 64;
 
 /// The three role programs of one 32x32 output tile, `C = sum over k of
 /// A_k @ B_k`, for the `in_fmt` tile images at `pairs[k] = (A_k, B_k)`,
@@ -202,12 +201,12 @@ pub const TILE_DST_ROWS: u32 = 64;
 /// sixteen unpack pairs per `k` through two banks each, so the roles must run
 /// concurrently (`harness::Run::concurrent` with the plan's `Layout::init`).
 pub fn tile_roles(
-    pairs: &[(u64, u64)],
+    pairs: &[(u32, u32)],
     sems: MatmulSemaphores,
     in_fmt: L1Format,
     out_fmt: u32,
     fidelity: Fidelity,
-    out: u64,
+    out: u32,
 ) -> [Vec<Instruction>; 3] {
     matmul_roles(
         &[OutputTile {
@@ -282,7 +281,7 @@ impl Fidelity {
 /// The math role clears `Dst` for each output tile only once the pack role has
 /// finished reading the last one (`sems.free`), and the pack role packs each
 /// only once the math role has finished writing it (`sems.ready`). One output
-/// tile is in `Dst` at a time; double-buffering it is Phase 9.
+/// tile is in `Dst` at a time.
 ///
 /// With more than one fidelity phase, each `SrcB` half gets one `MVMUL` per
 /// phase on the same banks, each with address modifier 1, whose only effect is
@@ -457,10 +456,8 @@ pub(crate) fn kernel_programs(
         sems: MatmulSemaphores,
         allow_mop: bool,
         form: KernelForm,
-        /// Where `B`'s ring ends: the rest of the layout was planned in the arena.
-        ring_end: u64,
         /// The first output's first pair and its result.
-        first: ((u64, u64), u64),
+        first: ((u32, u32), u32),
         pack: Option<PackLayout>,
         reload: Option<k_block::Reload>,
     }
@@ -480,7 +477,6 @@ pub(crate) fn kernel_programs(
         sems,
         allow_mop,
         form,
-        ring_end: crate::l1::ring_end(),
     };
     KEPT.get_or_build(key, over, |keep, k, over| match over {
         KernelOver::Slots(outputs, pack) => {

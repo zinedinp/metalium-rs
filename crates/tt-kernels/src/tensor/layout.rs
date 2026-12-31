@@ -15,7 +15,7 @@ pub enum Layout {
     #[default]
     Interleaved,
     /// A weight laid by column (`docs/guide/storage-formats.md`,
-    /// [`tensix_isa::dm::record::REF_BY_COLUMN`]): column `c`'s tiles consecutive on channel `c % n`,
+    /// [`tensix_isa::dm::record::RefMarks::BY_COLUMN`]): column `c`'s tiles consecutive on channel `c % n`,
     /// from slot `(c / n) * rows` there, `n` the placement's channels: the chip's, or for a
     /// weight of fewer columns than the chip has channels, one channel a column
     /// ([`DramAlloc::alloc_laid`]). A decode product reads each of its columns in large
@@ -108,7 +108,7 @@ impl Slots {
     }
 
     /// What [`Slots::write_to`] wrote, its channels among `of`, the chip's.
-    pub(crate) fn read_from(r: &mut Reader, of: &[DramChannel]) -> Option<Slots> {
+    pub(crate) fn read_from(r: &mut Reader<'_>, of: &[DramChannel]) -> Option<Slots> {
         Some(Slots {
             channels: r.all(|r| {
                 let c = r.u64()?;
@@ -162,6 +162,7 @@ impl Slots {
         };
         for (i, (c, b)) in self.channels.iter().zip(&self.base).enumerate() {
             r.channels[i] = c.index();
+            // The offset of a region the allocator placed in a channel, whose end is below 4 GiB.
             r.base[i] = *b as u32;
         }
         // The control: the card reads by the reference's layout, so a rotated one misreads.

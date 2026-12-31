@@ -51,7 +51,7 @@ fn short_writes_land_exactly() {
         let t = tt_tests::harness::tensix_tile();
         let chans: Vec<_> = dram.channels().collect();
         let src: Vec<u8> = (0..REGION as usize).map(pattern).collect();
-        d.l1_write(&w, t, L1 as u64, &src).unwrap();
+        d.l1_write(&w, t, u64::from(L1), &src).unwrap();
         let base = 160u32 << 20;
         // (region, writes as (offset from AT, length)) -- each write's L1 source is the same offset of
         // the slot, so both ends are congruent mod 16 (mod 256, in fact).
@@ -73,7 +73,7 @@ fn short_writes_land_exactly() {
                 .iter()
                 .enumerate()
                 .flat_map(|(k, (_, writes))| {
-                    let ch = chans[k % chans.len()].index() as u32;
+                    let ch = u32::from(chans[k % chans.len()].index());
                     let region = base + (k / chans.len()) as u32 * REGION;
                     writes.iter().enumerate().map(move |(n, &(o, len))| {
                         let off = AT.wrapping_add(o);
@@ -90,10 +90,10 @@ fn short_writes_land_exactly() {
                     })
                 })
                 .collect();
-            let regions = cases.len().div_ceil(chans.len()) as u64 * REGION as u64;
+            let regions = cases.len().div_ceil(chans.len()) as u64 * u64::from(REGION);
             let poison = vec![0xA5u8; regions as usize];
             for ch in &chans {
-                d.dram_write(&w4, ch.range(base as u64, regions).unwrap(), &poison)
+                d.dram_write(&w4, ch.range(u64::from(base), regions).unwrap(), &poison)
                     .unwrap();
             }
             let mut m = DataMover::start_on(d, &w, t, &dram, Mover::NC, image).unwrap();
@@ -106,7 +106,7 @@ fn short_writes_land_exactly() {
             let mut back: Vec<Vec<u8>> = Vec::new();
             for ch in &chans {
                 let mut b = vec![0u8; regions as usize];
-                d.dram_read(&w4, ch.range(base as u64, regions).unwrap(), &mut b)
+                d.dram_read(&w4, ch.range(u64::from(base), regions).unwrap(), &mut b)
                     .unwrap();
                 back.push(b);
             }

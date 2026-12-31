@@ -260,7 +260,7 @@ fn qwen4_pipeline_generation() {
     });
     free("weights");
     let max_len = number("TT_GEN_MAX_LEN", 8448);
-    let mut shapes = Shapes::new(max_len, &list("TT_GEN_CHUNKS").unwrap_or(vec![256]));
+    let mut shapes = Shapes::new(max_len, &list("TT_GEN_CHUNKS").unwrap_or_else(|| vec![256]));
     shapes = shapes.with_prefixes(&list("TT_GEN_PREFIXES").unwrap_or_default());
     if let Some(v) = list("TT_GEN_STEPS") {
         shapes = shapes.with_steps(&v);
@@ -333,7 +333,7 @@ fn qwen4_slots_in_turn_put_back_what_one_does() {
     use tt_models::qwen4::model::Qwen4;
     use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
     let list = |key: &str, or: &str| -> Vec<usize> {
-        let v = std::env::var(key).unwrap_or(or.into());
+        let v = std::env::var(key).unwrap_or_else(|_| or.into());
         v.split(',').map(|s| s.parse().unwrap()).collect()
     };
     let layers = list("TT_QWEN4_LAYERS", "4")[0];
@@ -394,7 +394,7 @@ fn qwen4_slots_in_turn_put_back_what_one_does() {
             let before = put_back();
             let mut draws = [Draws::new(0), Draws::new(0)];
             let mut draws = draws.iter_mut();
-            let mut picks = at.map(|a| a.and(draws.next().map(|d| (&Sampler::Greedy, d))));
+            let mut picks = at.map(|a| a.zip(draws.next()).map(|(_, d)| (&Sampler::Greedy, d)));
             let next = g.step_slots(&at, &mut picks).unwrap();
             for (a, next) in at.iter_mut().zip(next) {
                 if let (Some(a), Some(&last)) = (a, next.last()) {
@@ -531,12 +531,15 @@ fn inkling_on(held: bool) {
         eprintln!("load: {:.1} s", t0.elapsed().as_secs_f64());
         burn_tt::set_capture_reuse(d, true).unwrap();
         let list = |k: &str, default: &[usize]| -> Vec<usize> {
-            std::env::var(k).map_or(default.to_vec(), |v| {
-                v.split(',')
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.parse().unwrap())
-                    .collect()
-            })
+            std::env::var(k).map_or_else(
+                |_| default.to_vec(),
+                |v| {
+                    v.split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.parse().unwrap())
+                        .collect()
+                },
+            )
         };
         let max_len: usize = std::env::var("TT_GEN_MAX_LEN").map_or(64, |v| v.parse().unwrap());
         let mut shapes = Shapes::new(max_len, &list("TT_GEN_CHUNKS", &[8]))
@@ -746,7 +749,8 @@ fn glimmer_half_layers() {
         let weights = Checkpoint::muse_glimmer_1_5(depth).unwrap();
         let config = &MUSE_GLIMMER_1_5;
         let model =
-            ShardedGlimmer::<burn_tt::Tt>::lone(config, depth, &weights, &card_storage(), &d, 2);
+            ShardedGlimmer::<burn_tt::Tt>::lone(config, depth, &weights, &card_storage(), &d, 2)
+                .unwrap();
         // With `TT_GEN_ROUNDS`, the draft too, as `silicon_bench_glimmer` gives it to few layers.
         let rounds: Vec<usize> = std::env::var("TT_GEN_ROUNDS").map_or(Vec::new(), |v| {
             v.split(',').map(|r| r.trim().parse().unwrap()).collect()
@@ -761,15 +765,18 @@ fn glimmer_half_layers() {
                     ..MUSE_GLIMMER_1_5_DFLASH
                 };
                 let weights = Checkpoint::muse_glimmer_1_5_draft().unwrap();
-                model.with_draft(&config, &weights, &card_storage())
+                model
+                    .with_draft(&config, &weights, &card_storage())
+                    .unwrap()
             }
         };
         let mut plan = Plan::for_context(
             number("TT_GEN_MAX_LEN", 1024),
             number("TT_GEN_SLOTS", 1),
-            &std::env::var("TT_GEN_CHUNKS").map_or(vec![960], |v| {
-                v.split(',').map(|c| c.parse().unwrap()).collect()
-            }),
+            &std::env::var("TT_GEN_CHUNKS").map_or_else(
+                |_| vec![960],
+                |v| v.split(',').map(|c| c.parse().unwrap()).collect(),
+            ),
         );
         plan.rounds = rounds;
         let t0 = Instant::now();
@@ -828,7 +835,8 @@ fn glimmer_load() {
         &card_storage(),
         &d,
         std::sync::Arc::new(RingLink),
-    );
+    )
+    .unwrap();
     let queued = t0.elapsed().as_secs_f64();
     let left = d.map(|d| burn_tt::gddr_free_bytes(d).unwrap());
     eprintln!(
@@ -887,7 +895,8 @@ fn glimmer_on_a_pair() {
         &card_storage(),
         &devices,
         std::sync::Arc::new(RingLink),
-    );
+    )
+    .unwrap();
     let rounds = list("TT_GEN_ROUNDS").unwrap_or_default();
     let model = match rounds.is_empty() {
         true => model,
@@ -899,14 +908,16 @@ fn glimmer_on_a_pair() {
                 ..MUSE_GLIMMER_1_5_DFLASH
             };
             let weights = Checkpoint::muse_glimmer_1_5_draft().unwrap();
-            model.with_draft(&config, &weights, &card_storage())
+            model
+                .with_draft(&config, &weights, &card_storage())
+                .unwrap()
         }
     };
     free("loaded");
     let mut plan = Plan::for_context(
         number("TT_GEN_MAX_LEN", 1024),
         number("TT_GEN_SLOTS", 1),
-        &list("TT_GEN_CHUNKS").unwrap_or(vec![960]),
+        &list("TT_GEN_CHUNKS").unwrap_or_else(|| vec![960]),
     );
     plan.rounds = rounds;
     let t0 = Instant::now();

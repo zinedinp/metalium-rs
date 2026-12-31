@@ -15,12 +15,14 @@
 //! The layers stream from the checkpoint one at a time, so it holds one layer and the two texts'
 //! hidden states and keys. Its time goes with the tokens: 30B parameters, twice, a token.
 
+#![forbid(unsafe_code)]
+
 use std::time::Instant;
 
 use burn::tensor::{DType, Int, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use safetensors::tensor::{Dtype, TensorView};
-use tt_models::glimmer::{Glimmer, MUSE_GLIMMER_1_5};
+use tt_models::glimmer::{Glimmer, Streamed, MUSE_GLIMMER_1_5};
 use tt_models::llama::Precision;
 use tt_serve::models::Model;
 use tt_serve::text::Text;
@@ -67,10 +69,14 @@ fn main() {
         println!("layer {i}, {:.0} s", begun.elapsed().as_secs_f64());
         Glimmer::<Flex>::muse_glimmer_1_5_layer(i, Precision::F32, &DEV).map(|(l, _)| l)
     };
-    let depth = MUSE_GLIMMER_1_5.layers;
+    let read = Streamed {
+        depth: MUSE_GLIMMER_1_5.layers,
+        taps: &[0],
+        rows: ROWS,
+    };
     let both = [ids, &ids[tokens - short..]];
     let runs = shell
-        .streamed_with_taps(&both, depth, &[0], ROWS, DType::F32, &DEV, layer)
+        .streamed_with_taps(&both, read, DType::F32, &DEV, layer)
         .unwrap();
 
     let logits = |x: &Tensor<Flex, 3>, rows: &[usize]| -> Vec<u8> {

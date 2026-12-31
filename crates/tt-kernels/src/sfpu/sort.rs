@@ -69,6 +69,7 @@ use std::sync::Arc;
 use tensix_isa::backend::{self, Before, ConfigWords};
 use tensix_isa::dm::{record, TILE_SLOT};
 use tensix_isa::isa::Instruction;
+use tensix_isa::l1::SLOT_DATA;
 use tensix_isa::sync::{self, Unit};
 use tt_device::Transport;
 
@@ -77,6 +78,7 @@ use crate::datapath::{
     clear_unpacker0_adcs, config_program, pack_tile_from_dst, state_id, thread_config,
     tile_unpack_config, unpack_tile_to_dst,
 };
+use crate::job::slot;
 use crate::l1::Requirements;
 use crate::memo::KeptPrograms;
 use crate::session::Session;
@@ -114,43 +116,18 @@ pub struct Spec {
 }
 
 /// Why a sort cannot run.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SortError {
+    #[error("sort of {0:?} elements (F32 and I32 only)")]
     Elem(Elem),
+    #[error("sort of an empty axis")]
     Empty,
-    TooLong {
-        n: usize,
-        max: usize,
-    },
+    #[error("axis length {n} exceeds the device sort's limit of {max}")]
+    TooLong { n: usize, max: usize },
     /// A kernel's program does not fit its slot: a bug in a bound.
-    Program {
-        kernel: Kernel,
-        words: usize,
-    },
+    #[error("the {kernel:?} sort program is {words} words, past its slot")]
+    Program { kernel: Kernel, words: usize },
 }
-
-impl std::fmt::Display for SortError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            SortError::Elem(e) => write!(f, "sort of {e:?} elements (F32 and I32 only)"),
-            SortError::Empty => write!(f, "sort of an empty axis"),
-            SortError::TooLong { n, max } => {
-                write!(
-                    f,
-                    "axis length {n} exceeds the device sort's limit of {max}"
-                )
-            }
-            SortError::Program { kernel, words } => {
-                write!(
-                    f,
-                    "the {kernel:?} sort program is {words} words, past its slot"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for SortError {}
 
 impl From<SortError> for TensorError {
     fn from(e: SortError) -> Self {
@@ -233,8 +210,8 @@ pub fn plane_dims(problems: usize, n: usize) -> [usize; 2] {
 /// Where a sort kernel's slots are in L1, and its semaphores.
 #[derive(Clone, Debug)]
 pub struct Layout {
-    pub in_at: u64,
-    pub out_at: u64,
+    pub in_at: u32,
+    pub out_at: u32,
     pub sems: super::kernel::SfpuSemaphores,
     pub init: Vec<crate::runtime::SemaphoreInit>,
 }
@@ -271,7 +248,6 @@ pub fn roles(
     math: &[Instruction],
 ) -> [Vec<Instruction>; 3] {
     let s = layout.sems;
-    let slot = |base: u64, n: usize| base + n as u64 * TILE_SLOT;
     let mut unpack = thread_config();
     unpack.extend(clear_unpacker0_adcs());
     let mut words = ConfigWords::new();
@@ -293,13 +269,13 @@ pub fn roles(
     pack.extend(sync::take(s.computed, Before::PACKER));
     for t in 0..outputs {
         pack.extend(pack_tile_from_dst(
-            slot(layout.out_at, t) + tensix_isa::dm::TILE_DATA,
+            slot(layout.out_at, t) + SLOT_DATA,
             TILE_ROWS * t as u32,
         ));
     }
     pack.extend(sync::post_after(Unit::Packer, s.free));
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     [unpack, m, pack]
 }
 
@@ -360,26 +336,29 @@ impl<T: Transport> Session<T> {
         } else {
             None
         };
-        let run = |tensor: &DramTensor, tile: usize, at: u64, write: bool| {
+        let run = |tensor: &DramTensor, tile: usize, at: u32, write: bool| {
             let r = tensor.tensor_ref().encode();
-            [
-                [
-                    if write {
-                        record::WRITE_RUN
-                    } else {
-                        record::READ_RUN
-                    },
-                    tile as u32,
-                    1,
-                    at as u32,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-                r[0],
-                r[1],
-            ]
+            let (first, count) = (tile as u32, 1);
+            let head = if write {
+                record::WriteRun {
+                    first,
+                    count,
+                    at,
+                    ct: 0,
+                }
+                .encode()
+            } else {
+                record::ReadRun {
+                    first,
+                    count,
+                    at,
+                    flags: record::ReadRunFlags::empty(),
+                    ct: 0,
+                    rt: 0,
+                }
+                .encode()
+            };
+            [head, r[0], r[1]]
         };
         keys.set_pad(Pad::Undefined);
         if let Some(i) = &indices {
@@ -398,8 +377,8 @@ impl<T: Transport> Session<T> {
                 let tile_of = |t: usize| t * ct + cb;
                 for pass in stage {
                     let (layout, programs) = &*kernels[&pass.kernel()];
-                    let slot_in = |i: usize| layout.in_at + i as u64 * TILE_SLOT;
-                    let slot_out = |i: usize| layout.out_at + i as u64 * TILE_SLOT;
+                    let slot_in = |i: usize| slot(layout.in_at, i);
+                    let slot_out = |i: usize| slot(layout.out_at, i);
                     let mut gather = Vec::new();
                     let mut scatter = Vec::new();
                     // The tiles a pass reads and writes: keys, then indices; the
@@ -436,7 +415,7 @@ impl<T: Transport> Session<T> {
                     if n > 0 {
                         // A later stage reads what an earlier one wrote to GDDR:
                         // its own unit's writes drained too, should it be the writer.
-                        gather.insert(0, [tensix_isa::dm::op::WAIT, 0, 0, 0, 0, 0, 0, 0]);
+                        gather.insert(0, crate::job::IDLE);
                     }
                     jobs.push(vec![
                         Step::List {
@@ -468,9 +447,9 @@ impl<T: Transport> Session<T> {
 pub fn reference(elem: Elem, bits: &[u32], descending: bool) -> (Vec<u32>, Vec<u32>) {
     let key = |x: u32| -> i64 {
         match elem {
-            Elem::I32 => x as i32 as i64,
+            Elem::I32 => i64::from(x as i32),
             // The orderable integer of `total_cmp`.
-            _ => (x ^ (((x as i32) >> 31) as u32 >> 1)) as i32 as i64,
+            _ => i64::from((x ^ (((x as i32) >> 31) as u32 >> 1)) as i32),
         }
     };
     let mut order: Vec<usize> = (0..bits.len()).collect();

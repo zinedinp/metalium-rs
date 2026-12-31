@@ -20,9 +20,10 @@
 //! starting ([`Turns`]). Its caller has had the cards it is about answer first, so what was queued
 //! there before it is done. On a simulator, one library in the process, one thread serves them all.
 //!
-//! **Safety.** The mesh and its engines are reached through raw pointers: a card's session and
-//! buffers by its own thread during its jobs, all of the mesh by card 0's while it holds the other
-//! cards' turns. No reference into the mesh outlives a job.
+//! **Safety.** An engine owns its session with the mesh, its buffers with the group and the group with
+//! the other engines ([`InTurns`]). A card's session and buffers are its own thread's during its
+//! jobs, and the whole group card 0's while it holds the other cards' turns. No reference into any
+//! of them outlives a job.
 
 mod card;
 mod collectives;
@@ -35,10 +36,14 @@ pub use state_traces::{GroupStateTraces, GroupStep};
 pub(crate) use trace::GroupPart;
 pub use trace::{run_groups, GroupSlot, GroupTrace};
 
-use tt_kernels::mesh::Mesh;
+#[cfg(doc)]
+use tt_kernels::mesh::InTurns;
+use tt_kernels::mesh::{Mesh, MeshError};
 
 use crate::error::TtError;
-use crate::server::{self, BufferId, EngineTrace, GenericTraceRun, InputPayload, OutputKind};
+use crate::server::{
+    self, BufferId, BufferName, EngineTrace, GenericTraceRun, InputPayload, OutputKind,
+};
 use crate::{ElementwiseMode, Fidelity, MatmulMode, SrcRoute, TtDevice};
 
 /// One replay of a [`GroupTrace`]: each card's run (its inputs written, its outputs read; `replay`
@@ -54,9 +59,15 @@ pub struct GroupRun {
 
 pub use tt_kernels::mesh::Begin;
 
-/// Tensors copied into a neighbour's existing ones ([`GroupOps::send_into`]): from card, to card,
-/// what is sent and what takes it, as the engines number them.
-pub type EngineSend = (usize, usize, Vec<BufferId>, Vec<BufferId>);
+/// Tensors copied into a neighbour's existing ones ([`GroupOps::send_into`]), as the engines number
+/// them: `sent` of card `from` into `into` of card `to`.
+#[derive(Clone, Debug)]
+pub struct EngineSend {
+    pub from: usize,
+    pub to: usize,
+    pub sent: Vec<BufferId>,
+    pub into: Vec<BufferId>,
+}
 
 /// What a job on a card of a group can ask of the group: a job of card 0's, but for
 /// [`GroupOps::card`] and [`GroupOps::devices`]. Buffers are the engines' numbers.
@@ -92,9 +103,12 @@ pub trait GroupOps {
     fn keep_plan_as(&mut self, cards: &[usize], key: u64, name: &str);
     /// Whether the last plan pass of any of `cards` made a plan (`Mesh::has_pending_plan`).
     fn has_pending_plan(&mut self, cards: &[usize]) -> bool;
-    /// The program caches of `cards` cleared of what no trace holds, and their next captures' small
-    /// ops spread over the units or not (`Session::set_spread_capture`).
-    fn repack_programs(&mut self, cards: &[usize], spread: bool) -> Result<(), TtError>;
+    /// [`crate::server::engine::CaptureOps::clear_unprotected_programs`], on `cards`.
+    fn clear_programs(&mut self, cards: &[usize]) -> Result<(), TtError>;
+    /// [`crate::server::engine::CaptureOps::clear_scattered_programs`], on `cards`: whether any of them
+    /// had refused one.
+    fn clear_scattered_programs(&mut self, cards: &[usize]) -> Result<bool, TtError>;
+    /// [`crate::server::engine::CaptureOps::set_spread_capture`], on `cards`.
     fn set_spread_capture(&mut self, cards: &[usize], on: bool);
     /// [`crate::server::engine::CaptureOps::set_scratch_sharing`], on `cards`.
     fn set_scratch_sharing(&mut self, cards: &[usize], on: bool);
@@ -231,14 +245,30 @@ impl Members {
 /// What one card replays in a slot ([`GroupOps::run_slot`]): its engine's trace number, the
 /// inputs the host writes, and the outputs it reads.
 #[derive(Clone, Debug)]
-pub struct SlotJob {
+pub struct SlotJob<B = BufferId> {
     pub trace: EngineTrace,
-    pub inputs: Vec<(BufferId, InputPayload)>,
-    pub outputs: Vec<(BufferId, OutputKind)>,
+    pub inputs: Vec<(B, InputPayload)>,
+    pub outputs: Vec<(B, OutputKind)>,
 }
 
-pub(crate) fn mesh_err(e: tt_kernels::mesh::MeshError) -> TtError {
-    TtError::Device(format!("mesh: {e}"))
+impl SlotJob<BufferName> {
+    /// Its buffers as the engine numbers them.
+    fn numbered(self, ids: &server::Ids) -> Result<SlotJob, TtError> {
+        Ok(SlotJob {
+            trace: self.trace,
+            inputs: ids.paired(self.inputs)?,
+            outputs: ids.paired(self.outputs)?,
+        })
+    }
+}
+
+pub(crate) fn mesh_err(e: MeshError) -> TtError {
+    match e {
+        MeshError::Tensor { card, error } => {
+            crate::error::on_card(format!("mesh: card {card}: "), error)
+        }
+        other => TtError::Device(format!("mesh: {other}")),
+    }
 }
 
 /// How each card of a group computes: [`CardEngine`]'s fields.
@@ -297,4 +327,26 @@ pub fn attach_with_opener<O: crate::opener::CardOpener>(
         let mesh = Mesh::new_ring(sessions, &topology, tt_firmware_images::ETH_E1);
         serve(serves, mesh.map_err(mesh_err)?, config)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tt_kernels::tensor::TensorError;
+    use tt_kernels::trace::TraceError;
+
+    /// What a capture of the group is taken again for is told apart when a card refuses it at the
+    /// capture's end, as when one of its ops does.
+    #[test]
+    fn a_card_s_refusal_of_a_capture_keeps_its_kind() {
+        let on_card = |why| {
+            let error = TensorError::Trace(why);
+            mesh_err(MeshError::Tensor { card: 1, error })
+        };
+        let scattered = on_card(TraceError::ProgramsScattered("no run".into()));
+        assert!(matches!(scattered, TtError::ProgramsScattered { .. }));
+        assert_eq!(scattered.to_string(), "mesh: card 1: no run");
+        let crowded = on_card(TraceError::ProgramsCrowded("full".into()));
+        assert!(matches!(crowded, TtError::ProgramsCrowded { .. }));
+    }
 }

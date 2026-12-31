@@ -3,12 +3,11 @@
 
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
-use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex};
 
 use tt_device::Transport as Bus;
 use tt_kernels::codec::{Reader, Writer};
-use tt_kernels::mesh::{Mesh, MeshTrace, Move};
+use tt_kernels::mesh::{InTurns, Mesh, MeshTrace, Move};
 use tt_kernels::session::Session;
 
 use super::{
@@ -44,16 +43,25 @@ struct TurnState {
 impl Turns {
     /// The state once `free` holds of it, then changed by `take`.
     fn wait(&self, free: impl Fn(&TurnState) -> bool, take: impl FnOnce(&mut TurnState)) {
-        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while !free(&s) {
-            s = self.changed.wait(s).unwrap_or_else(|p| p.into_inner());
+            s = self
+                .changed
+                .wait(s)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         take(&mut s);
     }
 
     /// Change the state and wake who waits on it.
     fn set(&self, f: impl FnOnce(&mut TurnState)) {
-        f(&mut self.state.lock().unwrap_or_else(|p| p.into_inner()));
+        f(&mut self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner));
         self.changed.notify_all();
     }
 
@@ -80,10 +88,10 @@ impl Drop for Turn<'_> {
     }
 }
 
-/// The mesh and its engines' buffers.
+/// The mesh and its engines' buffers, which drop before it.
 struct Group<T: Bus> {
-    mesh: Mesh<T>,
     buffers: CardBuffers,
+    mesh: Mesh<T>,
     traces: HashMap<EngineTrace, MeshTrace>,
     last: EngineTrace,
 }
@@ -105,44 +113,27 @@ impl<T: Bus> Drop for All<'_, T> {
     }
 }
 
-/// The engines' buffers, by card. A borrow of these is a borrow of the cards' buffers: whoever
-/// holds the group holds every card ([`MeshCard::all`]), so what reads them needs `&self`, and what
-/// changes them `&mut self`.
+/// The engines' buffers, by card, shared with them: whoever holds the group holds every card
+/// ([`MeshCard::all`]).
 #[derive(Default)]
-struct CardBuffers(Vec<NonNull<DramBuffers>>);
+struct CardBuffers(Vec<InTurns<DramBuffers>>);
 
 impl CardBuffers {
-    /// # Safety
-    ///
-    /// Each of `cards` points to another engine's buffers, which stay where they are until this was
-    /// last borrowed, and which nothing else reaches while this, or what it gave, is borrowed.
-    unsafe fn new(cards: Vec<NonNull<DramBuffers>>) -> Self {
-        Self(cards)
-    }
-
     /// Card `c`'s.
-    pub(super) fn card(&self, c: usize) -> Result<&DramBuffers, TtError> {
-        let of = self.0.get(c);
-        // SAFETY: valid and not changed elsewhere (`new`), and what changes them here takes
-        // `&mut self`.
-        let of = of.map(|of| unsafe { of.as_ref() });
-        of.ok_or_else(|| no_card(c))
+    fn card(&self, c: usize) -> Result<&DramBuffers, TtError> {
+        self.0.get(c).map(|b| &**b).ok_or_else(|| no_card(c))
     }
 
     /// Card `c`'s, to change.
     fn card_mut(&mut self, c: usize) -> Result<&mut DramBuffers, TtError> {
-        let of = self.0.get_mut(c);
-        // SAFETY: valid and reached by nothing else (`new`), and `&mut self` is the only borrow
-        // here.
-        let of = of.map(|of| unsafe { of.as_mut() });
+        let of = self.0.get_mut(c).map(|b| &mut **b);
         of.ok_or_else(|| no_card(c))
     }
 
     /// Every card's at once, for the threads of `Mesh::each_card`: each locks its own card's.
     fn split(&mut self) -> SplitBuffers<'_> {
-        // SAFETY: as `card_mut`, and no two point to the same engine's (`new`).
-        let cards = self.0.iter_mut().map(|of| unsafe { of.as_mut() });
-        SplitBuffers(cards.map(Mutex::new).collect())
+        let cards = self.0.iter_mut().map(|b| Mutex::new(&mut **b));
+        SplitBuffers(cards.collect())
     }
 }
 
@@ -158,7 +149,7 @@ impl SplitBuffers<'_> {
         f: impl FnOnce(&mut DramBuffers) -> Result<R, TtError>,
     ) -> Result<R, TtError> {
         let of = self.0.get(c).ok_or_else(|| no_card(c))?;
-        let mut of = of.lock().unwrap_or_else(|p| p.into_inner());
+        let mut of = of.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         f(&mut of)
     }
 }
@@ -169,18 +160,14 @@ fn no_card(c: usize) -> TtError {
 
 /// One card of a group: what a [`CardEngine`] holds as its session.
 pub struct MeshCard<T: Bus> {
-    group: *mut Group<T>,
-    /// This card's session, in the group's mesh.
-    session: *mut Session<T>,
+    /// The group: every card's, borrowed by card 0's jobs with all cards held ([`MeshCard::all`]).
+    group: InTurns<Group<T>>,
+    /// This card's session, shared with the group's mesh.
+    session: InTurns<Session<T>>,
     turns: Arc<Turns>,
     card: usize,
     devices: Arc<[TtDevice]>,
 }
-
-// SAFETY: the pointers are followed only during a job of this card's, on whichever thread runs
-// them: `session` with the card's turn held or on card 0's thread, `group` with every card held
-// (`MeshCard::all`). What they point to is `Send` and outlives the engines (`serve`).
-unsafe impl<T: Bus + Send> Send for MeshCard<T> {}
 
 impl<T: Bus> MeshCard<T> {
     /// The group, once the other cards' jobs have ended and until this is dropped. Card 0's to
@@ -189,9 +176,7 @@ impl<T: Bus> MeshCard<T> {
         assert_eq!(self.card, 0, "what several cards do is a job of card 0's");
         let turn = self.turns.all();
         All {
-            // SAFETY: the group outlives its engines (`serve`); the other cards' threads run no
-            // job while `turn` is held, and this one runs this job, so no other reference is live.
-            group: unsafe { &mut *self.group },
+            group: &mut self.group,
             turn,
         }
     }
@@ -200,16 +185,13 @@ impl<T: Bus> MeshCard<T> {
 impl<T: Bus> Deref for MeshCard<T> {
     type Target = Session<T>;
     fn deref(&self) -> &Session<T> {
-        // SAFETY: as the `Send` above: this card's jobs alone reach its session, or all the
-        // cards' while none has one.
-        unsafe { &*self.session }
+        &self.session
     }
 }
 
 impl<T: Bus> DerefMut for MeshCard<T> {
     fn deref_mut(&mut self) -> &mut Session<T> {
-        // SAFETY: as `deref`.
-        unsafe { &mut *self.session }
+        &mut self.session
     }
 }
 
@@ -218,7 +200,11 @@ impl<T: Bus + Send> SessionSlot for MeshCard<T> {
         Some(self)
     }
     fn usable(&mut self) -> Result<(), TtError> {
-        let state = self.turns.state.lock().unwrap_or_else(|p| p.into_inner());
+        let state = self
+            .turns
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.stopped.clone().map_or(Ok(()), Err)
     }
 }
@@ -285,19 +271,19 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         let all = self.all();
         let group = &mut *all.group;
         let mut held = Vec::with_capacity(sends.len());
-        for (from, to, sent, into) in &sends {
-            let (src, dst) = (group.buffers.card(*from)?, group.buffers.card(*to)?);
-            let src = sent.iter().map(|&i| src.get(i));
-            let dst = into.iter().map(|&i| dst.get(i));
+        for send in &sends {
+            let (src, dst) = (group.buffers.card(send.from)?, group.buffers.card(send.to)?);
+            let src = send.sent.iter().map(|&i| src.get(i));
+            let dst = send.into.iter().map(|&i| dst.get(i));
             held.push((
                 src.collect::<Result<Vec<_>, _>>()?,
                 dst.collect::<Result<Vec<_>, _>>()?,
             ));
         }
         let each = sends.iter().zip(&held);
-        let moves = each.map(|(&(from, to, ..), (sent, into))| Move {
-            from,
-            to,
+        let moves = each.map(|(send, (sent, into))| Move {
+            from: send.from,
+            to: send.to,
             sent,
             into,
         });
@@ -338,16 +324,21 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         self.all().group.mesh.has_pending_plan(cards)
     }
 
-    fn repack_programs(&mut self, cards: &[usize], spread: bool) -> Result<(), TtError> {
+    fn clear_programs(&mut self, cards: &[usize]) -> Result<(), TtError> {
         let all = self.all();
         for &c in cards {
-            let session = all.group.mesh.card(c);
-            session.set_spread_capture(spread);
-            session
-                .clear_unprotected_programs()
-                .map_err(TtError::from)?;
+            all.group.mesh.card(c).clear_unprotected_programs()?;
         }
         Ok(())
+    }
+
+    fn clear_scattered_programs(&mut self, cards: &[usize]) -> Result<bool, TtError> {
+        let all = self.all();
+        let mut any = false;
+        for &c in cards {
+            any |= all.group.mesh.card(c).clear_scattered_programs()?;
+        }
+        Ok(any)
     }
 
     fn set_scratch_sharing(&mut self, cards: &[usize], on: bool) {
@@ -447,7 +438,7 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         group.mesh.sync().map_err(mesh_err)?;
         let mut w = Writer::default();
         w.text(&group.mesh.joined());
-        w.u64(group.last.0);
+        group.last.write_to(&mut w);
         for &c in cards {
             let b = group.buffers.card(c)?;
             w.bytes(&b.snapshot_state(group.mesh.card(c))?);
@@ -476,7 +467,7 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         let mut w = Writer::default();
         w.len(numbers.len());
         for n in &numbers {
-            w.u64(n.0);
+            n.write_to(&mut w);
             let written = group.mesh.write_trace(&group.traces[n], &mut w);
             written.map_err(mesh_err)?;
         }
@@ -522,7 +513,7 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         let mut r = Reader(traces);
         let mut read = Vec::new();
         for _ in 0..r.size().ok_or_else(whole)? {
-            let n = EngineTrace(r.u64().ok_or_else(whole)?);
+            let n = EngineTrace::read_from(&mut r).ok_or_else(whole)?;
             let t = group.mesh.read_trace(&mut r).map_err(mesh_err)?;
             read.push((n, t.ok_or_else(whole)?));
         }
@@ -539,7 +530,10 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
             let Some(i) = on.iter().position(|&of| of == c) else {
                 return Ok(());
             };
-            let read = ready[i].lock().unwrap_or_else(|p| p.into_inner()).take();
+            let read = ready[i]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
             let read = read.expect("read above, taken once");
             buffers.with(c, |b| b.put_read(s, read, contents[i]))
         });
@@ -564,7 +558,7 @@ fn group_start<'a>(
             "a snapshot of cards joined by other links".into(),
         ));
     }
-    let last = r.u64().map(EngineTrace);
+    let last = EngineTrace::read_from(&mut r);
     let parts: Option<Vec<_>> = (0..cards).map(|_| r.bytes()).collect();
     let whole = last.zip(parts);
     whole.ok_or_else(|| TtError::Device("a group's start that is not whole".into()))
@@ -585,42 +579,41 @@ pub fn serve<T: Bus + Send>(
         )));
     }
     let devices: Arc<[TtDevice]> = serves.iter().map(Serve::device).collect();
-    let mut group = Box::new(Group {
-        mesh,
+    let mut group = InTurns::new(Group {
         buffers: CardBuffers::default(),
+        mesh,
         traces: HashMap::new(),
         last: EngineTrace::default(),
     });
     let simulated = group.mesh.card(0).device().transport().is_simulated();
-    let cards = 0..group.mesh.len();
-    let sessions = cards.map(|c| group.mesh.card(c) as *mut Session<T>);
-    let sessions: Vec<_> = sessions.collect();
     let turns = Arc::new(Turns::default());
-    let at: *mut Group<T> = &mut *group;
-    let mut engines = Vec::with_capacity(sessions.len());
-    for (card, session) in sessions.into_iter().enumerate() {
-        engines.push(
-            CardEngine::new(
-                MeshCard {
-                    group: at,
-                    session,
-                    turns: turns.clone(),
-                    card,
-                    devices: devices.clone(),
-                },
-                config.route,
-                config.fidelity,
-                config.budget,
-                config.matmul,
-            )
-            .with_elementwise_mode(config.elementwise),
+    let mut engines = Vec::with_capacity(group.mesh.len());
+    for card in 0..group.mesh.len() {
+        // SAFETY: an engine borrows its session and its buffers during its own jobs, and the group,
+        // whose mesh and buffers borrow every card's, only for a job of card 0's with every card
+        // held (`MeshCard::all`). The turns, a lock's, keep the two apart and in order; on a
+        // simulator one thread runs every job. Here, before the first job and after the last, each
+        // borrow ends before the next begins.
+        let (group, session) = unsafe { (group.share(), group.mesh.share_card(card)) };
+        let slot = MeshCard {
+            group,
+            session,
+            turns: turns.clone(),
+            card,
+            devices: devices.clone(),
+        };
+        let engine = CardEngine::new(
+            slot,
+            config.route,
+            config.fidelity,
+            config.budget,
+            config.matmul,
         );
+        engines.push(engine.with_elementwise_mode(config.elementwise));
     }
-    let buffers = engines.iter_mut().map(|e| NonNull::from(&mut e.buffers));
-    // SAFETY: an engine each, in a `Vec` that no longer grows and outlives the group's last job
-    // (both are dropped below); a borrow of the group is a job's that holds every card
-    // (`MeshCard::all`), so no engine reaches its own meanwhile.
-    group.buffers = unsafe { CardBuffers::new(buffers.collect()) };
+    // SAFETY: as the sessions'.
+    let buffers = engines.iter().map(|e| unsafe { e.buffers.share() });
+    group.buffers = CardBuffers(buffers.collect());
     // `TT_PROFILE=<dir>`: the profile mode on every card, as on a card on its own.
     let profile = crate::config::ProfileTo::mode_from_env()?;
     if profile.is_some() {
@@ -645,7 +638,7 @@ pub fn serve<T: Bus + Send>(
                             let turn = turns.alone();
                             e.claim_thread();
                             turn
-                        })
+                        });
                     })
                     .map_err(|e| {
                         TtError::Device(format!("could not start {device}'s thread: {e}"))
@@ -712,10 +705,8 @@ mod tests {
     /// is refused by name.
     #[test]
     fn split_buffers_are_each_cards_own() {
-        let mut engines = [DramBuffers::default(), DramBuffers::default()];
-        let at = engines.iter_mut().map(NonNull::from).collect();
-        // SAFETY: two places, which outlive `cards` and are read again only after it.
-        let mut cards = unsafe { CardBuffers::new(at) };
+        let own = || InTurns::new(DramBuffers::default());
+        let mut cards = CardBuffers(vec![own(), own()]);
         let modes = [Fidelity::HiFi2, Fidelity::HiFi4].map(|fidelity| ElementwiseMode::Matrix {
             precision: tt_kernels::matrix_eltwise::SrcPrecision::Tf32,
             fidelity,
@@ -753,6 +744,120 @@ mod tests {
             assert!(r.is_err());
             drop(turns.alone());
             drop(turns.all());
+        }
+    }
+    /// The cells, the turns and the buffers of a group, made and lent to threads in [`serve`]'s
+    /// order, with numbers in place of the sessions. Under Miri this checks every borrow of them.
+    mod in_turns {
+        use super::*;
+
+        /// [`Group`], its mesh's sessions stood in for.
+        struct Cards {
+            buffers: CardBuffers,
+            sessions: Vec<InTurns<u32>>,
+        }
+
+        /// [`CardEngine`] on a [`MeshCard`].
+        struct OneCard {
+            buffers: InTurns<DramBuffers>,
+            session: InTurns<u32>,
+            group: InTurns<Cards>,
+            turns: Arc<Turns>,
+        }
+
+        impl OneCard {
+            /// An op of this card's: its session and its buffers borrowed at once.
+            fn op(&mut self) {
+                let (buffers, session) = (&mut *self.buffers, &mut *self.session);
+                *buffers = std::mem::take(buffers).with_elementwise_mode(MATRIX);
+                *session += 1;
+            }
+
+            /// A job of all the cards, which borrows them each way that [`GroupOps`] does.
+            fn all(&mut self) {
+                let _turn = self.turns.all();
+                let group = &mut *self.group;
+                for (c, session) in group.sessions.iter_mut().enumerate() {
+                    let of = group.buffers.card(c).unwrap();
+                    **session += u32::from(of.elementwise_mode() == MATRIX);
+                }
+                let split = group.buffers.split();
+                let sessions: Vec<&mut u32> = group.sessions.iter_mut().map(|s| &mut **s).collect();
+                std::thread::scope(|scope| {
+                    for (c, session) in sessions.into_iter().enumerate() {
+                        let split = &split;
+                        scope.spawn(move || {
+                            *session += 1;
+                            let changed = split.with(c, |b| {
+                                *b = std::mem::take(b).with_elementwise_mode(MATRIX);
+                                Ok(())
+                            });
+                            changed.unwrap();
+                        });
+                    }
+                });
+                let own = group.buffers.card_mut(0).unwrap();
+                *own = std::mem::take(own).with_elementwise_mode(MATRIX);
+            }
+        }
+
+        const MATRIX: ElementwiseMode = ElementwiseMode::Matrix {
+            precision: tt_kernels::matrix_eltwise::SrcPrecision::Tf32,
+            fidelity: Fidelity::HiFi4,
+        };
+
+        #[test]
+        fn engines_and_their_group_reach_the_cards() {
+            const CARDS: usize = 3;
+            let jobs = if cfg!(miri) { 5 } else { 100 };
+            let mut group = InTurns::new(Cards {
+                buffers: CardBuffers::default(),
+                sessions: (0..CARDS).map(|_| InTurns::new(0)).collect(),
+            });
+            *group.sessions[0] += 1;
+            let turns = Arc::new(Turns::default());
+            let mut engines = Vec::new();
+            for c in 0..CARDS {
+                // SAFETY: a card's thread borrows its own in its turn, card 0's the group with all
+                // of them held, and this thread each in turn before they start and after they end.
+                let (group, session) = unsafe { (group.share(), group.sessions[c].share()) };
+                engines.push(OneCard {
+                    buffers: InTurns::new(DramBuffers::default()),
+                    session,
+                    group,
+                    turns: turns.clone(),
+                });
+            }
+            // SAFETY: as above.
+            let buffers = engines.iter().map(|e| unsafe { e.buffers.share() });
+            group.buffers = CardBuffers(buffers.collect());
+            for e in &mut engines {
+                e.op();
+            }
+            std::thread::scope(|scope| {
+                let mut lent = engines.iter_mut();
+                let first = lent.next().unwrap();
+                for e in lent {
+                    let turns = &turns;
+                    scope.spawn(move || {
+                        for _ in 0..jobs {
+                            let _turn = turns.alone();
+                            e.op();
+                        }
+                    });
+                }
+                for _ in 0..jobs {
+                    first.op();
+                    first.all();
+                    first.op();
+                }
+            });
+            for e in &mut engines {
+                e.op();
+            }
+            drop(engines);
+            let ran: Vec<u32> = group.sessions.iter().map(|s| **s).collect();
+            assert_eq!(ran, [3 + 4 * jobs, 2 + 3 * jobs, 2 + 3 * jobs]);
         }
     }
 }

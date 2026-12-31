@@ -3,6 +3,7 @@
 use tensix_isa::dm::TILE_SLOT;
 use tensix_isa::isa::Instruction;
 
+use crate::job::slot;
 use crate::l1::{PlanError, Requirements};
 
 use super::super::kernel::{A_ROW, OUT_ROW};
@@ -23,7 +24,7 @@ pub const ROW_CHUNK: usize = 16;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChunkLayout {
     pub layout: Layout,
-    pub prior_at: u64,
+    pub prior_at: u32,
 }
 
 pub fn plan_chunk_layout(outputs: usize) -> Result<ChunkLayout, PlanError> {
@@ -83,23 +84,39 @@ pub fn chunk_roles(
     let fin = finish(ReduceOp::Sum, Axis::Rows);
     let l = &c.layout;
     roles_at(l, &inputs, &fin, |k, n| match (prior, n) {
-        (true, 0) => c.prior_at + k as u64 * TILE_SLOT,
-        (true, n) => l.in_at + (k * ROW_CHUNK + n - 1) as u64 * TILE_SLOT,
-        (false, n) => l.in_at + (k * ROW_CHUNK + n) as u64 * TILE_SLOT,
+        (true, 0) => slot(c.prior_at, k),
+        (true, n) => slot(l.in_at, k * ROW_CHUNK + n - 1),
+        (false, n) => slot(l.in_at, k * ROW_CHUNK + n),
     })
 }
 
+/// What one chunk of a chunked reduction does ([`continuation_roles`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Chunk {
+    pub op: ReduceOp,
+    pub axis: Axis,
+    /// It reloads the partial before it.
+    pub prior: bool,
+    pub tiles: usize,
+    /// Rows (or columns) of the last tile.
+    pub valid: u32,
+    /// It folds.
+    pub last: bool,
+}
+
 /// Continuation of a bounded reduction, preserving the unfolded accumulator.
-#[allow(clippy::too_many_arguments)]
 pub fn continuation_roles(
     c: &ChunkLayout,
-    op: ReduceOp,
-    axis: Axis,
-    prior: bool,
-    tiles: usize,
-    valid: u32,
-    last: bool,
+    chunk: Chunk,
 ) -> ([Vec<Instruction>; 3], [Vec<crate::code::Loop>; 3]) {
+    let Chunk {
+        op,
+        axis,
+        prior,
+        tiles,
+        valid,
+        last,
+    } = chunk;
     let mut inputs = Vec::new();
     if prior {
         let mut p = Program::new();
@@ -119,8 +136,8 @@ pub fn continuation_roles(
     }
     let fin = if last { finish(op, axis) } else { Vec::new() };
     roles_code_at(&c.layout, &inputs, &fin, |k, n| match (prior, n) {
-        (true, 0) => c.prior_at + k as u64 * TILE_SLOT,
-        (true, n) => c.layout.in_at + (k * ROW_CHUNK + n - 1) as u64 * TILE_SLOT,
-        (false, n) => c.layout.in_at + (k * ROW_CHUNK + n) as u64 * TILE_SLOT,
+        (true, 0) => slot(c.prior_at, k),
+        (true, n) => slot(c.layout.in_at, k * ROW_CHUNK + n - 1),
+        (false, n) => slot(c.layout.in_at, k * ROW_CHUNK + n),
     })
 }

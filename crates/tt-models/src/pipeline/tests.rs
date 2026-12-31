@@ -9,8 +9,8 @@ const QWEN4: &[usize] = &[0, 1];
 /// Inkling 2 Mini, whose middle layers run three times (`docs/guide/multi-card.md`).
 const LOOPED: &[usize] = &[0, 0, 1, 0, 1, 0, 1, 1];
 
-fn visit(chunk: usize, stage: usize) -> Option<Visit> {
-    Some(Visit { chunk, stage })
+fn visit(chunk: usize, stage: usize) -> Visit {
+    Visit { chunk, stage }
 }
 
 #[test]
@@ -19,10 +19,10 @@ fn two_stages_overlap_by_one_chunk() {
     assert_eq!(
         s.slots,
         [
-            vec![visit(0, 0), None],
-            vec![visit(1, 0), visit(0, 1)],
-            vec![visit(2, 0), visit(1, 1)],
-            vec![None, visit(2, 1)],
+            vec![Some(visit(0, 0)), None],
+            vec![Some(visit(1, 0)), Some(visit(0, 1))],
+            vec![Some(visit(2, 0)), Some(visit(1, 1))],
+            vec![None, Some(visit(2, 1))],
         ]
     );
     assert_eq!(Schedule::new(QWEN4, 16).slots.len(), 17);
@@ -45,7 +45,7 @@ fn four_stages_overlap_by_three_chunks() {
     for (k, slot) in s.slots.iter().enumerate() {
         for (stage, v) in slot.iter().enumerate() {
             let chunk = k.checked_sub(stage).filter(|&c| c < 5);
-            assert_eq!(*v, chunk.and_then(|c| visit(c, stage)), "slot {k}");
+            assert_eq!(*v, chunk.map(|c| visit(c, stage)), "slot {k}");
         }
     }
     assert_eq!(Schedule::new(&[0], 5).slots.len(), 5);
@@ -142,7 +142,7 @@ fn a_visit_moved_by_one_slot_is_refused() {
     // Chunk 0's second stage held back while chunk 1's first overwrites its input.
     assert_eq!(
         faults(&|s| {
-            s.slots.insert(2, vec![None, visit(0, 1)]);
+            s.slots.insert(2, vec![None, Some(visit(0, 1))]);
             s.slots[1][1] = None;
         }),
         Err(Fault::InputOverwritten(Visit { chunk: 0, stage: 1 }))
@@ -150,10 +150,10 @@ fn a_visit_moved_by_one_slot_is_refused() {
     // The second stage of chunks 0 and 1 in the wrong order.
     assert_eq!(
         faults(&|s| {
-            s.slots[2][1] = visit(1, 1);
+            s.slots[2][1] = Some(visit(1, 1));
             s.slots[1][1] = None;
-            s.slots[3][1] = visit(0, 1);
-            s.slots.push(vec![None, visit(2, 1)]);
+            s.slots[3][1] = Some(visit(0, 1));
+            s.slots.push(vec![None, Some(visit(2, 1))]);
         }),
         Err(Fault::InputOverwritten(Visit { chunk: 0, stage: 1 }))
     );
@@ -193,7 +193,7 @@ mod parallel_build {
     struct MockEngine {
         next_buf: BufferId,
         bufs: HashMap<BufferId, (Vec<u32>, usize, usize)>,
-        next_trace: u64,
+        next_trace: EngineTrace,
         cleared: bool,
         reuse: bool,
         clear_mode: ClearMode,
@@ -203,7 +203,7 @@ mod parallel_build {
 
     impl MockEngine {
         fn insert(&mut self, bits: Vec<u32>, r: usize, c: usize) -> BufferId {
-            self.next_buf += 1;
+            self.next_buf = self.next_buf.next();
             self.bufs.insert(self.next_buf, (bits, r, c));
             self.next_buf
         }
@@ -256,7 +256,7 @@ mod parallel_build {
     impl EltwiseOps for MockEngine {
         fn eltwise(
             &mut self,
-            _: u32,
+            _: burn_tt::SfpuOp,
             _: f32,
             a: BufferId,
             _: Option<BufferId>,
@@ -277,8 +277,8 @@ mod parallel_build {
         }
         fn end_trace(&mut self) -> Result<EngineTrace, TtError> {
             self.cleared = false;
-            self.next_trace += 1;
-            Ok(EngineTrace(self.next_trace))
+            self.next_trace = self.next_trace.next();
+            Ok(self.next_trace)
         }
         fn clear_unprotected_programs(&mut self) -> Result<(), TtError> {
             match self.clear_mode {
@@ -324,9 +324,9 @@ mod parallel_build {
         let log = Arc::clone(&events);
         let guard = attach(device, move |serve| {
             serve.serve(&mut MockEngine {
-                next_buf: 0,
+                next_buf: BufferId::NONE,
                 bufs: HashMap::new(),
-                next_trace: 0,
+                next_trace: EngineTrace::NONE,
                 cleared: false,
                 reuse: false,
                 clear_mode,

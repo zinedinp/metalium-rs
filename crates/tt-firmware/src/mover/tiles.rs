@@ -3,8 +3,8 @@
 
 use super::{rd, wr};
 use crate::M;
-use tt_firmware::publish;
 use tensix_isa::dm;
+use tt_firmware::publish;
 
 /// Transpose the tile in the scratch slot into the slot at `dst`: header
 /// copied, datum `(r, c)` from `(c, r)`, both in face order -- face `(fr, fc)`

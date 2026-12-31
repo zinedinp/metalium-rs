@@ -263,7 +263,7 @@ fn scattering_in_place_writes_only_the_named_rows() {
 }
 
 /// One batch of indices (32 or fewer, a decode step's row a head) split between units
-/// (`record::scatter_rows_range`), in place: each named row is written once, from its last index,
+/// (`record::ScatterRowsWord::with_range`), in place: each named row is written once, from its last index,
 /// whichever unit's range holds it, and no other row changes. Repeats inside and across the
 /// ranges; 32, 9 and 3 indices; two and three tile columns; row and column indices; and 33
 /// indices (two batches, not split) beside them. Watched failing with each range deduplicated
@@ -729,7 +729,7 @@ fn a_ragged_scatter_feeds_reductions_and_matmuls_exactly() {
         )
         .add_scalar(0);
         let out = data.scatter_nd(ids, v, IndexingUpdateOp::Assign);
-        let mut host = table.clone();
+        let mut host = table;
         for (i, &r) in idx.iter().enumerate() {
             host[r as usize * cols..(r as usize + 1) * cols]
                 .copy_from_slice(&values[i * cols..(i + 1) * cols]);
@@ -776,8 +776,7 @@ fn an_index_outside_the_table_is_an_error_through_burn() {
             )
             .add_scalar(0);
             let err = data
-                .clone()
-                .scatter_nd(ids, v.clone(), IndexingUpdateOp::Assign)
+                .scatter_nd(ids, v, IndexingUpdateOp::Assign)
                 .try_into_data()
                 .expect_err("a write to a row outside the table failed")
                 .to_string();

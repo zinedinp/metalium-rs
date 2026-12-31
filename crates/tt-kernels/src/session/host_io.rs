@@ -83,8 +83,8 @@ impl Src<'_> {
         // SAFETY: plain 4-byte values; x86's and RISC-V's byte order alike.
         unsafe {
             match *self {
-                Src::F32(v) => std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4),
-                Src::Bits(v) => std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4),
+                Src::F32(v) => std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4),
+                Src::Bits(v) => std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4),
             }
         }
     }
@@ -135,8 +135,8 @@ impl<T: Transport> Session<T> {
         self.upload_src(Src::F32(values), rows, cols, crate::tensor::Elem::F32)
     }
 
-    /// Upload a row-major `[rows, cols]` matrix of `elem` datums, as their
-    /// bits (`DramTensor::upload_bits`).
+    /// Upload a row-major `[rows, cols]` matrix of `elem` datums, as their bits: an `I32`'s two's
+    /// complement, a `Bool`'s `0` or `1` (anything else refused).
     pub fn upload_bits(
         &mut self,
         values: &[u32],
@@ -250,7 +250,7 @@ impl<T: Transport> Session<T> {
     /// card 1.1 ms, host 0.5). Applies to the card's DMA
     /// ([`Session::set_host_dma`]); the BAR path always tilizes on the host.
     pub fn set_tilize(&mut self, at: Tilize) {
-        self.tilize = at;
+        self.settings.tilize = at;
     }
 
     /// Every datum of every tile of `t`, padding included, row-major

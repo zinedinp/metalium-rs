@@ -2,8 +2,11 @@
 
 use super::staging::{MATMUL_OUT, MATMUL_STAGE};
 use super::{MatmulSemaphores, OutputTile};
+use crate::job::slot;
+use crate::l1::address;
 use crate::memo::PlannedMemo;
 use tensix_isa::format::TileFormat;
+use tensix_isa::l1::{SLOT_BYTES, SLOT_DATA};
 use tensix_isa::tile::L1Format;
 
 /// Bytes of one `tt_metal_32x32` tile image in `format`, header included.
@@ -19,9 +22,9 @@ pub fn tile_image_bytes(format: L1Format) -> u64 {
 #[derive(Clone, Debug)]
 pub struct Layout {
     /// `A`'s first byte.
-    pub a_at: u64,
+    pub a_at: u32,
     /// `B`'s first byte.
-    pub b_at: u64,
+    pub b_at: u32,
     /// One per output tile, row-major.
     pub outputs: Vec<OutputTile>,
     pub sems: MatmulSemaphores,
@@ -35,7 +38,7 @@ impl Layout {
     /// pair ([`Staging::SlotsHalf`], [`half`]). Two runs that share
     /// semaphores never overlap -- the second starts once the first has
     /// finished, and each leaves its semaphores as it found them.
-    pub fn shifted(&self, by: u64) -> Layout {
+    pub fn shifted(&self, by: u32) -> Layout {
         Layout {
             a_at: self.a_at + by,
             b_at: self.b_at + by,
@@ -99,7 +102,7 @@ pub fn plan_layout_packed_a(
     in_fmt: L1Format,
     staging: Staging,
     a_slots: usize,
-    b_slot: u64,
+    b_slot: u32,
 ) -> Result<Layout, crate::runtime::RunError> {
     assert!(staging != Staging::Host, "a packed A is read into slots");
     planned_slots(
@@ -109,7 +112,7 @@ pub fn plan_layout_packed_a(
         a_slots,
         staging == Staging::Slots,
         Slots {
-            a: tensix_isa::dm::TILE_SLOT,
+            a: SLOT_BYTES,
             b: b_slot,
         },
     )
@@ -170,21 +173,21 @@ pub fn plan_layout_route(
             let pairs = (0..kt)
                 .map(|kk| {
                     (
-                        MATMUL_STAGE + (i * kt + kk) as u64 * img,
-                        b_at + (kk * nt + j) as u64 * img,
+                        address(MATMUL_STAGE + (i * kt + kk) as u64 * img),
+                        address(b_at + (kk * nt + j) as u64 * img),
                     )
                 })
                 .collect();
             outputs.push(OutputTile {
                 pairs,
-                out: MATMUL_OUT + (i * nt + j) as u64 * out_stride + out_skip,
+                out: address(MATMUL_OUT + (i * nt + j) as u64 * out_stride + out_skip),
             });
         }
     }
     let (sems, init) = MatmulSemaphores::alone();
     Ok(Layout {
-        a_at: MATMUL_STAGE,
-        b_at,
+        a_at: address(MATMUL_STAGE),
+        b_at: address(b_at),
         outputs,
         sems,
         init,
@@ -216,9 +219,9 @@ pub fn matmul_requirements_top_b(tiles: [usize; 3], a_slots: usize, slots: Slots
 /// The bytes of a slot staging's rings: `a_slots` of `A`'s slots, the outputs' FP32 slots, and
 /// `B`'s `kt * nt` tiles its slot apart.
 fn slot_bytes([mt, kt, nt]: [usize; 3], a_slots: usize, slots: Slots) -> u64 {
-    a_slots as u64 * slots.a
+    a_slots as u64 * u64::from(slots.a)
         + (mt * nt) as u64 * tensix_isa::dm::TILE_SLOT
-        + (kt * nt) as u64 * slots.b
+        + (kt * nt) as u64 * u64::from(slots.b)
 }
 
 pub(crate) fn matmul_requirements_placed(
@@ -280,25 +283,11 @@ fn planned_slots(
     top_b: bool,
     slots: Slots,
 ) -> Result<Layout, crate::runtime::RunError> {
-    type Key = ([usize; 3], L1Format, Staging, usize, bool, u64, Slots);
-    // By the end `B`'s ring sits against too (`crate::l1::ring_end`).
+    type Key = ([usize; 3], L1Format, Staging, usize, bool, Slots);
     static CACHE: PlannedMemo<Key, Layout> = PlannedMemo::new("matmul layouts");
-    let key = (
-        tiles,
-        in_fmt,
-        staging,
-        a_slots,
-        top_b,
-        crate::l1::ring_end(),
-        slots,
-    );
+    let key = (tiles, in_fmt, staging, a_slots, top_b, slots);
     let arena = match staging {
         Staging::SlotsHalf => half_arena(),
-        // `B` against the ring's end, `A` and the outputs at the arena's start.
-        _ if top_b => tensix_isa::l1::Region {
-            end: crate::l1::ring_end(),
-            ..crate::l1::arena()
-        },
         _ => crate::l1::arena(),
     };
     CACHE.get_or_try_build(key, || {
@@ -341,8 +330,8 @@ fn plan_slots(
         // (`plan_uncached`) tries a shorter K-block as it does for L1.
         PlanError::TooManyPages { name, pages, max } => RunError::DoesNotFit {
             what: name,
-            bytes: pages as u64 * TILE_SLOT,
-            limit: max as u64 * TILE_SLOT,
+            bytes: u64::from(pages) * TILE_SLOT,
+            limit: u64::from(max) * TILE_SLOT,
         },
         e => panic!("the matmul's own requirements are invalid: {e}"),
     })?;
@@ -360,7 +349,6 @@ pub(crate) fn slots_layout(
     slots: Slots,
     l1: &crate::l1::Placed,
 ) -> Layout {
-    use tensix_isa::dm::{TILE_DATA, TILE_SLOT};
     let (a_at, b_at, out_at) = (
         l1.addr("matmul A"),
         l1.addr("matmul B"),
@@ -372,14 +360,14 @@ pub(crate) fn slots_layout(
             let pairs = (0..kt)
                 .map(|kk| {
                     (
-                        a_at + (i * kt + kk) as u64 * slots.a,
-                        b_at + (kk * nt + j) as u64 * slots.b,
+                        a_at + (i * kt + kk) as u32 * slots.a,
+                        b_at + (kk * nt + j) as u32 * slots.b,
                     )
                 })
                 .collect();
             outputs.push(OutputTile {
                 pairs,
-                out: out_at + (i * nt + j) as u64 * TILE_SLOT + TILE_DATA,
+                out: slot(out_at, i * nt + j) + SLOT_DATA,
             });
         }
     }
@@ -397,14 +385,14 @@ pub(crate) fn slots_layout(
 /// tiles. The outputs are FP32 slots ([`tensix_isa::dm::TILE_SLOT`]) whatever the operands.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Slots {
-    pub a: u64,
-    pub b: u64,
+    pub a: u32,
+    pub b: u32,
 }
 
 impl Slots {
     /// Two FP32 operands.
     pub const FP32: Slots = Slots {
-        a: tensix_isa::dm::TILE_SLOT,
-        b: tensix_isa::dm::TILE_SLOT,
+        a: SLOT_BYTES,
+        b: SLOT_BYTES,
     };
 }

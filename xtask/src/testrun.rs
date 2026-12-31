@@ -9,13 +9,12 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::cmd;
 use crate::json::{self, Reading};
+use crate::util::in_parallel;
 
 pub mod pool;
 
@@ -140,27 +139,8 @@ pub fn list(exe: &Path, include_ignored: bool) -> Result<Vec<String>, String> {
 /// [`list`] for every binary, several at a time (each is two process starts, and a
 /// selection is a few hundred binaries); the result is in `bins`' order.
 pub fn list_all(bins: &[Built], include_ignored: bool) -> Result<Vec<Vec<String>>, String> {
-    let next = AtomicUsize::new(0);
-    type Listed = Option<Result<Vec<String>, String>>;
-    let lists: Mutex<Vec<Listed>> = Mutex::new(bins.iter().map(|_| None).collect());
-    let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
-    std::thread::scope(|scope| {
-        for _ in 0..jobs.min(bins.len()) {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::SeqCst);
-                let Some(b) = bins.get(i) else {
-                    return;
-                };
-                let l = list(&b.exe, include_ignored);
-                lists.lock().unwrap()[i] = Some(l);
-            });
-        }
-    });
-    lists
-        .into_inner()
-        .unwrap()
+    in_parallel(None, bins, |b| list(&b.exe, include_ignored))
         .into_iter()
-        .map(|l| l.expect("every binary was listed"))
         .collect()
 }
 
@@ -400,18 +380,21 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("fake-test.sh");
         let pid_file = dir.join("child.pid");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\nsleep 300 &\necho $! > {}\nsleep 300\n",
-                pid_file.display()
-            ),
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let text = dir.join("fake-test.txt");
+        let lines = format!(
+            "#!/bin/sh\nsleep 300 &\necho $! > {}\nsleep 300\n",
+            pid_file.display()
+        );
+        std::fs::write(&text, lines).unwrap();
+        // Another process makes the script. Were it open for writing in this one, a child that
+        // another test starts meanwhile would hold it open too, and it would not run: "Text file
+        // busy".
+        let made = Command::new("install")
+            .args(["-m", "755"])
+            .args([&text, &script])
+            .status()
+            .unwrap();
+        assert!(made.success());
 
         let verdict = run_one(
             &script,

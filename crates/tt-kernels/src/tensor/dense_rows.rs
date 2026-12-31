@@ -1,10 +1,13 @@
 //! Rows moved between tiles and dense slots.
 
+use crate::l1::address;
 use tensix_isa::dm::{record, TILE_DATA, TILE_SLOT};
+use tensix_isa::l1::SLOT_DATA;
 
 use super::error::{Result, TensorError};
 use super::work::{runs, staging, Job, Step, TransferBatch};
 use super::{DramTensor, Elem};
+use crate::job::{read_bytes, records, write_bytes};
 
 /// The most live rows a dense form carries ([`rows_to_dense`]):
 /// at 16 a tile's rows 0..16 of faces 0 and 1 are already half its bytes,
@@ -48,9 +51,9 @@ pub fn probe_dense_first_row(row: usize) {
 
 /// Where tile `kk`'s face `h` rows lie in a dense form of `r` rows a tile: the slot, and the byte
 /// within it (past the slot's header).
-fn dense_at(kk: usize, h: usize, r: usize) -> (usize, u64) {
+fn dense_at(kk: usize, h: usize, r: usize) -> (usize, u32) {
     let p = (kk * 2 + h) * 64 * r;
-    (p / 4096, TILE_DATA + (p % 4096) as u64)
+    (p / 4096, SLOT_DATA + (p % 4096) as u32)
 }
 
 /// The checks both directions share: `t` an FP32 `[m, n]` of one tile row, interleaved (a view of
@@ -103,7 +106,6 @@ pub fn rows_to_dense_jobs(t: &DramTensor, dense: &DramTensor, units: usize) -> R
 /// The steps that pack tiles `tiles` of `t` (at most [`DENSE_GROUP`]) into `dense`: one
 /// transfer, two reads and one write a tile ([`rows_to_dense_jobs`]).
 fn dense_pack_steps(t: &DramTensor, dense: &DramTensor, tiles: &[usize]) -> Result<Vec<Step>> {
-    use tensix_isa::dm::op;
     let (r, _) = dense_check(t, dense, "a dense form")?;
     let first = DENSE_FIRST_ROW.load(std::sync::atomic::Ordering::Relaxed);
     if first + r > 16 {
@@ -111,39 +113,22 @@ fn dense_pack_steps(t: &DramTensor, dense: &DramTensor, tiles: &[usize]) -> Resu
             "a dense form from row {first}: past a face"
         )));
     }
-    let piece = 64 * r;
+    let piece = 64 * r as u32;
     let stage = staging(
         "dense rows",
-        (16 + DENSE_GROUP * 2 * piece).div_ceil(TILE_SLOT as usize),
-    )? + TILE_DATA;
+        (16 + DENSE_GROUP * 2 * piece as usize).div_ceil(TILE_SLOT as usize),
+    )? + SLOT_DATA;
     let (mut read, mut write) = (Vec::new(), Vec::new());
     for (q, &kk) in tiles.iter().enumerate() {
         let src = t.tile(0, kk);
-        let at = stage + (q * 2 * piece) as u64;
-        for h in 0..2u64 {
-            read.push([
-                op::READ,
-                src.channel().index() as u32,
-                (kk % tensix_isa::dram::PORTS as usize) as u32,
-                (src.offset() + TILE_DATA + h * 1024 + first as u64 * 64) as u32,
-                (at + h * piece as u64) as u32,
-                piece as u32,
-                0,
-                0,
-            ]);
+        let at = stage + q as u32 * 2 * piece;
+        for h in 0..2u32 {
+            let from = SLOT_DATA + h * 1024 + first as u32 * 64;
+            read.push(read_bytes(src, from..from + piece, kk, at + h * piece));
         }
         let (s, off) = dense_at(kk, 0, r);
         let dst = dense.tile(0, s);
-        write.push([
-            op::WRITE,
-            dst.channel().index() as u32,
-            0,
-            (dst.offset() + off) as u32,
-            at as u32,
-            (2 * piece) as u32,
-            0,
-            0,
-        ]);
+        write.push(write_bytes(at, dst, off..off + 2 * piece, 0));
     }
     Ok(vec![Step::Transfer {
         what: "dense rows",
@@ -166,39 +151,36 @@ pub fn probe_dense_misdeal(on: bool) {
 /// entries and records as the movers expand them, its transfers' writes) write the tile's first
 /// datum. `None` where a tile is written by no job or by two.
 pub fn tile_writers(jobs: &[Job], t: &DramTensor) -> Option<Vec<usize>> {
-    use tensix_isa::dm::op;
+    use tensix_isa::dm::words;
     let nt = t.grid()[1];
     let at: Vec<(u32, u64)> = (0..nt)
         .map(|kk| {
             let s = t.tile(0, kk);
-            (s.channel().index() as u32, s.offset() + TILE_DATA)
+            (u32::from(s.channel().index()), s.offset() + TILE_DATA)
         })
         .collect();
     let mut writer: Vec<Option<usize>> = vec![None; nt];
     for (j, job) in jobs.iter().enumerate() {
         let mut writes: Vec<(u32, u64, u64)> = Vec::new();
         let mut note = |w: [u32; 8]| {
-            if w[0] == op::WRITE {
-                writes.push((w[1], u64::from(w[3]), u64::from(w[3]) + u64::from(w[5])));
+            if let Some(m) = words::Move::of(&w).filter(|m| m.op.writes()) {
+                let at = u64::from(m.offset);
+                writes.push((m.channel, at, at + u64::from(m.len)));
             }
         };
         for step in job {
             match step {
                 Step::List { entries, .. } => {
-                    let mut i = 0;
-                    while i < entries.len() {
-                        let n = record::len(entries[i][0]).max(1);
-                        if record::is_record(entries[i][0]) {
-                            let rec = entries.get(i..i + n)?;
-                            record::expand(rec, |w| {
+                    for r in records(entries) {
+                        if record::is_record(r[0][0]) {
+                            record::expand(r, |w| {
                                 note(w);
                                 Ok(())
                             })
                             .ok()?;
                         } else {
-                            note(entries[i]);
+                            note(r[0]);
                         }
-                        i += n;
                     }
                 }
                 Step::Transfer { batches, .. } => {
@@ -261,44 +243,27 @@ pub fn rows_from_dense_jobs(
     into: &DramTensor,
     units: usize,
 ) -> Result<Vec<Job>> {
-    use tensix_isa::dm::op;
     let (r, nt) = dense_check(into, dense, "rows from a dense form")?;
-    let skew = DENSE_SKEW.load(std::sync::atomic::Ordering::Relaxed);
-    let piece = 64 * r;
+    let skew = address(DENSE_SKEW.load(std::sync::atomic::Ordering::Relaxed));
+    let piece = 64 * r as u32;
     let stage = staging(
         "dense rows",
-        (16 + skew as usize + DENSE_GROUP * 2 * piece).div_ceil(TILE_SLOT as usize),
-    )? + TILE_DATA;
+        (16 + skew as usize + DENSE_GROUP * 2 * piece as usize).div_ceil(TILE_SLOT as usize),
+    )? + SLOT_DATA;
     Ok(runs(nt, units, DENSE_GROUP)
         .into_iter()
         .map(|run| {
             let (mut read, mut write) = (Vec::new(), Vec::new());
             for (q, kk) in run.enumerate() {
-                let at = stage + skew + (q * 2 * piece) as u64;
+                let at = stage + skew + q as u32 * 2 * piece;
                 let (s, off) = dense_at(kk, 0, r);
                 let src = dense.tile(0, s);
-                read.push([
-                    op::READ,
-                    src.channel().index() as u32,
-                    (kk % tensix_isa::dram::PORTS as usize) as u32,
-                    (src.offset() + off + skew) as u32,
-                    at as u32,
-                    (2 * piece) as u32,
-                    0,
-                    0,
-                ]);
+                let from = off + skew;
+                read.push(read_bytes(src, from..from + 2 * piece, kk, at));
                 let dst = into.tile(0, kk);
-                for h in 0..2u64 {
-                    write.push([
-                        op::WRITE,
-                        dst.channel().index() as u32,
-                        0,
-                        (dst.offset() + TILE_DATA + h * 1024) as u32,
-                        (at + h * piece as u64) as u32,
-                        piece as u32,
-                        0,
-                        0,
-                    ]);
+                for h in 0..2u32 {
+                    let to = SLOT_DATA + h * 1024;
+                    write.push(write_bytes(at + h * piece, dst, to..to + piece, 0));
                 }
             }
             vec![Step::Transfer {

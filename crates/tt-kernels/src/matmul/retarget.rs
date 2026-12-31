@@ -3,24 +3,25 @@
 
 use super::src_route::SrcFormats;
 use crate::datapath::config_program;
-use tensix_isa::backend::{self, Before, ConfigWords};
+use crate::emit;
+use tensix_isa::backend::{Before, ConfigWord, ConfigWords, Gpr};
 use tensix_isa::cfg::generated::thcon;
-use tensix_isa::isa::generated::encode;
+use tensix_isa::constant;
 use tensix_isa::isa::Instruction;
 use tensix_isa::tile::TileImage;
 
 /// GPRs the matmul's unpack role steps its tiles with: each operand's base
 /// address (in `tile_base_units`) and its stride from one pair to the next.
 /// Clear of `datapath::SCRATCH_GPR`, the only other GPR a kernel uses.
-pub(crate) const A_BASE_GPR: u32 = 24;
-pub(crate) const B_BASE_GPR: u32 = 25;
-pub(crate) const A_STRIDE_GPR: u32 = 26;
-pub(crate) const B_STRIDE_GPR: u32 = 27;
+pub(crate) const A_BASE_GPR: Gpr = Gpr::R24;
+pub(crate) const B_BASE_GPR: Gpr = Gpr::R25;
+pub(crate) const A_STRIDE_GPR: Gpr = Gpr::R26;
+pub(crate) const B_STRIDE_GPR: Gpr = Gpr::R27;
 
 /// The constant step from each tile pair to the next, in bytes, if there is
 /// one: `(da, db)`, both non-negative multiples of the tile alignment. One
 /// pair has none to need.
-pub(super) fn even_strides(pairs: &[(u64, u64)]) -> Option<(u64, u64)> {
+pub(super) fn even_strides(pairs: &[(u32, u32)]) -> Option<(u32, u32)> {
     if pairs.len() < 2 {
         return None;
     }
@@ -30,7 +31,7 @@ pub(super) fn even_strides(pairs: &[(u64, u64)]) -> Option<(u64, u64)> {
         Some((a1.checked_sub(a0)?, b1.checked_sub(b0)?))
     };
     let first = step(0)?;
-    let align = TileImage::ALIGNMENT as u64;
+    let align = TileImage::ALIGNMENT as u32;
     if first.0 % align != 0 || first.1 % align != 0 {
         return None;
     }
@@ -45,7 +46,7 @@ pub(super) const MIN_EVEN_RUN: usize = 4;
 
 /// `pairs` cut into maximal runs each evenly spaced as [`even_strides`] needs: `(first, length,
 /// (da, db))`, a run of one taking a zero step.
-pub(super) fn even_runs(pairs: &[(u64, u64)]) -> Vec<(usize, usize, (u64, u64))> {
+pub(super) fn even_runs(pairs: &[(u32, u32)]) -> Vec<(usize, usize, (u32, u32))> {
     let mut runs = Vec::new();
     let mut start = 0;
     while start < pairs.len() {
@@ -71,13 +72,13 @@ pub(super) fn even_runs(pairs: &[(u64, u64)]) -> Vec<(usize, usize, (u64, u64))>
 /// to the unpackers.
 pub(super) fn gpr_retarget(
     fmts: SrcFormats,
-    (a_tile, b_tile): (u64, u64),
-    (da, db): (u64, u64),
+    (a_tile, b_tile): (u32, u32),
+    (da, db): (u32, u32),
 ) -> Vec<Instruction> {
-    let units = |x: u64| crate::datapath::tile_base_units(x);
+    let units = |x: u32| crate::datapath::tile_base_units(x);
     let mut p = vec![
-        backend::wait_for_unpacker0(Before::CONFIG).unwrap(),
-        backend::wait_for_unpacker1(Before::CONFIG).unwrap(),
+        emit::wait_for_unpacker0(Before::CONFIG),
+        emit::wait_for_unpacker1(Before::CONFIG),
     ];
     for (gpr, v) in [
         (A_BASE_GPR, fmts.a_base(a_tile)),
@@ -85,7 +86,7 @@ pub(super) fn gpr_retarget(
         (A_STRIDE_GPR, units(da)),
         (B_STRIDE_GPR, units(db)),
     ] {
-        p.extend(backend::set_gpr(gpr, v).unwrap());
+        p.extend(emit::set_gpr(gpr, v));
     }
     p.extend(write_bases());
     p
@@ -96,14 +97,16 @@ pub(super) fn gpr_retarget(
 /// goes to `SrcB` (unpacker 1, `THCON_SEC1`); `B` to `SrcA` (`THCON_SEC0`).
 pub(crate) fn write_bases() -> [Instruction; 4] {
     [
-        backend::write_word(A_BASE_GPR, thcon::THCON_SEC1_REG3_Base_address.addr32()).unwrap(),
-        backend::write_word(B_BASE_GPR, thcon::THCON_SEC0_REG3_Base_address.addr32()).unwrap(),
+        emit::write_word(
+            A_BASE_GPR,
+            constant!(ConfigWord::of(thcon::THCON_SEC1_REG3_Base_address)),
+        ),
+        emit::write_word(
+            B_BASE_GPR,
+            constant!(ConfigWord::of(thcon::THCON_SEC0_REG3_Base_address)),
+        ),
         tensix_isa::sfpu::nop(),
-        backend::stallwait(
-            backend::block::UNPACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
+        emit::wait_for_config(Before::UNPACKER),
     ]
 }
 
@@ -112,10 +115,10 @@ pub(crate) fn write_bases() -> [Instruction; 4] {
 /// nine words every pair.
 pub(crate) fn gpr_step() -> Vec<Instruction> {
     let mut p = vec![
-        backend::wait_for_unpacker0(Before::CONFIG).unwrap(),
-        backend::wait_for_unpacker1(Before::CONFIG).unwrap(),
-        encode::adddmareg(A_BASE_GPR, A_STRIDE_GPR, A_BASE_GPR).unwrap(),
-        encode::adddmareg(B_BASE_GPR, B_STRIDE_GPR, B_BASE_GPR).unwrap(),
+        emit::wait_for_unpacker0(Before::CONFIG),
+        emit::wait_for_unpacker1(Before::CONFIG),
+        emit::add_gprs(A_BASE_GPR, A_STRIDE_GPR, A_BASE_GPR),
+        emit::add_gprs(B_BASE_GPR, B_STRIDE_GPR, B_BASE_GPR),
         // A `WRCFG` may read a GPR's old value while the sum is still being made (`ScalarUnit.md`).
         crate::datapath::gpr_settled(),
     ];
@@ -128,25 +131,18 @@ pub(crate) fn gpr_step() -> Vec<Instruction> {
 /// `REG3_Base_address` is sampled by the unpacker, so the previous unpack on
 /// each must have drained first, and the next must not start before the write
 /// has landed (`WRCFG` is not visible for two cycles, `ConfigurationUnit.md`).
-pub(super) fn retarget(fmts: SrcFormats, a_tile: u64, b_tile: u64) -> Vec<Instruction> {
+pub(super) fn retarget(fmts: SrcFormats, a_tile: u32, b_tile: u32) -> Vec<Instruction> {
     let mut p = vec![
-        backend::wait_for_unpacker0(Before::CONFIG).unwrap(),
-        backend::wait_for_unpacker1(Before::CONFIG).unwrap(),
+        emit::wait_for_unpacker0(Before::CONFIG),
+        emit::wait_for_unpacker1(Before::CONFIG),
     ];
     let mut words = ConfigWords::new();
     // `A` is in0 and goes to `SrcB`; `B` is in1 and goes to `SrcA`, as in LLK.
-    words
-        .set(thcon::THCON_SEC1_REG3_Base_address, fmts.a_base(a_tile))
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG3_Base_address, fmts.b_base(b_tile))
-        .unwrap();
+    emit::built(words.set_all(&[
+        (thcon::THCON_SEC1_REG3_Base_address, fmts.a_base(a_tile)),
+        (thcon::THCON_SEC0_REG3_Base_address, fmts.b_base(b_tile)),
+    ]));
     p.extend(config_program(&words));
-    p.push(
-        backend::stallwait(
-            backend::block::UNPACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
-    );
+    p.push(emit::wait_for_config(Before::UNPACKER));
     p
 }

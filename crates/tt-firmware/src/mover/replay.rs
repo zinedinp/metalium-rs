@@ -15,10 +15,10 @@ use super::totals::{nc_clock, nc_waited};
 use super::writes::issue_via;
 use super::{rd, wr, IS_NC, TXN};
 use crate::M;
-use tt_firmware::{noc, publish, LocalCell};
 use tensix_isa::dm::{self, op, Descriptor};
 use tensix_isa::mailbox::{offset, status};
 use tensix_isa::noc::niu::Niu;
+use tt_firmware::{noc, publish, LocalCell};
 
 pub(super) static CALL_BASE: LocalCell<u32> = LocalCell::new(0);
 static PAIR_ACTIVE: LocalCell<bool> = LocalCell::new(false);
@@ -109,7 +109,7 @@ pub(super) fn pair_shared(
     wr(peer.at(dm::OP), op::SHARED);
     wr(
         peer.at(dm::L1_ADDR),
-        (reader + reader_count as u64 * dm::ENTRY_BYTES) as u32,
+        (reader + u64::from(reader_count) * dm::ENTRY_BYTES) as u32,
     );
     wr(peer.at(dm::LEN), writer_count);
     publish();

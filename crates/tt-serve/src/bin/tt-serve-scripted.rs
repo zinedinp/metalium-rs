@@ -1,6 +1,8 @@
 //! `tt-serve` with written replies in place of a model, and no card: to try a client against the server,
 //! or the server's protocols against a client (`tt_serve::scripted`).
 
+#![forbid(unsafe_code)]
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
@@ -13,6 +15,7 @@ use tt_serve::models::Model;
 use tt_serve::record::recorded;
 use tt_serve::scripted::{Pace, Player, Rule};
 use tt_serve::service::with_file;
+use tt_serve::slots::Policy;
 use tt_serve::stop::{Phase, Stop};
 use tt_serve::text::Text;
 use tt_serve::watch::{Limits, Watch};
@@ -40,7 +43,7 @@ OPTIONS:
   --bind <addr>     the address to listen on (default 127.0.0.1:8000)
 ";
 
-fn run() -> Result<(), String> {
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (mut model, mut script, mut record) = (None, None, None);
     let (mut max_len, mut pace) = (
         131_072,
@@ -59,7 +62,9 @@ fn run() -> Result<(), String> {
             print!("{USAGE}");
             return Ok(());
         }
-        let v = args.next().ok_or(format!("{a} needs a value\n\n{USAGE}"))?;
+        let v = args
+            .next()
+            .ok_or_else(|| format!("{a} needs a value\n\n{USAGE}"))?;
         let bad = || format!("{a} {v}: not a value it takes\n\n{USAGE}");
         let speed = || v.parse().ok().filter(|&n: &f64| n > 0.0).ok_or_else(bad);
         match a.as_str() {
@@ -73,31 +78,31 @@ fn run() -> Result<(), String> {
                     .parse()
                     .ok()
                     .filter(|&n: &f64| (0.0..1e6).contains(&n))
-                    .ok_or_else(bad)?
+                    .ok_or_else(bad)?;
             }
             "--read" => pace.read = speed()?,
             "--write" => pace.write = speed()?,
             "--log" => log = v.parse().map_err(|e| format!("--log {e}"))?,
             "--bind" => bind = v.parse().map_err(|_| bad())?,
-            _ => return Err(format!("unknown argument {a}\n\n{USAGE}")),
+            _ => return Err(format!("unknown argument {a}\n\n{USAGE}").into()),
         }
     }
     let (Some(model), Some(script)) = (model, script) else {
-        return Err(format!("--model and --script are required\n\n{USAGE}"));
+        return Err(format!("--model and --script are required\n\n{USAGE}").into());
     };
     log::start(log);
     let written = std::fs::read(&script).map_err(|e| format!("{script}: {e}"))?;
     let rules: Vec<Rule> =
         serde_json::from_slice(&written).map_err(|e| format!("{script}: {e}"))?;
-    let open = || Text::open(&model.dir(), model.family()).map_err(|e| e.to_string());
-    let player = Player::new(open()?, &rules, max_len, pace).map_err(|e| e.to_string())?;
+    let open = || Text::open(&model.dir(), model.family());
+    let player = Player::new(open()?, &rules, max_len, pace)?;
     let stop = Stop::on_signals(Duration::from_secs(5))?;
     let loaded = Instant::now() + Duration::from_secs_f64(load);
     while Instant::now() < loaded && stop.phase() < Phase::Stopping {
         std::thread::sleep(Duration::from_millis(20));
     }
     let (jobs, rx) = mpsc::channel();
-    let engine = std::thread::spawn(move || engine::run(&player, rx, &|_| None));
+    let engine = std::thread::spawn(move || engine::run(&player, rx, Policy::default(), &|_| None));
     let state = AppState {
         model: model.name().to_owned(),
         text: open()?,
@@ -112,7 +117,7 @@ fn run() -> Result<(), String> {
     if let Some(dir) = &record {
         routes = recorded(routes, dir)?;
     }
-    serve(bind, routes, engine, stop)
+    Ok(serve(bind, routes, engine, stop)?)
 }
 
 fn main() {

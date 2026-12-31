@@ -11,6 +11,7 @@ use burn::tensor::{activation, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use tt_kernels::kind;
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::Eltwise;
 use tt_kernels::tensor::Operand;
 use tt_tests::backend::GATE_TILE;
@@ -130,10 +131,10 @@ fn every_kind_matches_flex_bit_for_bit() {
                 let b = s.upload(&bv, r, c).unwrap();
                 let bias = s.upload(&row, 1, c).unwrap();
                 let (fa, fb) = (flex(&av, r, c), flex(&bv, r, c));
-                let cases: Vec<(&str, u32, f32, bool, Vec<u32>)> = vec![
+                let cases: Vec<(&str, SfpuOp, f32, bool, Vec<u32>)> = vec![
                     ("add", kind::ADD, 0.0, false, bits(fa.clone() + fb.clone())),
                     ("sub", kind::SUB, 0.0, false, bits(fa.clone() - fb.clone())),
-                    ("mul", kind::MUL, 0.0, false, bits(fa.clone() * fb.clone())),
+                    ("mul", kind::MUL, 0.0, false, bits(fa.clone() * fb)),
                     (
                         "mul 0.5",
                         kind::MUL_SCALAR,
@@ -185,7 +186,7 @@ fn every_kind_matches_flex_bit_for_bit() {
                         kind::ADD_ROW,
                         0.0,
                         true,
-                        bits(fa.clone() + flex(&row, 1, c)),
+                        bits(fa + flex(&row, 1, c)),
                     ),
                 ];
                 for (label, k, scalar, use_row, want) in cases {
@@ -382,7 +383,7 @@ fn padding_rows_stay_out_of_a_later_accumulation() {
 /// Runs as long as the SFPU kernel allows: on one tile, a tensor of hundreds
 /// of tiles is dealt in the longest runs that fit, and `ADD_ROW`'s unrolled
 /// program makes its runs shorter than the rest's
-/// (`tt_kernels::tensor::sfpu_eltwise`). Found by MNIST's evaluation batch,
+/// (`tt_kernels::tensor::SfpuEltwise`). Found by MNIST's evaluation batch,
 /// which the gates' shapes were too small to reach.
 #[test]
 fn the_longest_runs_fit_and_match_flex() {
@@ -411,7 +412,7 @@ fn the_longest_runs_fit_and_match_flex() {
                     scalar: 0.0,
                 },
                 Some(&a),
-                bits(fa.clone() + fa.clone()),
+                bits(fa.clone() + fa),
             ),
         ] {
             let out = s

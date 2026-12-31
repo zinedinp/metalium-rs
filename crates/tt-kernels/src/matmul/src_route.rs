@@ -5,6 +5,7 @@ use super::layout::Slots;
 use super::prelude::TF32_CODE;
 use super::{Fidelity, BF16_CODE};
 use tensix_isa::format::{SrcType, TileFormat};
+use tensix_isa::l1::SLOT_BYTES;
 use tensix_isa::tile::L1Format;
 
 /// How operands reach `Src`, and so the precision the Matrix Unit multiplies
@@ -61,12 +62,12 @@ const fn edge_code(format: TileFormat) -> u32 {
 impl SrcFormats {
     /// Unpacker 1's base address for `A`'s tile in the slot at `slot`
     /// ([`crate::datapath::slot_base_units`]).
-    pub fn a_base(self, slot: u64) -> u32 {
+    pub fn a_base(self, slot: u32) -> u32 {
         crate::datapath::slot_base_units(self.a, slot)
     }
 
     /// Unpacker 0's base address for `B`'s tile in the slot at `slot`, as [`SrcFormats::a_base`].
-    pub fn b_base(self, slot: u64) -> u32 {
+    pub fn b_base(self, slot: u32) -> u32 {
         crate::datapath::slot_base_units(self.b, slot)
     }
 
@@ -121,9 +122,8 @@ impl SrcRoute {
     /// [`SrcRoute::Tf32FromFp32`]. `None` for a format no gather reads or that is not one family
     /// with TF32 (`tensix_isa::dm::record::GATHER_FORMATS`: FP32, BF16, BFP8/4/2).
     pub const fn edges(a: TileFormat, b: TileFormat) -> Option<SrcRoute> {
-        if tensix_isa::dm::record::gather_a_format(a.l1()).is_none()
-            || tensix_isa::dm::record::gather_b_format(b.l1()).is_none()
-        {
+        let word = tensix_isa::dm::record::GatherWord::new(0);
+        if word.with_a_format(a.l1()).is_none() || word.with_b_format(b.l1()).is_none() {
             return None;
         }
         if is_fp32(a) && is_fp32(b) {
@@ -142,7 +142,7 @@ impl SrcRoute {
     }
 
     /// Whether the kernel's unpacker can transpose this route's `B` as it unpacks it
-    /// (`record::GATHER_B_UNPACK_TRANSPOSE`, [`tensix_isa::unpacker::stage_transpose`]): an FP32 `B` on
+    /// (`record::GatherFlags::B_UNPACK_TRANSPOSE`, [`tensix_isa::unpacker::stage_transpose`]): an FP32 `B` on
     /// the TF32 route, and a BF16 `B` moved to `SrcA` as is, whose faces `Haloize_mode` transposes
     /// as it does an FP32 one's (roadmap W1; gate `step272_transposed_bf16_b`), and a block-float
     /// `B`, decoded into `SrcA` and transposed there alike (a block-float KV cache's keys; gate
@@ -164,7 +164,7 @@ impl SrcRoute {
 
     /// Bytes of a face row of a one-row `A` packed `[K / 32, 32]` in `A`'s format
     /// ([`crate::tensor::pack_row`], [`packed_a_pairs`]): 64 for FP32, 32 for BF16.
-    pub const fn packed_row_bytes(self) -> u64 {
+    pub const fn packed_row_bytes(self) -> u32 {
         match self.packed_a() {
             Some(format) => crate::tensor::packed_row_bytes(format),
             None => crate::tensor::packed_row_bytes(TileFormat::FP32),
@@ -175,7 +175,7 @@ impl SrcRoute {
     /// whatever its format (`READ_RUN` steps by it), `B`'s its own ([`SrcRoute::b_slot`]).
     pub const fn packed_row_slots(self) -> Slots {
         Slots {
-            a: tensix_isa::dm::TILE_SLOT,
+            a: SLOT_BYTES,
             b: self.b_slot(),
         }
     }
@@ -195,22 +195,22 @@ impl SrcRoute {
     }
 
     /// The bytes a `B` tile takes in a GDDR-staged plan's L1: a packed `B`'s own slot (its format's,
-    /// [`tensix_isa::dm::record::gather_b_format`] reads it there), so a ring holds more tiles
+    /// [`tensix_isa::dm::record::GatherWord::b_format`] reads it there), so a ring holds more tiles
     /// (`docs/guide/storage-formats.md`); [`tensix_isa::dm::TILE_SLOT`] otherwise.
-    pub const fn b_slot(self) -> u64 {
+    pub const fn b_slot(self) -> u32 {
         match self.packed_b() {
-            Some(format) => format.slot_bytes(),
-            None => tensix_isa::dm::TILE_SLOT,
+            Some(format) => format.l1_slot(),
+            None => SLOT_BYTES,
         }
     }
 
     /// The bytes an `A` tile takes in a GDDR-staged plan's L1: a packed `A`'s own slot (its
-    /// format's, [`tensix_isa::dm::record::gather_a_format`] reads it there), as [`SrcRoute::b_slot`] is
+    /// format's, [`tensix_isa::dm::record::GatherWord::a_format`] reads it there), as [`SrcRoute::b_slot`] is
     /// `B`'s; [`tensix_isa::dm::TILE_SLOT`] otherwise.
-    pub const fn a_slot(self) -> u64 {
+    pub const fn a_slot(self) -> u32 {
         match self.packed_a() {
-            Some(format) => format.slot_bytes(),
-            None => tensix_isa::dm::TILE_SLOT,
+            Some(format) => format.l1_slot(),
+            None => SLOT_BYTES,
         }
     }
 

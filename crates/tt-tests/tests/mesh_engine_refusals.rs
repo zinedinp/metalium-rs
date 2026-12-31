@@ -7,19 +7,33 @@
 
 use burn_tt::engine::*;
 use burn_tt::{
-    BlockArg, Elem, ElementwiseMode, EngineTrace, Fidelity, MatmulMode, MeshEngine, SrcRoute,
-    TtError,
+    AttentionOperands, BlockArg, BoundedAttention, BufferId, DeltaJobs, Elem, ElementwiseMode,
+    EngineTrace, Fidelity, Float, HalfCast, MatmulMode, MeshEngine, OnlineAttention,
+    PartialsAttention, PartialsOperands, Rounding, RowsAttention, SrcRoute, TtError, Update,
 };
+use tensix_isa::eth::Ethernet;
+use tensix_isa::noc::{Noc0, NocCoord};
 use tt_dummy::{fixture::DEV_FIXTURE, DummyTransport, Fixture};
 use tt_kernels::attention::Placement;
 use tt_kernels::kind;
+use tt_kernels::link::Link;
+use tt_kernels::mesh_trace::MeshTraceError;
 use tt_kernels::session::BatchedLayout;
-use tt_kernels::shard::{Chip, Fabric};
+use tt_kernels::shard::{Chip, Fabric, ShardError};
 use tt_kernels::tensor::Eltwise;
 use tt_tests::harness::{relay_tile, tensix_tile};
 
+/// A buffer nothing holds.
+const NONE: BufferId = BufferId::NONE;
+const OPERANDS: AttentionOperands = AttentionOperands {
+    q: NONE,
+    k: NONE,
+    v: NONE,
+    mask: NONE,
+};
+
 /// A trace nothing holds.
-const NO_TRACE: EngineTrace = EngineTrace(0);
+const NO_TRACE: EngineTrace = EngineTrace::NONE;
 
 fn mesh() -> MeshEngine<DummyTransport> {
     let fixture = Fixture::parse(DEV_FIXTURE, None).expect("the dummy's fixture");
@@ -48,20 +62,32 @@ macro_rules! calls {
 fn a_mesh_refuses_what_only_a_card_does() {
     let mut mesh = mesh();
     let refused = calls! {
-        cast_bfp(0, None, false);
-        cast_bf16_storage(0, true);
-        matmul_dram_at(0, false, 0, false, Fidelity::Lo);
-        matmul_dram_batched_at(0, 0, &[], [32, 32, 32], Fidelity::Lo);
+        cast_bfp(NONE, None, false);
+        cast_bf16_storage(NONE, HalfCast::Narrow);
+        matmul_dram_at(NONE.into(), NONE.into(), Fidelity::Lo);
+        matmul_dram_batched_at(NONE, NONE, &[], [32, 32, 32], Fidelity::Lo);
         matmul_dram_batched_layout(
-            0, 0, &[], [32, 32, 32], BatchedLayout { lhs_padded: false, stacked: true }
+            NONE, NONE, &[], [32, 32, 32], BatchedLayout { lhs_padded: false, stacked: true }
         );
-        delta_rule([0; 6], false, &[], [32, 32], [32, 32]);
-        delta_blocks([0; 8], false, &[], [32, 32], [32, 32]);
-        delta_blocks_raw([0; 6], false, [32; 4]);
-        attention_rows([0; 4], &[], Placement { q_step: [0, 0], o_step: [0, 0], out: [32, 32] }, [32; 4], 1.0, None);
-        attention_online([0; 4], &[], [32; 3], 32, 1.0);
-        attention_bounded(0, &[], &[], [32; 3], [32, 32], 1.0);
-        attention_partials([0; 5], &[], None, [32; 4], [32, 32], 32, 1.0);
+        delta_rule([NONE; 6], Update::Fresh, &DeltaJobs { items: vec![], out: [32, 32], dims: [32, 32] });
+        delta_blocks([NONE; 8], Update::Fresh, &DeltaJobs { items: vec![], out: [32, 32], dims: [32, 32] });
+        delta_blocks_raw([NONE; 6], Update::Fresh, [32; 4]);
+        attention_rows(OPERANDS, None, &RowsAttention {
+            items: vec![],
+            place: Placement { q_step: [0, 0], o_step: [0, 0], out: [32, 32] },
+            dims: [32; 4],
+            scale: 1.0,
+        });
+        attention_online(OPERANDS, &OnlineAttention { chains: vec![], dims: [32; 3], rows: 32, scale: 1.0 });
+        attention_bounded(NONE, &[], &BoundedAttention {
+            chains: vec![], dims: [32; 3], out: [32, 32], scale: 1.0
+        });
+        attention_partials(
+            PartialsOperands { of: OPERANDS, bias: NONE, index: None },
+            &PartialsAttention {
+                items: vec![], dims: [32; 4], heads: [32, 32], rows: 32, scale: 1.0
+            }
+        );
         clear_unprotected_programs();
         set_spread_capture(true);
         trace_ops(NO_TRACE);
@@ -70,8 +96,8 @@ fn a_mesh_refuses_what_only_a_card_does() {
         snapshot_state();
         take_snapshot(&[]);
         put_snapshot(&[], &[], &[]);
-        copy_into(0, 0);
-        copy_all_into(&[(0, 0)]);
+        copy_into(NONE, NONE);
+        copy_all_into(&[(NONE, NONE)]);
         rows_to_host(&[]);
         rows_from_host(&[], &[]);
         set_profile_buffer(None);
@@ -111,7 +137,7 @@ fn a_mesh_answers_the_rest_without_its_first_card() {
     assert_eq!(e.elementwise_mode(), ElementwiseMode::Sfpu);
     assert_eq!(e.matmul_mode(), MatmulMode::Fast);
     assert!(e.mesh_group().is_none() && !e.supports_batched_layout());
-    e.place_split(0, 1, &[(0, 0)])
+    e.place_split(NONE, 1, &[(0, 0)])
         .expect("a weight stays whole");
 
     // Plans, program placement and names are the first card's session's: none is kept or asked.
@@ -139,11 +165,11 @@ fn a_mesh_answers_the_rest_without_its_first_card() {
         scalar: 2.0,
         scalar2: 0.0,
     };
-    for bf16 in [false, true] {
+    for (out, round) in [(Float::F32, Rounding::None), (Float::Bf16, Rounding::Bf16)] {
         let made = [
-            e.rms_norm_as(a, None, 1e-6, bf16),
-            e.eltwise_op_as(double, a, None, None, bf16),
-            e.eltwise_blocks_as(double, block, None, None, bf16),
+            e.rms_norm_as(a, None, 1e-6, out),
+            e.eltwise_op_as(double, a, None, None, round),
+            e.eltwise_blocks_as(double, block, None, None, round),
         ];
         for made in made {
             let (made, dims) = made.expect("composed of the op and a cast");
@@ -159,7 +185,7 @@ fn a_mesh_answers_the_rest_without_its_first_card() {
     let before = products(e);
     for out in [Elem::F32, Elem::BF16] {
         let (made, _) = e
-            .matmul_dram_as(a, false, a, false, out)
+            .matmul_dram_as(a.into(), a.into(), out)
             .expect("the mesh's product, then a cast");
         e.free(made);
     }
@@ -168,4 +194,59 @@ fn a_mesh_answers_the_rest_without_its_first_card() {
     e.begin_trace_planning().expect("the mesh's own capture");
     let refused = e.begin_trace().expect_err("one capture at a time");
     assert!(!matches!(refused, TtError::Unsupported { .. }), "{refused}");
+}
+
+/// A fabric of one dummy card that computes on `compute`, joined by `links`.
+fn fabric(
+    compute: NocCoord<Noc0>,
+    links: &[(usize, usize, Link)],
+) -> Result<Fabric<DummyTransport>, ShardError> {
+    let fixture = Fixture::parse(DEV_FIXTURE, None).expect("the dummy's fixture");
+    let card = tt_dummy::open_device(&fixture, 0).expect("dummy card 0");
+    let chip = Chip::new(card, compute, relay_tile()).expect("a chip");
+    let (roles, e1) = (tt_firmware_images::ROLES, tt_firmware_images::ETH_E1);
+    Fabric::new(vec![chip], links, roles, e1)
+}
+
+/// A chip whose session does not open keeps its device and has no session: a trace of the fabric is
+/// refused, and another try opens it no more than the first.
+#[test]
+fn a_fabric_whose_session_did_not_open_keeps_its_device() {
+    // An Ethernet tile: a session computes on none.
+    let no_tensix = NocCoord::new(1, 1).expect("a coordinate");
+    let mut fabric = fabric(no_tensix, &[]).expect("a fabric of one card");
+    let (_, b, _) = tt_firmware_images::DM_B;
+    let (_, nc, _) = tt_firmware_images::DM_NC;
+    for _ in 0..2 {
+        let failed = fabric.enable_resident(b, nc);
+        assert!(matches!(failed, Err(ShardError::Shape(_))), "{failed:?}");
+    }
+    let grid = tt_kernels::session::tensix_grid(fabric.chips[0].device());
+    assert!(grid.is_ok(), "{grid:?}");
+    let trace = fabric.begin_mesh_trace();
+    assert!(
+        matches!(trace, Err(MeshTraceError::NoSession(0))),
+        "{trace:?}"
+    );
+}
+
+/// A fabric refuses links that join no two of its chips, and operands that are not their shape.
+#[test]
+fn a_fabric_refuses_what_does_not_fit_it() {
+    let tile = |x| Ethernet::FULL.tile(x).expect("an Ethernet tile");
+    let link = Link {
+        a: tile(1),
+        b: tile(2),
+    };
+    for (p, q) in [(0, 0), (0, 1), (7, 0)] {
+        let joined = fabric(tensix_tile(), &[(p, q, link)]).map(drop);
+        assert!(
+            matches!(joined, Err(ShardError::Shape(_))),
+            "{p}-{q}: {joined:?}"
+        );
+    }
+    let mut fabric = fabric(tensix_tile(), &[]).expect("a fabric of one card");
+    let how = (SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
+    let product = fabric.matmul(&[1.0; 5], &[1.0; 6], [2, 3, 2], how, 1);
+    assert!(matches!(product, Err(ShardError::Shape(_))), "{product:?}");
 }

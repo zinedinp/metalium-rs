@@ -214,7 +214,7 @@ fn place(stored: &str) -> Result<(usize, &str), String> {
         let (l, kind) = path.split_once('.')?;
         Some((l.parse().ok()?, kind.trim_end_matches(".weight")))
     });
-    place.ok_or(format!("{stored}: not a layer's matrix"))
+    place.ok_or_else(|| format!("{stored}: not a layer's matrix"))
 }
 
 /// Mixes measured whole on a sharded model, against the original's logits.
@@ -559,7 +559,7 @@ mod tests {
             v.iter_mut().for_each(|v| *v /= size);
         };
         for row in x.chunks(k) {
-            let mut v = row.iter().map(|&v| v as f64).collect();
+            let mut v = row.iter().map(|&v| f64::from(v)).collect();
             clear(&mut v, &basis);
             basis.push(v);
         }
@@ -664,7 +664,7 @@ mod tests {
     /// are the mix's, and what it leaves in BFP8 and the norms are the file's.
     fn written_over_its_files_a_mix_is_itself(
         dir: &std::path::Path,
-        base: &InMemory,
+        base: &InMemory<'_>,
         bank: &Bank,
         matrices: &[Matrix],
     ) {
@@ -849,7 +849,7 @@ mod tests {
             each(formats).concat().iter().sum::<f64>() / 8.0
         };
         let storage = Storage {
-            matrix: &|s, _, d| whole(s, d),
+            matrix: &|s, _, d| Ok(whole(s, d)),
             table: &|s, d| whole(s, d),
             operand: DType::F32,
             parts: None,
@@ -883,7 +883,7 @@ mod tests {
             let devices = vec![FlexDevice; shards];
             let load = || {
                 let link = Arc::new(tt_models::parallel::SameDevice);
-                ShardedGlimmer::<Flex>::new(&CFG, 2, &base, &storage, &devices, link)
+                ShardedGlimmer::<Flex>::new(&CFG, 2, &base, &storage, &devices, link).unwrap()
             };
             let run = |kept: Vec<Unit>, stop: usize| {
                 let mut last = kept.clone();

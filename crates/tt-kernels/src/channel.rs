@@ -20,6 +20,7 @@
 //! checked as a [`Graph`] before its jobs are lowered (`tile_op::channels`).
 
 use tensix_isa::dataflow::{Action, Endpoint, Stream};
+use tensix_isa::dm::words;
 use tensix_isa::format::TileFormat;
 
 mod graph;
@@ -41,7 +42,7 @@ impl Page {
     pub fn bytes(self) -> Option<u64> {
         match self {
             Page::Batch => None,
-            Page::Tiles { format, tiles } => Some(format.slot_bytes() * tiles as u64),
+            Page::Tiles { format, tiles } => Some(format.slot_bytes() * u64::from(tiles)),
         }
     }
 }
@@ -113,7 +114,7 @@ impl Channel {
         }
     }
 
-    /// The mover entry that performs `action` on a local channel: `[CB, stream, action, depth]`.
+    /// The mover entry that performs `action` on a local channel: a [`words::Buffer`].
     /// Which role may run it is the stream's ([`tensix_isa::dataflow::Channel::permits`]).
     ///
     /// # Panics
@@ -123,16 +124,12 @@ impl Channel {
         let Kind::Local(stream) = self.kind else {
             panic!("a {:?} channel's credits are not CB entries", self.kind)
         };
-        [
-            tensix_isa::dm::op::CB,
-            stream.word(),
-            action.word(),
-            self.depth as u32,
-            0,
-            0,
-            0,
-            0,
-        ]
+        words::Buffer {
+            stream,
+            action,
+            capacity: u32::from(self.depth),
+        }
+        .encode()
     }
 
     /// The local counters' address on the tile: received, then consumed.
@@ -185,19 +182,24 @@ pub struct Ring {
 }
 
 /// Why a channel or its lowering is refused.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ChannelError {
     /// A ring that cannot be lowered: no consumers, depth 0, a page that is not whole 16-byte
     /// units, broadcast consumers that are not one rectangle.
+    #[error("{0}")]
     Invalid(String),
     /// A producer write that lands outside the slot of the page it is writing.
+    #[error("entry {entry} writes page {page} outside its slot")]
     OutsideSlot { page: u32, entry: usize },
     /// A write into the slot of `page` before its consumers have freed the page the slot held.
+    #[error("entry {entry} writes page {page} before its slot's last page is freed")]
     NotFreed { page: u32, entry: usize },
     /// A write into the slot of `page` after a consumer has already been credited for it: the
     /// consumer may be reading what is being written.
+    #[error("entry {entry} writes page {page} after its consumers were credited for it")]
     WriteAfterCredit { page: u32, entry: usize },
     /// A credit for `page` before all of its bytes were written.
+    #[error("entry {entry} credits page {page} with {written} of its {bytes} bytes written")]
     Unwritten {
         page: u32,
         written: u64,
@@ -206,48 +208,13 @@ pub enum ChannelError {
     },
     /// A graph whose rates admit no repeating schedule: channel `channel` (an index into the
     /// graph's) cannot carry what its producer makes as often as its consumer takes it.
+    #[error("channel {channel}'s rates admit no repeating schedule")]
     Unbalanced { channel: usize },
     /// A graph that stops before one iteration completes: every process in `blocked` waits for
     /// data or room no other process can give.
+    #[error("the graph deadlocks: {blocked:?} each wait for data or room")]
     Deadlock { blocked: Vec<(usize, Endpoint)> },
 }
-
-impl std::fmt::Display for ChannelError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ChannelError::Invalid(why) => f.write_str(why),
-            ChannelError::OutsideSlot { page, entry } => {
-                write!(f, "entry {entry} writes page {page} outside its slot")
-            }
-            ChannelError::NotFreed { page, entry } => write!(
-                f,
-                "entry {entry} writes page {page} before its slot's last page is freed"
-            ),
-            ChannelError::WriteAfterCredit { page, entry } => write!(
-                f,
-                "entry {entry} writes page {page} after its consumers were credited for it"
-            ),
-            ChannelError::Unwritten {
-                page,
-                written,
-                bytes,
-                entry,
-            } => write!(
-                f,
-                "entry {entry} credits page {page} with {written} of its {bytes} bytes written"
-            ),
-            ChannelError::Unbalanced { channel } => {
-                write!(f, "channel {channel}'s rates admit no repeating schedule")
-            }
-            ChannelError::Deadlock { blocked } => write!(
-                f,
-                "the graph deadlocks: {blocked:?} each wait for data or room"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ChannelError {}
 
 const MAX_REQUEST: u32 = tensix_isa::noc::niu::MAX_REQUEST_BYTES;
 
@@ -268,7 +235,8 @@ impl Ring {
         Some(Ring {
             producer,
             consumers: vec![tile.translated()?],
-            depth: geometry.depth as u16,
+            // A depth past 16 bits stays one that `Ring::validate` refuses.
+            depth: u16::try_from(geometry.depth).unwrap_or(u16::MAX),
             page_bytes: geometry.slot_bytes,
             slots: Slots::L1 {
                 base: tensix_isa::eth::mover::ring::TX_SLOTS as u32,
@@ -310,11 +278,12 @@ impl Ring {
 
     /// The consumers' bounding rectangle.
     fn rectangle(&self) -> ((u8, u8), (u8, u8)) {
-        let xs = self.consumers.iter().map(|c| c.0);
-        let ys = self.consumers.iter().map(|c| c.1);
+        let corner = |xy: (u8, u8), pick: fn(u8, u8) -> u8| {
+            (self.consumers.iter()).fold(xy, |at, c| (pick(at.0, c.0), pick(at.1, c.1)))
+        };
         (
-            (xs.clone().min().unwrap(), ys.clone().min().unwrap()),
-            (xs.max().unwrap(), ys.max().unwrap()),
+            corner((u8::MAX, u8::MAX), u8::min),
+            corner((u8::MIN, u8::MIN), u8::max),
         )
     }
 
@@ -324,38 +293,34 @@ impl Ring {
             Slots::L1 { base } => base,
             Slots::Gddr { offset, .. } => offset,
         };
-        base + (page % self.depth as u32) * self.page_bytes
+        base + (page % u32::from(self.depth)) * self.page_bytes
     }
 
     fn credit_entry(at: (u8, u8), word: u32, value: u32) -> [u32; 8] {
-        [
-            tensix_isa::dm::op::CREDIT,
-            at.0 as u32,
-            at.1 as u32,
-            word,
+        words::Credit {
+            x: u32::from(at.0),
+            y: u32::from(at.1),
+            addr: word,
             value,
-            0,
-            0,
-            0,
-        ]
+        }
+        .encode()
     }
 
     fn wait_entry(word: u32, target: u32) -> [u32; 8] {
-        [tensix_isa::dm::op::WAIT_CREDIT, word, target, 0, 0, 0, 0, 0]
+        words::WaitCredit { addr: word, target }.encode()
     }
 
     /// The producer's (NC's) entries that send page `page` from `from` in its own L1: the wait for
     /// its slot to be freed (from the ring's second lap), the page's writes, then a credit to each
     /// consumer.
     pub fn send(&self, page: u32, from: u32) -> Result<Vec<[u32; 8]>, ChannelError> {
-        use tensix_isa::dm::op;
         self.validate()?;
         let mut out = Vec::new();
         let consumers = self.consumers.len() as u32;
-        if page >= self.depth as u32 {
+        if page >= u32::from(self.depth) {
             out.push(Self::wait_entry(
                 self.freed,
-                (page + 1 - self.depth as u32) * consumers,
+                (page + 1 - u32::from(self.depth)) * consumers,
             ));
         }
         let slot = self.slot(page);
@@ -364,23 +329,34 @@ impl Ring {
             let len = (self.page_bytes - done).min(MAX_REQUEST);
             let (to, from) = (slot + done, from + done);
             out.push(match (self.slots, self.consumers.as_slice()) {
-                (Slots::Gddr { channel, port, .. }, _) => {
-                    [op::WRITE, channel, port, to, from, len, 0, 0]
+                (Slots::Gddr { channel, port, .. }, _) => words::Move {
+                    op: words::MoveOp::Write,
+                    channel,
+                    port,
+                    offset: to,
+                    l1: from,
+                    len,
                 }
-                (Slots::L1 { .. }, [one]) => [
-                    op::WRITE_L1,
-                    one.0 as u32,
-                    one.1 as u32,
+                .encode(),
+                (Slots::L1 { .. }, [one]) => words::L1Write {
+                    x: u32::from(one.0),
+                    y: u32::from(one.1),
                     to,
                     from,
                     len,
-                    0,
-                    0,
-                ],
+                }
+                .encode(),
                 (Slots::L1 { .. }, _) => {
                     let (start, end) = self.rectangle();
-                    let corners = tensix_isa::dm::mcast_corners(start, end);
-                    [op::WRITE_L1_MCAST, corners, 0, to, from, len, 0, 0]
+                    let corners = words::Corners { start, end };
+                    words::L1Multicast {
+                        corners,
+                        to,
+                        from,
+                        len,
+                        run: 0,
+                    }
+                    .encode()
                 }
             });
             done += len;
@@ -398,15 +374,18 @@ impl Ring {
     /// `silicon_bench_eth_ring`). `n` at most the depth.
     pub fn send_batch(&self, first: u32, n: u32, from: u32) -> Result<Vec<[u32; 8]>, ChannelError> {
         self.validate()?;
-        if self.consumers.len() != 1 || n == 0 || n > self.depth as u32 {
+        if self.consumers.len() != 1 || n == 0 || n > u32::from(self.depth) {
             return Err(ChannelError::Invalid(
                 "a batch is 1..=depth pages of a one-consumer ring".into(),
             ));
         }
         let last = first + n - 1;
         let mut out = Vec::new();
-        if last >= self.depth as u32 {
-            out.push(Self::wait_entry(self.freed, last + 1 - self.depth as u32));
+        if last >= u32::from(self.depth) {
+            out.push(Self::wait_entry(
+                self.freed,
+                last + 1 - u32::from(self.depth),
+            ));
         }
         for j in 0..n {
             let mut page = self.send(first + j, from + j * self.page_bytes)?;
@@ -438,16 +417,17 @@ impl Ring {
         let mut done = 0;
         while done < self.page_bytes {
             let len = (self.page_bytes - done).min(MAX_REQUEST);
-            out.push([
-                tensix_isa::dm::op::READ,
-                channel,
-                port,
-                slot + done,
-                to + done,
-                len,
-                0,
-                0,
-            ]);
+            out.push(
+                words::Move {
+                    op: words::MoveOp::Read,
+                    channel,
+                    port,
+                    offset: slot + done,
+                    l1: to + done,
+                    len,
+                }
+                .encode(),
+            );
             done += len;
         }
         Ok(out)
@@ -463,13 +443,12 @@ impl Ring {
     /// is credited for it, and every byte of a page is written before its first credit. Entries
     /// that neither write the ring nor credit or wait on its words are other work and pass.
     pub fn check_send(&self, entries: &[[u32; 8]]) -> Result<(), ChannelError> {
-        use tensix_isa::dm::op;
         self.validate()?;
         let consumers = self.consumers.len() as u32;
-        let depth = self.depth as u32;
+        let depth = u32::from(self.depth);
         let ring = {
-            let base = self.slot(0) as u64;
-            base..base + depth as u64 * self.page_bytes as u64
+            let base = u64::from(self.slot(0));
+            base..base + u64::from(depth) * u64::from(self.page_bytes)
         };
         // The page being written: the first not yet credited to every consumer.
         let mut page = 0u32;
@@ -483,26 +462,24 @@ impl Ring {
         // ([`Ring::send_batch`]).
         let single = consumers == 1;
         let mut ahead: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
+        let ours = |x: u32, y: u32| self.consumers.contains(&(x as u8, y as u8));
         for (entry, e) in entries.iter().enumerate() {
-            let target = match (e[0], self.slots) {
-                (op::WRITE, Slots::Gddr { channel, .. }) if e[1] == channel => {
-                    Some((e[3] as u64, e[5] as u64))
-                }
-                (op::WRITE_L1, Slots::L1 { .. })
-                    if self.consumers.contains(&(e[1] as u8, e[2] as u8)) =>
-                {
-                    Some((e[3] as u64, e[5] as u64))
-                }
-                (op::WRITE_L1_MCAST, Slots::L1 { .. }) => Some((e[3] as u64, e[5] as u64)),
-                _ => None,
+            let target = match self.slots {
+                Slots::Gddr { channel, .. } => words::Move::of(e)
+                    .filter(|m| m.op.writes() && m.channel == channel)
+                    .map(|m| (m.offset, m.len)),
+                Slots::L1 { .. } => match words::L1Write::of(e) {
+                    Some(w) => ours(w.x, w.y).then_some((w.to, w.len)),
+                    None => words::L1Multicast::of(e).map(|m| (m.to, m.len)),
+                },
             };
-            if let Some((at, len)) = target {
+            if let Some((at, len)) = target.map(|(at, len)| (u64::from(at), u64::from(len))) {
                 if at + len <= ring.start || at >= ring.end {
                     continue;
                 }
-                let bytes = self.page_bytes as u64;
+                let bytes = u64::from(self.page_bytes);
                 let index = ((at.max(ring.start) - ring.start) / bytes) as u32;
-                let slot = ring.start + index as u64 * bytes;
+                let slot = ring.start + u64::from(index) * bytes;
                 if at < slot || at + len > slot + bytes {
                     return Err(ChannelError::OutsideSlot { page, entry });
                 }
@@ -538,51 +515,46 @@ impl Ring {
                 written += len;
                 continue;
             }
-            match e[0] {
-                op::WAIT_CREDIT if e[1] == self.freed => {
-                    freed = freed.max(e[2] / consumers);
+            if let Some(wait) = words::WaitCredit::of(e).filter(|w| w.addr == self.freed) {
+                freed = freed.max(wait.target / consumers);
+            }
+            let sent = words::Credit::of(e).filter(|c| c.addr == self.received && ours(c.x, c.y));
+            if let Some(words::Credit { value: pages, .. }) = sent {
+                if written < u64::from(self.page_bytes) {
+                    return Err(ChannelError::Unwritten {
+                        page,
+                        written,
+                        bytes: u64::from(self.page_bytes),
+                        entry,
+                    });
                 }
-                op::CREDIT
-                    if e[3] == self.received
-                        && self.consumers.contains(&(e[1] as u8, e[2] as u8)) =>
-                {
-                    if written < self.page_bytes as u64 {
-                        return Err(ChannelError::Unwritten {
-                            page,
-                            written,
-                            bytes: self.page_bytes as u64,
-                            entry,
-                        });
-                    }
-                    if single && e[4] > 1 {
-                        // A credit for several pages: each of the next ones whole too.
-                        for j in 0..(e[4] - 1) as usize {
-                            let bytes = ahead.get(j).copied().unwrap_or(0);
-                            if bytes < self.page_bytes as u64 {
-                                return Err(ChannelError::Unwritten {
-                                    page: page + 1 + j as u32,
-                                    written: bytes,
-                                    bytes: self.page_bytes as u64,
-                                    entry,
-                                });
-                            }
+                if single && pages > 1 {
+                    // A credit for several pages: each of the next ones whole too.
+                    for j in 0..(pages - 1) as usize {
+                        let bytes = ahead.get(j).copied().unwrap_or(0);
+                        if bytes < u64::from(self.page_bytes) {
+                            return Err(ChannelError::Unwritten {
+                                page: page + 1 + j as u32,
+                                written: bytes,
+                                bytes: u64::from(self.page_bytes),
+                                entry,
+                            });
                         }
-                        page += e[4];
-                        written = 0;
-                        for _ in 0..e[4] - 1 {
-                            ahead.pop_front();
-                        }
-                        written += ahead.pop_front().unwrap_or(0);
-                        continue;
                     }
-                    credited += e[4];
-                    if credited >= consumers {
-                        page += 1;
-                        credited = 0;
-                        written = ahead.pop_front().unwrap_or(0);
+                    page += pages;
+                    written = 0;
+                    for _ in 0..pages - 1 {
+                        ahead.pop_front();
                     }
+                    written += ahead.pop_front().unwrap_or(0);
+                    continue;
                 }
-                _ => {}
+                credited += pages;
+                if credited >= consumers {
+                    page += 1;
+                    credited = 0;
+                    written = ahead.pop_front().unwrap_or(0);
+                }
             }
         }
         Ok(())
@@ -598,33 +570,29 @@ pub struct Stall {
     pub want: u32,
 }
 
-/// Whether `mover` on `tile` is held at the credit wait `wait` (the entry the host queued), as its
+/// Whether `mover` on `tile` is held at the credit wait `wait`, which the host queued, as its
 /// wait reason ([`tensix_isa::dataflow::WAIT_REASON`]) and the word say: `Some` with the count it has.
 pub fn stalled<T: tt_device::Transport, N: tensix_isa::noc::NocId>(
     d: &mut tt_device::Device<T>,
     w: &tt_device::Window,
     tile: tensix_isa::noc::NocCoord<N>,
     mover: tensix_isa::dm::Mover,
-    wait: [u32; 8],
+    wait: words::WaitCredit,
 ) -> Result<Option<Stall>, tt_device::TransportError> {
     use tensix_isa::dataflow::{CREDIT_WAIT, WAIT_REASON};
-    assert_eq!(
-        wait[0],
-        tensix_isa::dm::op::WAIT_CREDIT,
-        "not a credit wait"
-    );
+
     let actor = if mover == tensix_isa::dm::Mover::B {
         0
     } else {
         4
     };
     let reason = d.read32(w, tile, WAIT_REASON + actor * 4)?;
-    let have = d.read32(w, tile, wait[1] as u64)?;
-    let reached = (have.wrapping_sub(wait[2]) as i32) >= 0;
+    let have = d.read32(w, tile, u64::from(wait.addr))?;
+    let reached = (have.wrapping_sub(wait.target) as i32) >= 0;
     Ok((reason == CREDIT_WAIT && !reached).then_some(Stall {
-        word: wait[1],
+        word: wait.addr,
         have,
-        want: wait[2],
+        want: wait.target,
     }))
 }
 
@@ -638,7 +606,7 @@ pub fn prepare<T: tt_device::Transport, N: tensix_isa::noc::NocId>(
     words: &[u32],
 ) -> Result<(), tt_device::TransportError> {
     for &word in words {
-        d.write32(w, tile, word as u64, 0)?;
+        d.write32(w, tile, u64::from(word), 0)?;
     }
     d.write32(w, tile, tensix_isa::dataflow::ABORT, 0)
 }

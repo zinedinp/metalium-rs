@@ -22,13 +22,13 @@
 
 use burn::tensor::{backend::Backend, Tensor, TensorData, TensorPrimitive};
 use burn_tt::{InputPayload, SharedStateTraces, TileChoice, TtBackend, TtTensor};
-use tt_kernels::delta_blocks::{sliced, slices, Block, Item};
+use tt_kernels::delta_blocks::{sliced, slices, Block, DeltaBlocks, Item};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::Spread;
 use tt_models::delta_bound::{
-    sequential_head, wy_head, wy_operands, Bounded, WyOperands, WyState, WyUnits,
+    sequential_head, wy_head, wy_operands, Bounded, Head, WyOperands, WyState, WyUnits,
 };
-use tt_models::qwen35::{delta_rule_blocks, delta_wy_wide};
+use tt_models::qwen35::{delta_rule_blocks, delta_wy_wide, DeltaTokens};
 use tt_tests::burn_device::{with_device, Config};
 
 const C: usize = 32;
@@ -194,7 +194,7 @@ fn exact(rows: usize, cols: usize, v: impl Iterator<Item = f32>) -> Bounded {
 }
 
 /// Head `h`'s `[s, q, k, v, g, beta]`.
-fn head(c: Case, x: &Inputs, h: usize) -> [Bounded; 6] {
+fn head(c: Case, x: &Inputs, h: usize) -> Head<Bounded> {
     let Case {
         vh, kh, kd, vd, t, ..
     } = c;
@@ -208,14 +208,14 @@ fn head(c: Case, x: &Inputs, h: usize) -> [Bounded; 6] {
             }),
         )
     };
-    [
-        exact(kd, vd, x.s[h * kd * vd..(h + 1) * kd * vd].iter().copied()),
-        rows(&x.q, kh, kh_of, kd),
-        rows(&x.k, kh, kh_of, kd),
-        rows(&x.v, vh, h, vd),
-        rows(&x.g, vh, h, 1),
-        rows(&x.beta, vh, h, 1),
-    ]
+    Head {
+        s: exact(kd, vd, x.s[h * kd * vd..(h + 1) * kd * vd].iter().copied()),
+        q: rows(&x.q, kh, kh_of, kd),
+        k: rows(&x.k, kh, kh_of, kd),
+        v: rows(&x.v, vh, h, vd),
+        g: rows(&x.g, vh, h, 1),
+        beta: rows(&x.beta, vh, h, 1),
+    }
 }
 
 /// The op's operands, F32, in its layouts: `a` `[vh, tp, 32]`, `rw`, `qg` `[vh, tp, kd]`, `ru`
@@ -246,7 +246,9 @@ fn parts(c: Case, x: &Inputs) -> Parts {
         heads: vec![],
     };
     for h in 0..c.vh {
-        let [_, q, k, v, g, beta] = head(c, x, h);
+        let Head {
+            q, k, v, g, beta, ..
+        } = head(c, x, h);
         let mut blocks = vec![];
         for start in (0..c.t).step_by(C) {
             let n = C.min(c.t - start);
@@ -344,13 +346,15 @@ fn on_card(c: Case, s: &[f32], x: &Parts, d: &burn_tt::TtDevice) -> (Vec<f32>, V
     let (nb, tp) = (c.nb(), c.tp());
     let (o, st) = burn_tt::delta_wy(
         &upload(s, [1, vh, kd, vd], d),
-        &upload(&x.a, [1, vh, tp, C], d),
-        &upload(&x.rw, [1, vh, tp, kd], d),
-        &upload(&x.ru, [1, vh, tp, vd], d),
-        &upload(&x.qg, [1, vh, tp, kd], d),
-        &upload(&x.p, [1, vh, tp, C], d),
-        &upload(&x.kdt, [1, vh, nb * kd, C], d),
-        &upload(&x.gamma, [1, vh, tp, 1], d),
+        &burn_tt::DeltaWy {
+            a: upload(&x.a, [1, vh, tp, C], d),
+            rw: upload(&x.rw, [1, vh, tp, kd], d),
+            ru: upload(&x.ru, [1, vh, tp, vd], d),
+            qg: upload(&x.qg, [1, vh, tp, kd], d),
+            p: upload(&x.p, [1, vh, tp, C], d),
+            kdt: upload(&x.kdt, [1, vh, nb * kd, C], d),
+            gamma: upload(&x.gamma, [1, vh, tp, 1], d),
+        },
     )
     .expect("the fused op takes these operands");
     (host(o), host(st))
@@ -396,7 +400,7 @@ fn the_op_is_the_recurrence_within_its_bound() {
             let x_parts = parts(c, &x);
             let want: Vec<(Bounded, Bounded)> = (0..c.vh)
                 .map(|h| {
-                    let mut st = WyState::exact(&head(c, &x, h)[0]);
+                    let mut st = WyState::exact(&head(c, &x, h).s);
                     let (mut v, mut e) = (vec![], vec![]);
                     for b in &x_parts.heads[h] {
                         let o = st.block(b, &WyUnits::CARD);
@@ -433,7 +437,7 @@ fn the_op_is_the_recurrence_within_its_bound() {
             bad.a[C * C..2 * C * C].fill(0.0);
             fails("head 0's second block's A zero", &bad);
             // Head 0's first two blocks in each other's place.
-            let mut bad = x_parts.clone();
+            let mut bad = x_parts;
             let swap = |v: &mut Vec<f32>, block: usize| {
                 let (a, b) = v.split_at_mut(block);
                 a.swap_with_slice(&mut b[..block]);
@@ -505,13 +509,14 @@ fn a_head_s_slices_are_the_whole_head_bit_for_bit() {
             s.set_spread(Spread::Fixed(units));
             let (o, st) = s
                 .delta_blocks_with(
-                    [&ss, &rw, &ru, &qg, &pp, &kdt, &gamma, &a],
-                    None,
-                    items,
-                    [vh * tp, vd],
-                    [kd, width],
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    DeltaBlocks {
+                        operands: [&ss, &rw, &ru, &qg, &pp, &kdt, &gamma, &a],
+                        s_out: None,
+                        items,
+                        out_dims: [vh * tp, vd],
+                        dims: [kd, width],
+                        how: (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
+                    },
                     1 << 40,
                 )
                 .unwrap();
@@ -599,15 +604,17 @@ fn traced_the_op_writes_its_state_in_place_bit_for_bit() {
                 at += len;
                 y
             };
-            let a = part([1, vh, tp, C]);
-            let rw = part([1, vh, tp, kd]);
-            let ru = part([1, vh, tp, vd]);
-            let qg = part([1, vh, tp, kd]);
-            let p = part([1, vh, tp, C]);
-            let kdt = part([1, vh, nb * kd, C]);
-            let gamma = part([1, vh, tp, 1]);
-            let (o, next) = burn_tt::delta_wy(&state, &a, &rw, &ru, &qg, &p, &kdt, &gamma)
-                .expect("the fused op takes these operands");
+            let x = burn_tt::DeltaWy {
+                a: part([1, vh, tp, C]),
+                rw: part([1, vh, tp, kd]),
+                ru: part([1, vh, tp, vd]),
+                qg: part([1, vh, tp, kd]),
+                p: part([1, vh, tp, C]),
+                kdt: part([1, vh, nb * kd, C]),
+                gamma: part([1, vh, tp, 1]),
+            };
+            let (o, next) =
+                burn_tt::delta_wy(&state, &x).expect("the fused op takes these operands");
             (vec![native(o)], vec![native(next)])
         })
         .unwrap();
@@ -676,9 +683,8 @@ fn tensors(
 /// The whole fused rule on the card: the outputs `[vh, tp, vd]` and the state.
 fn whole(c: Case, x: &Inputs, d: &burn_tt::TtDevice) -> (Vec<f32>, Vec<f32>) {
     let (s, [q, k, v], [g, beta]) = tensors(c, x, d);
-    let w = delta_wy_wide(q, k, v, g, beta);
-    let (o, st) = burn_tt::delta_wy(&s, &w.a, &w.rw, &w.ru, &w.qg, &w.p, &w.kdt, &w.gamma)
-        .expect("the fused op takes the wide part's tensors");
+    let w = delta_wy_wide(DeltaTokens { q, k, v, g, beta });
+    let (o, st) = burn_tt::delta_wy(&s, &w).expect("the fused op takes the wide part's tensors");
     (host(o), host(st))
 }
 
@@ -701,10 +707,10 @@ fn the_whole_rule_is_the_token_rule_within_its_bound() {
             let x = inputs(c, f, 471 + 10 * n as u64);
             let want: Vec<(Bounded, Bounded)> = (0..vh)
                 .map(|h| {
-                    let [s, q, k, v, g, b] = head(c, &x, h);
-                    let (o, st) = wy_head(&s, &q, &k, &v, &g, &b, C, &WyUnits::CARD);
+                    let head = head(c, &x, h);
+                    let (o, st) = wy_head(&head, C, &WyUnits::CARD);
                     // The bound is about the token rule's own value.
-                    let (so, ss) = sequential_head(&s.v, &q.v, &k.v, &v.v, &g.v, &b.v, kd, vd);
+                    let (so, ss) = sequential_head(&head.values(), [kd, vd]);
                     (Bounded { v: so, ..o }, Bounded { v: ss, ..st })
                 })
                 .collect();
@@ -752,8 +758,8 @@ fn the_whole_rule_is_the_token_rule_within_its_bound() {
                 continue;
             }
             // The model's own rule is this op, bit for bit.
-            let mut st = s.clone();
-            let o = delta_rule_blocks(&mut st, q, k, v, g, beta);
+            let mut st = s;
+            let o = delta_rule_blocks(&mut st, DeltaTokens { q, k, v, g, beta });
             let fed = |o: &[f32]| {
                 (0..vh)
                     .flat_map(|h| bits(&o[h * tp * vd..(h * tp + t) * vd]))
@@ -787,7 +793,7 @@ fn the_whole_rule_is_the_token_rule_within_its_bound() {
                 beta: rows(&x.beta, vh),
             };
             let (o, _) = whole(one, &second, &d);
-            let mut dropped = card.clone();
+            let mut dropped = card;
             for h in 0..vh {
                 dropped.0[(h * tp + C) * vd..(h * tp + 2 * C) * vd]
                     .copy_from_slice(&o[h * C * vd..(h + 1) * C * vd]);

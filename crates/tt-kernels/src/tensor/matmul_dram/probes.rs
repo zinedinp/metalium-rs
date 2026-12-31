@@ -1,13 +1,14 @@
 //! Process-wide switches and probes of how a product is built: timing bounds, negative controls
 //! and A/B switches.
 
-use tensix_isa::dm::record;
+use tensix_isa::dm::record::{self, GatherFlags};
+use tensix_isa::dm::words;
 
 use crate::tensor::error::{Result, TensorError};
 use crate::tensor::DramTensor;
 
 /// A development probe (`docs/guide/matmul.md`, the bound on reading `A` once a
-/// product): every GDDR matmul block is gathered [`record::GATHER_A_RESIDENT`], reading only `B`.
+/// product): every GDDR matmul block is gathered [`record::GatherFlags::A_RESIDENT`], reading only `B`.
 /// **The products are wrong** (`A`'s slots hold whatever they held); only their time means anything.
 static PROBE_SKIP_A: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -20,7 +21,7 @@ pub fn probe_skip_a_reads(on: bool) {
 /// A development probe (`docs/guide/matmul.md`, `silicon_probe_pair_cost`): a
 /// blocked product's chunks gather nothing (a `WAIT` stands in), so its kernels compute on whatever
 /// the slots hold. What is left is the kernels and their handshakes. A routed or grouped product's
-/// gathers go too, their index's read with them ([`route_gathers`], `step382`). **The products are
+/// gathers go too, their index's read with them ([`ChosenBlocks::route`], `step382`). **The products are
 /// wrong**; only their time means anything.
 static PROBE_SKIP_BLOCK_GATHERS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -36,7 +37,7 @@ pub(crate) fn probing_skip_block_gathers() -> bool {
     PROBE_SKIP_BLOCK_GATHERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// [`PROBE_SKIP_A`] for the products of [`matmul_dram_batched`] alone (attention's `Q K^T` and
+/// [`PROBE_SKIP_A`] for the products of a [`BatchedProduct`] alone (attention's `Q K^T` and
 /// `P V`): the bound on sharing a batched product's `A` reads (`roadmap.md`, "F4b's leftovers").
 /// **The products are wrong**; only their time means anything.
 static PROBE_SKIP_BATCHED_A: std::sync::atomic::AtomicBool =
@@ -50,7 +51,7 @@ pub fn probe_skip_batched_a_reads(on: bool) {
 }
 
 thread_local! {
-    /// Whether this thread is lowering a batched product's jobs ([`matmul_dram_batched_limited`]).
+    /// Whether this thread is lowering a batched product's jobs ([`BatchedProduct`]).
     pub(super) static LOWERING_BATCHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -73,7 +74,7 @@ pub(crate) fn probing_skip_a_rereads() -> bool {
 }
 
 /// [`PROBE_SKIP_BATCHED_A`]'s twin for `B`: a batched product's `B` (attention's keys and values)
-/// not read ([`record::GATHER_B_RESIDENT`]), the bound on what a narrower KV cache can save
+/// not read ([`record::GatherFlags::B_RESIDENT`]), the bound on what a narrower KV cache can save
 /// (`roadmap.md`, "A BF16 KV cache"). **The products are wrong**; only their time means anything.
 static PROBE_SKIP_BATCHED_B: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -98,7 +99,7 @@ pub(crate) fn probing_skip_a() -> bool {
 
 /// A development probe (`docs/guide/matmul.md`, the stream fully ahead of the
 /// products): a product with a packed `A` gathers nothing, so it reads no `B` (its `GATHER` reads
-/// only `B`, [`record::GATHER_A_RESIDENT`]), and the session prefetches nothing. What is left of a
+/// only `B`, [`record::GatherFlags::A_RESIDENT`]), and the session prefetches nothing. What is left of a
 /// step is its products' compute, control and barriers and the small ops: the step with its weight
 /// stream made free. **The products are wrong**; only their time means anything.
 static PROBE_SKIP_WEIGHTS: std::sync::atomic::AtomicBool =
@@ -123,7 +124,7 @@ pub(crate) fn probe_gather(
 ) -> Vec<[u32; 8]> {
     if packed_a && probing_skip_weights() {
         if gather.is_empty() {
-            gather.push([tensix_isa::dm::op::WAIT, 0, 0, 0, 0, 0, 0, 0]);
+            gather.push(words::Wait::MOVES.encode());
         }
     } else {
         gather.extend(record);
@@ -133,10 +134,10 @@ pub(crate) fn probe_gather(
 
 /// A development probe (`docs/guide/matmul.md`, the bound of reading a weight
 /// in larger pieces): each one-row product's weight stream (a `GATHER` with
-/// [`record::GATHER_STREAM`] and `A` resident, so it reads only `B`) reads its bytes from a scratch
+/// [`record::GatherFlags::STREAM`] and `A` resident, so it reads only `B`) reads its bytes from a scratch
 /// region of their size, contiguous in one channel (unit `u`'s in channel `u % 8`, X9's layout),
 /// in plain `READ`s of this many bytes, landing in the same slots. A read ahead
-/// ([`record::GATHER_PREFETCH`]) is left as it is. The scratch holds whatever GDDR held: **the
+/// ([`record::GatherFlags::PREFETCH`]) is left as it is. The scratch holds whatever GDDR held: **the
 /// products are wrong**; only their time means anything. The reads run under B's own cap
 /// (`TT_IN_FLIGHT_CAP`), not the stream's. 0 is off.
 static PROBE_CONTIGUOUS_B: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -182,28 +183,28 @@ pub(crate) fn probing_contiguous_b() -> Option<u32> {
 /// What [`PROBE_CONTIGUOUS_B`] does with a `GATHER` record's header: `Some((B's bytes, its first
 /// slot in L1))` for a weight stream it moves, `None` for any other gather (it counts a read
 /// ahead's bytes as left).
-pub(crate) fn contiguous_b_bytes(header: &[u32; 8]) -> Result<Option<(u64, u32)>> {
-    let flags = header[1];
-    let refuse = |code| TensorError::Shape(format!("a gather's flags ({flags:#x}): {code}"));
+pub(crate) fn contiguous_b_bytes(header: &record::Gather) -> Result<Option<(u64, u32)>> {
+    let word = header.word;
+    let refuse =
+        |code| TensorError::Shape(format!("a gather's flags ({:#x}): {code}", word.bits()));
     let bytes = || -> Result<u64> {
-        let slot = record::gather_b_tile_format(flags)
-            .map_err(refuse)?
-            .slot_bytes();
-        Ok(record::gather_kt(flags) as u64 * header[7] as u64 * slot)
+        let slot = word.b_format().map_err(refuse)?.slot_bytes();
+        Ok(u64::from(word.kt()) * u64::from(header.cols) * slot)
     };
-    if flags & record::GATHER_PREFETCH != 0 {
+    if word.contains(GatherFlags::PREFETCH) {
         PROBE_CONTIGUOUS_BYTES[1].fetch_add(bytes()?, std::sync::atomic::Ordering::Relaxed);
         return Ok(None);
     }
-    if flags & record::GATHER_STREAM == 0 {
+    if !word.contains(GatherFlags::STREAM) {
         return Ok(None);
     }
-    if flags & record::GATHER_A_RESIDENT == 0 || flags & record::GATHER_B_TRANSPOSED != 0 {
+    if !word.contains(GatherFlags::A_RESIDENT) || word.contains(GatherFlags::B_TRANSPOSED) {
         return Err(TensorError::Shape(format!(
-            "a weight stream that reads more than an untransposed `B` ({flags:#x})"
+            "a weight stream that reads more than an untransposed `B` ({:#x})",
+            word.bits()
         )));
     }
-    Ok(Some((bytes()?, header[3])))
+    Ok(Some((bytes()?, header.b_at)))
 }
 
 /// A weight stream's `B`, `bytes` from L1 `b_at` on, as plain `READ`s of `entry` bytes from
@@ -219,23 +220,23 @@ pub(crate) fn contiguous_b_reads(
 ) -> Result<Vec<[u32; 8]>> {
     let align = tensix_isa::dram::ALIGN;
     let listed = tensix_isa::l1::LISTED;
-    let end = b_at as u64 + bytes;
-    if entry == 0 || entry as u64 % align != 0 {
+    let end = u64::from(b_at) + bytes;
+    if entry == 0 || u64::from(entry) % align != 0 {
         return Err(TensorError::Shape(format!(
             "a contiguous read of {entry} bytes"
         )));
     }
-    if (b_at as u64) < listed.base || end > listed.end {
+    if u64::from(b_at) < listed.base || end > listed.end {
         return Err(TensorError::Shape(format!(
             "a weight stream's slots {b_at:#x}..{end:#x} leave the listed L1"
         )));
     }
-    if off % align != b_at as u64 % align {
+    if off % align != u64::from(b_at) % align {
         return Err(TensorError::Shape(format!(
             "GDDR {off:#x} and L1 {b_at:#x} differ mod {align}"
         )));
     }
-    if off + bytes > u32::MAX as u64 + 1 {
+    if off + bytes > u64::from(u32::MAX) + 1 {
         return Err(TensorError::Shape(format!(
             "a scratch region past a 32-bit offset ({off:#x} + {bytes})"
         )));
@@ -243,17 +244,18 @@ pub(crate) fn contiguous_b_reads(
     let mut reads = Vec::new();
     let mut at = 0u64;
     while at < bytes {
-        let len = (bytes - at).min(entry as u64);
-        reads.push([
-            tensix_isa::dm::op::READ,
-            channel,
-            (reads.len() % 3) as u32,
-            (off + at) as u32,
-            (b_at as u64 + at) as u32,
-            len as u32,
-            0,
-            0,
-        ]);
+        let len = (bytes - at).min(u64::from(entry));
+        reads.push(
+            words::Move {
+                op: words::MoveOp::Read,
+                channel,
+                port: (reads.len() % 3) as u32,
+                offset: (off + at) as u32,
+                l1: (u64::from(b_at) + at) as u32,
+                len: len as u32,
+            }
+            .encode(),
+        );
         at += len;
     }
     PROBE_CONTIGUOUS_BYTES[0].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);

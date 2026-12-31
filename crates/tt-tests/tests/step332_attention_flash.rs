@@ -26,7 +26,7 @@
 
 use burn::tensor::{Bool, DType, Tensor, TensorData};
 use burn_tt::{TileChoice, TtBackend};
-use tt_models::attention_sinks::attention_sinks_flash;
+use tt_models::attention_sinks::{attention_sinks_flash, SinkAttention};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
 
 fn values(seed: u64, n: usize, extremes: bool) -> Vec<f32> {
@@ -76,6 +76,20 @@ struct Case {
     bias: Tensor<TtBackend, 4>,
     sink: Tensor<TtBackend, 4>,
     scale: f64,
+}
+
+impl Case {
+    fn reads(&self) -> SinkAttention<TtBackend> {
+        SinkAttention {
+            q: self.q.clone(),
+            k: self.k.clone(),
+            v: self.v.clone(),
+            mask: self.mask.clone(),
+            bias: self.bias.clone(),
+            sink: self.sink.clone(),
+            scale: self.scale,
+        }
+    }
 }
 
 /// `heads` query heads over `kv` key/value heads of `dim`, `len` positions of which `lo..hi` are
@@ -150,17 +164,7 @@ fn case(
 /// The attention's bits and the jobs charged to `attention/partials`.
 fn run(c: &Case, one_op: bool) -> (Vec<u32>, u64) {
     burn_tt::set_attention_rows(one_op);
-    let call = || {
-        attention_sinks_flash(
-            c.q.clone(),
-            c.k.clone(),
-            c.v.clone(),
-            c.mask.clone(),
-            c.bias.clone(),
-            c.sink.clone(),
-            c.scale,
-        )
-    };
+    let call = || attention_sinks_flash(c.reads());
     if one_op {
         // What the op uploads once is not the model's work.
         let _ = bits(call());
@@ -245,15 +249,7 @@ fn the_blocks_change_the_bits() {
         let c = case(&d, 6, 2, 64, 512, 1, [0, 450], 7, false);
         let (fused, _) = run(&c, true);
         burn_tt::set_attention_rows(false);
-        let whole = bits(tt_models::attention_sinks::attention_sinks(
-            c.q.clone(),
-            c.k.clone(),
-            c.v.clone(),
-            c.mask.clone(),
-            c.bias.clone(),
-            c.sink.clone(),
-            c.scale,
-        ));
+        let whole = bits(tt_models::attention_sinks::attention_sinks(c.reads()));
         burn_tt::set_attention_rows(true);
         assert_ne!(fused, whole, "the blocks' attention is today's to the bit");
     });
@@ -298,25 +294,23 @@ fn every_row_its_own_mask_is_the_composition_bit_for_bit() {
             );
             let scale = (dim as f64).powf(-0.5);
             let bits3 = |x: [Tensor<TtBackend, 4>; 3]| x.map(bits);
-            let call = || {
-                burn_tt::attention_partials(&q, &k, &v, &mask, &bias, None, scale, 256, t)
-                    .expect("the op takes the shapes")
+            let asked = burn_tt::PartialAttention {
+                q,
+                k,
+                v,
+                mask,
+                bias,
+                blocks: None,
+                scale,
+                lb: 256,
+                t,
             };
+            let call = || burn_tt::attention_partials(&asked).expect("the op takes the shapes");
             let _ = bits3(call());
             let (fused, report) = burn_tt::with_report(call);
             assert_native_model(&report);
             assert!(report.op("attention/partials").is_some_and(|s| s.jobs > 0));
-            let composed = bits3(burn_tt::attention_partials_folded(
-                q.clone(),
-                k.clone(),
-                v.clone(),
-                mask.clone(),
-                bias.clone(),
-                None,
-                scale,
-                256,
-                t,
-            ));
+            let composed = bits3(burn_tt::attention_partials_folded(asked.clone()));
             let fused = bits3(fused);
             for (name, (a, b)) in ["o", "m", "l"].iter().zip(fused.iter().zip(&composed)) {
                 if let Some(i) = a.iter().zip(b).position(|(x, y)| x != y) {
@@ -375,9 +369,21 @@ fn blocks_the_card_chooses_are_the_composition_bit_for_bit() {
             };
             let scale = (dim as f64).powf(-0.5);
             let bits3 = |x: [Tensor<TtBackend, 4>; 3]| x.map(bits);
+            let asked = |k: &Tensor<TtBackend, 4>, v: &Tensor<TtBackend, 4>, blocks| {
+                burn_tt::PartialAttention {
+                    q: q.clone(),
+                    k: k.clone(),
+                    v: v.clone(),
+                    mask: mask.clone(),
+                    bias: bias.clone(),
+                    blocks,
+                    scale,
+                    lb,
+                    t,
+                }
+            };
             let call = |p: &[i32]| {
-                let ix = index(p);
-                burn_tt::attention_partials(&q, &k, &v, &mask, &bias, Some(&ix), scale, lb, t)
+                burn_tt::attention_partials(&asked(&k, &v, Some(index(p))))
                     .expect("the op takes the shapes")
             };
             let _ = bits3(call(&pick));
@@ -385,17 +391,7 @@ fn blocks_the_card_chooses_are_the_composition_bit_for_bit() {
             assert_native_model(&report);
             assert!(report.op("attention/partials").is_some_and(|s| s.jobs > 0));
             let folded = |k: &Tensor<TtBackend, 4>, v: &Tensor<TtBackend, 4>, ix| {
-                bits3(burn_tt::attention_partials_folded(
-                    q.clone(),
-                    k.clone(),
-                    v.clone(),
-                    mask.clone(),
-                    bias.clone(),
-                    ix,
-                    scale,
-                    lb,
-                    t,
-                ))
+                bits3(burn_tt::attention_partials_folded(asked(k, v, ix)))
             };
             let composed = folded(&k_picked, &v_picked, None);
             if cfg!(feature = "silicon") {

@@ -119,10 +119,11 @@ impl Unit {
 }
 
 /// Why a stream was refused.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{self:?}")]
 pub enum SchedError {
     /// The interpreter could not execute an instruction.
-    Interp(InterpError),
+    Interp(#[from] InterpError),
     /// A macro register the stream never wrote. Silicon retains whatever an
     /// earlier program left, so "unconfigured" is not "zero".
     Unconfigured { what: &'static str, index: u32 },
@@ -164,20 +165,6 @@ pub enum SchedError {
     /// `REPLAY` and other frontend-expanded streams are not modelled here.
     Replay,
 }
-
-impl From<InterpError> for SchedError {
-    fn from(e: InterpError) -> Self {
-        SchedError::Interp(e)
-    }
-}
-
-impl std::fmt::Display for SchedError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-
-impl std::error::Error for SchedError {}
 
 /// What a scheduled slot will do when it executes, resolved from the page's
 /// override rules at the time the macro issued.
@@ -435,7 +422,7 @@ impl Machine {
         let mut reads: Vec<(u32, usize)> = Vec::new();
         let mut writes: Vec<(u32, usize)> = Vec::new();
         for (k, p) in now.iter().enumerate() {
-            let (r, w) = self.access(&p.action)?;
+            let (r, w) = Self::access(&p.action)?;
             reads.extend(r.into_iter().map(|x| (x, k)));
             writes.extend(w.into_iter().map(|x| (x, k)));
         }
@@ -472,7 +459,7 @@ impl Machine {
                 what,
             });
             if p.unit == Unit::Mad {
-                let (_, w) = self.access(&p.action)?;
+                let (_, w) = Self::access(&p.action)?;
                 new_busy.extend(w.into_iter().map(|r| (r, true)));
             }
         }
@@ -600,7 +587,7 @@ impl Machine {
     // ---- what an action reads and writes -----------------------------------
 
     /// The registers a resolved action reads and writes (`16` is `LReg[16]`).
-    fn access(&self, a: &Action) -> Result<(Vec<u32>, Vec<u32>), SchedError> {
+    fn access(a: &Action) -> Result<(Vec<u32>, Vec<u32>), SchedError> {
         Ok(match a {
             Action::Nop => (vec![], vec![]),
             Action::Store { src, .. } => (

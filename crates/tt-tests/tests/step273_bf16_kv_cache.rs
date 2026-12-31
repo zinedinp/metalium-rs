@@ -17,7 +17,7 @@
 //! **Nothing widens the cache:** the report charges no job to `attention/widen`, and the BF16 run
 //! takes the path the F32 one does (`attention/rows`, or the composition's parts).
 //!
-//! **A cache write moves BF16 rows whole** (`scatter_nd` with `Assign`, `record::SCATTER_ROWS_BF16`):
+//! **A cache write moves BF16 rows whole** (`scatter_nd` with `Assign`, `record::ScatterRowsFlags::BF16`):
 //! one row scatter, no cast, the host's writes bit for bit, at positions of both face-row
 //! parities, every head's row.
 //!
@@ -349,7 +349,7 @@ fn a_view_narrows_in_one_job_and_keeps_its_layout() {
         )
         .to_device(&d);
         let heads = |x: Tensor<TtBackend, 3>| x.reshape([1, 1, kv, dim]).swap_dims(1, 2);
-        let v = heads(row.clone().slice([0..1, 0..1, 2 * kv * dim..3 * kv * dim]));
+        let v = heads(row.slice([0..1, 0..1, 2 * kv * dim..3 * kv * dim]));
         let (narrow, report) = burn_tt::with_report(|| v.clone().cast(DType::BF16));
         assert_native_model(&report);
         let queued: u64 = report.0.iter().map(|s| s.jobs).sum();

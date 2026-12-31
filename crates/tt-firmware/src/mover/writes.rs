@@ -6,9 +6,9 @@ use super::reads::read_move;
 use super::totals::{land, since_now, spent_at};
 use super::{rd, wr, CREDIT_TXN, IS_NC, TXN};
 use crate::M;
-use tt_firmware::{noc, publish, LocalCell};
 use tensix_isa::dm::{self, op, Descriptor};
 use tensix_isa::noc::niu::{Command, DramMove, Niu, TxnId};
+use tt_firmware::{noc, publish, LocalCell};
 
 /// Where writes go out, and this tile's coordinate as NoC #1 names it: set
 /// per list by [`list_settings`], read per write. With `alternate`, `niu`
@@ -117,7 +117,7 @@ fn issue_write(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
                 } else {
                     Niu::Noc0
                 }
-            })
+            });
         };
     }
     if w.niu == Niu::Noc1 {
@@ -237,7 +237,7 @@ pub(super) fn multicast_l1(
     // The NIU leaves its own tile out of its broadcast (`NOC_CMD_BRCST_SRC_INCLUDE` clear), so a
     // rectangle holding it acknowledges once fewer; one of nothing else is refused.
     let inside = (start.0..=end.0).contains(&me.0) && (start.1..=end.1).contains(&me.1);
-    let acks = (end.0 - start.0 + 1) as u32 * (end.1 - start.1 + 1) as u32 - inside as u32;
+    let acks = u32::from(end.0 - start.0 + 1) * u32::from(end.1 - start.1 + 1) - u32::from(inside);
     if acks == 0 {
         return Err(dm::error::RANGE);
     }

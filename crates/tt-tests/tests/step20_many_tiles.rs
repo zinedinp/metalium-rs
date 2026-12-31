@@ -22,6 +22,7 @@ use tt_device::Transport;
 use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::Eltwise;
 use tt_kernels::tensor::Operand;
 use tt_tests::harness::BUDGET;
@@ -150,7 +151,7 @@ fn more_tiles_than_the_chip_has_is_an_error() {
         );
         match r {
             Err(tt_kernels::session::SessionError::TooFewTiles { asked, have: h }) => {
-                assert_eq!((asked, h), (have + 1, have))
+                assert_eq!((asked, h), (have + 1, have));
             }
             Err(e) => panic!("the wrong error: {e}"),
             Ok(_) => panic!("{} tiles opened on a chip with {have}", have + 1),
@@ -239,7 +240,7 @@ fn eltwise_over_many_tiles_matches_flex_bit_for_bit() {
                 let bias = s.upload(&row, 1, c).unwrap();
                 let (fa, fb) = (flex(&av, r, c), flex(&bv, r, c));
                 let fbias = flex(&row, 1, c);
-                let cases: Vec<(&str, u32, f32, bool, Vec<f32>)> = vec![
+                let cases: Vec<(&str, SfpuOp, f32, bool, Vec<f32>)> = vec![
                     (
                         "add",
                         kind::ADD,
@@ -247,13 +248,7 @@ fn eltwise_over_many_tiles_matches_flex_bit_for_bit() {
                         false,
                         flex_values(fa.clone() + fb.clone()),
                     ),
-                    (
-                        "mul",
-                        kind::MUL,
-                        0.0,
-                        false,
-                        flex_values(fa.clone() * fb.clone()),
-                    ),
+                    ("mul", kind::MUL, 0.0, false, flex_values(fa.clone() * fb)),
                     (
                         "relu",
                         kind::RELU,
@@ -261,13 +256,7 @@ fn eltwise_over_many_tiles_matches_flex_bit_for_bit() {
                         false,
                         flex_values(burn::tensor::activation::relu(fa.clone())),
                     ),
-                    (
-                        "add row",
-                        kind::ADD_ROW,
-                        0.0,
-                        true,
-                        flex_values(fa.clone() + fbias.clone()),
-                    ),
+                    ("add row", kind::ADD_ROW, 0.0, true, flex_values(fa + fbias)),
                 ];
                 for (label, k, scalar, row_op, want) in cases {
                     let other = match k {

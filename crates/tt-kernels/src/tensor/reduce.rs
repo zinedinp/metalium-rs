@@ -1,6 +1,6 @@
 //! Reductions over rows or columns, split and chunked where one run cannot hold them.
 
-use tensix_isa::dm::{record, TILE_SLOT};
+use tensix_isa::dm::{record, words, TILE_SLOT};
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
@@ -8,8 +8,10 @@ use super::programs::reduce_group;
 use super::work::{runs, Step, Work};
 use super::{DramTensor, Elem};
 use crate::code::Programs;
+use crate::job::{read_run, slot, write_run};
 use crate::memo::{KeptPrograms, MemoCache};
-use crate::sfpu::reduce::{ChunkLayout, LayoutKey};
+use crate::sfpu::reduce::{Chunk, ChunkLayout, LayoutKey};
+use crate::sfpu::SfpuOp;
 use crate::tile_op::distribute::Overlap;
 
 /// `a` reduced over `axis` by `op` on the SFPU (`crate::sfpu::reduce`):
@@ -109,7 +111,7 @@ pub fn reduce_split_partials(
         _ => code(ROW_CHUNK, 32),
     };
     let out = DramTensor::alloc_elem(alloc, a.rows, 32 * chunks, op.elem())?;
-    let (ra, ro) = (a.tensor_ref().encode(), out.tensor_ref().encode());
+    let (ra, ro) = (a.tensor_ref(), out.tensor_ref());
     let mut jobs = Vec::with_capacity(rt * chunks);
     for row in 0..rt {
         for chunk in 0..chunks {
@@ -117,42 +119,17 @@ pub fn reduce_split_partials(
                 true => (last, tail.clone()),
                 false => (ROW_CHUNK, whole.clone()),
             };
-            let first = row * ct + chunk * ROW_CHUNK;
-            let run = |op: u32, first: usize, tiles: usize, at: u64, ct: usize| {
-                [
-                    op,
-                    first as u32,
-                    tiles as u32,
-                    at as u32,
-                    0,
-                    ct as u32,
-                    0,
-                    0,
-                ]
-            };
+            let (first, at) = (row * ct + chunk * ROW_CHUNK, row * chunks + chunk);
+
             jobs.push(vec![
                 Step::List {
                     what: "reduce partial gather",
-                    entries: vec![
-                        run(record::READ_RUN, first, tiles, c.layout.in_at, ct),
-                        ra[0],
-                        ra[1],
-                    ],
+                    entries: read_run(&ra, first..first + tiles, ct, c.layout.in_at).to_vec(),
                 },
                 Step::kernel(programs, c.layout.init.clone(), None),
                 Step::List {
                     what: "reduce partial scatter",
-                    entries: vec![
-                        run(
-                            record::WRITE_RUN,
-                            row * chunks + chunk,
-                            1,
-                            c.layout.out_at,
-                            0,
-                        ),
-                        ro[0],
-                        ro[1],
-                    ],
+                    entries: write_run(c.layout.out_at, &ro, at..at + 1).to_vec(),
                 },
             ]);
         }
@@ -161,46 +138,20 @@ pub fn reduce_split_partials(
     Ok(Work { out, jobs, desc })
 }
 
-/// What one chunk of a chunked reduction does ([`continuation_roles`]).
-///
-/// [`continuation_roles`]: crate::sfpu::reduce::continuation_roles
-#[derive(Copy, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct Chunk {
-    pub op: crate::sfpu::reduce::ReduceOp,
-    pub axis: crate::sfpu::reduce::Axis,
-    /// It reloads the partial before it.
-    pub prior: bool,
-    pub tiles: usize,
-    /// Rows (or columns) of the last tile.
-    pub valid: u32,
-    /// It folds.
-    pub last: bool,
-}
-
 /// `chunk`'s programs over `c`.
 pub(crate) fn chunk_programs(c: &ChunkLayout, chunk: Chunk) -> Programs {
-    static KEPT: KeptPrograms<(LayoutKey, u64, Chunk), Programs> =
+    static KEPT: KeptPrograms<(LayoutKey, u32, Chunk), Programs> =
         KeptPrograms::new("chunked reduction programs");
     let key = (c.layout.key(), c.prior_at, chunk);
     KEPT.get_or_build(key, c, |keep, &(_, _, chunk), c| {
-        let Chunk {
-            op,
-            axis,
-            prior,
-            tiles,
-            valid,
-            last,
-        } = chunk;
-        keep.programs(crate::sfpu::reduce::continuation_roles(
-            c, op, axis, prior, tiles, valid, last,
-        ))
+        keep.programs(crate::sfpu::reduce::continuation_roles(c, chunk))
     })
 }
 
 /// The programs of `tiles` tiles of a long sum over rows, over `c`, the last with `valid` rows, after
 /// the sums before it when `prior`.
 fn long_sum_programs(c: &ChunkLayout, prior: bool, tiles: usize, valid: u32) -> Programs {
-    type Key = (LayoutKey, u64, bool, usize, u32);
+    type Key = (LayoutKey, u32, bool, usize, u32);
     static KEPT: KeptPrograms<Key, Programs> = KeptPrograms::new("long sum programs");
     let key = (c.layout.key(), c.prior_at, prior, tiles, valid);
     KEPT.get_or_build(key, c, |keep, &(_, _, prior, tiles, valid), c| {
@@ -210,7 +161,7 @@ fn long_sum_programs(c: &ChunkLayout, prior: bool, tiles: usize, valid: u32) -> 
 
 /// An exact unary kind and its scalar's bits, applied to a reduction's result before its pack
 /// ([`sfpu_reduce_then`]).
-pub type ReduceThen = Option<(u32, u32)>;
+pub type ReduceThen = Option<(SfpuOp, u32)>;
 
 /// A reduction's finishing program: the fold, then `then`'s kind in place on the result
 /// (`sfpu::ops::exact_in_place`). `None` if `then` names no exact unary kind.
@@ -294,36 +245,22 @@ pub fn sum_rows(
             let mut gather = Vec::new();
             if i > 0 {
                 // Require NC release before reloading the prior sums.
-                gather.push([tensix_isa::dm::op::WAIT, 0, 0, 0, 0, 0, 0, 0]);
+                gather.push(words::Wait::MOVES.encode());
                 // The last chunk's sums, read back from the output.
-                gather.extend([
-                    [
-                        record::READ_RUN,
-                        run.start as u32,
-                        len as u32,
-                        c.prior_at as u32,
-                        0,
-                        ct as u32,
-                        0,
-                        0,
-                    ],
-                    ro.encode()[0],
-                    ro.encode()[1],
-                ]);
+                gather.extend(read_run(&ro, run.clone(), ct, c.prior_at));
             }
             for k in 0..len {
-                let at = c.layout.in_at + (k * ROW_CHUNK) as u64 * TILE_SLOT;
+                let at = slot(c.layout.in_at, k * ROW_CHUNK);
                 gather.extend([
-                    [
-                        record::READ_RUN,
-                        ((run.start + k) * rt + r0) as u32,
-                        tiles as u32,
-                        at as u32,
-                        record::READ_RUN_COLUMN_MAJOR,
-                        ct as u32,
-                        rt as u32,
-                        0,
-                    ],
+                    record::ReadRun {
+                        first: ((run.start + k) * rt + r0) as u32,
+                        count: tiles as u32,
+                        at,
+                        flags: record::ReadRunFlags::COLUMN_MAJOR,
+                        ct: ct as u32,
+                        rt: rt as u32,
+                    }
+                    .encode(),
                     ra.encode()[0],
                     ra.encode()[1],
                 ]);
@@ -336,20 +273,7 @@ pub fn sum_rows(
             steps.push(Step::kernel(programs, c.layout.init.clone(), None));
             steps.push(Step::List {
                 what: "sum scatter",
-                entries: vec![
-                    [
-                        record::WRITE_RUN,
-                        run.start as u32,
-                        len as u32,
-                        c.layout.out_at as u32,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ],
-                    ro.encode()[0],
-                    ro.encode()[1],
-                ],
+                entries: write_run(c.layout.out_at, &ro, run.clone()).to_vec(),
             });
         }
         jobs.push(steps);

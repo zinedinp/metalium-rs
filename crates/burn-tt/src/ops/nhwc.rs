@@ -120,7 +120,9 @@ pub(crate) fn cached_metadata(
     let key = (device, what, key);
     let mut stale = Vec::new();
     if let Some(serial) = serial {
-        let mut guard = GEOMETRY.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = GEOMETRY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let map = guard.get_or_insert_with(HashMap::new);
         if let Some((s, t)) = map.get(&key) {
             if *s == serial {
@@ -146,7 +148,7 @@ pub(crate) fn cached_metadata(
     if let Some(serial) = serial {
         GEOMETRY
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_or_insert_with(HashMap::new)
             .insert(key, (serial, t.clone()));
     }
@@ -266,7 +268,7 @@ fn conv2d_f32(
     // tap `t`, zero in the columns a tap's channels do not fill.
     let k = tt_kernels::index::select_taps_cols(c, taps);
     let stride = c.div_ceil(32) * 32;
-    let weights = weight.derived(format!("conv2d nhwc [{k}, {o}]"), |weight| {
+    let weights = weight.derived(crate::tensor::DerivedKey::NhwcWeights([k, o]), |weight| {
         let weight = float_compute_input(weight.clone());
         let zero = super::conv::zero(device);
         let sources = (0..k * o)

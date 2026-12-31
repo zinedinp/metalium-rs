@@ -86,7 +86,8 @@ fn four_sequences_on_two_cards_agree_with_transformers() {
             &card_storage(),
             &devices,
             Arc::new(RingLink),
-        );
+        )
+        .unwrap();
         const ROWS: usize = 8;
         let plan = Plan {
             checks: vec![ROWS],
@@ -285,7 +286,8 @@ fn the_first_layers_on_one_card_are_burn_flex_s() {
                 &card_storage(),
                 &[d, d],
                 Arc::new(SameDevice),
-            );
+            )
+            .unwrap();
             let least = least(&format!("{depth} layers"), &eagerly(&model), want);
             assert!(least >= PCC, "{least}");
         }
@@ -385,21 +387,23 @@ fn a_matrix_in_fewer_bits_costs_on_a_card_what_it_does_on_the_host() {
             Tensor::from_data(TensorData::new(w, s.shape()), d)
         }
         let storage = Storage {
-            matrix: &|s, _, d| held(s, true, d),
+            matrix: &|s, _, d| Ok(held(s, true, d)),
             table: &|s, d| held(s, false, d),
             operand: DType::F32,
             parts: None,
             kv: DType::F32,
         };
         let mut model =
-            ShardedGlimmer::<Flex>::lone(&MUSE_GLIMMER_1_5, 1, &base, &storage, &FlexDevice, 2);
+            ShardedGlimmer::<Flex>::lone(&MUSE_GLIMMER_1_5, 1, &base, &storage, &FlexDevice, 2)
+                .unwrap();
         costs(&mut Eager::new(&mut model, &storage, &rows), &base)
     });
     with_device(whole_grid(), |d| {
         let base = Checkpoint::muse_glimmer_1_5(1).unwrap();
         let storage = card_storage();
         let got = burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
-            let model = ShardedGlimmer::<Tt>::lone(&MUSE_GLIMMER_1_5, 1, &base, &storage, &d, 2);
+            let model =
+                ShardedGlimmer::<Tt>::lone(&MUSE_GLIMMER_1_5, 1, &base, &storage, &d, 2).unwrap();
             let mut reads = TracedTexts::new(&model, TEXT, &rows).unwrap();
             let started = std::time::Instant::now();
             let got = costs(&mut reads, &base);
@@ -440,7 +444,8 @@ fn a_chunk_s_streamed_products_keep_every_logit() {
             burn_tt::set_capture_reuse(d, true).unwrap();
             let weights = Checkpoint::muse_glimmer_1_5(4).unwrap();
             let storage = card_storage();
-            let model = ShardedGlimmer::<Tt>::lone(&MUSE_GLIMMER_1_5, 4, &weights, &storage, &d, 2);
+            let model = ShardedGlimmer::<Tt>::lone(&MUSE_GLIMMER_1_5, 4, &weights, &storage, &d, 2)
+                .unwrap();
             let plan = Plan::for_context(POSITIONS, 1, &[CHUNK]);
             let got = traced(&model, &plan, CASES[0].prompt);
             println!("STREAMS {stream}: {} products built", built());
@@ -485,7 +490,8 @@ fn four_layers_on_two_cards_are_burn_flex_s() {
             &card_storage(),
             &devices,
             Arc::new(RingLink),
-        );
+        )
+        .unwrap();
         let eager = least("eager", &eagerly(&model), &want);
         let traced = least(
             "traced",
@@ -522,7 +528,7 @@ fn checks_drafted_tokens(model: &ShardedGlimmer<Tt>, prompt: &[i32], want: &[Vec
         let rows = g.check_logits(&tokens, &[0, prompt.len() + from]).unwrap();
         got.extend_from_slice(&rows[ROWS..ROWS + right]);
         if from == 0 {
-            refused = rows[ROWS + right].clone();
+            refused.clone_from(&rows[ROWS + right]);
         }
     }
     let least = least("checked eight at a time", &got, want);
@@ -602,7 +608,8 @@ fn a_long_prompt_past_the_window_on_two_cards_is_burn_flex_s() {
             &card_storage(),
             &devices,
             Arc::new(RingLink),
-        );
+        )
+        .unwrap();
         let got = traced(&model, &plan, &prompt);
         let least = least("a long prompt", &got, &want);
         for (i, got) in got.iter().enumerate() {
@@ -772,7 +779,8 @@ fn a_prompt_set_aside_goes_on_bit_for_bit_on_two_cards() {
             &card_storage(),
             &devices,
             Arc::new(RingLink),
-        );
+        )
+        .unwrap();
         let g = Traced::new(&model, &plan).unwrap();
         let read = |prompt: &[i32], from: usize| {
             let mut last = Vec::new();

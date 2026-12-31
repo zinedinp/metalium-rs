@@ -87,8 +87,8 @@ pub use routed_matmul::{matmul_routed, matmul_routed_pair, routed_rows_max};
 pub use router::{row_products, top_k_pick_normalize};
 pub use sink_attention::{
     attention_fallbacks_named, attention_online, attention_online_folded, attention_partials,
-    attention_partials_folded, attention_sinks, attention_sinks_folded, ATTENTION_COMPOSED,
-    ATTENTION_MAX_BLOCKS,
+    attention_partials_folded, attention_sinks, attention_sinks_folded, PartialAttention,
+    ATTENTION_COMPOSED, ATTENTION_MAX_BLOCKS,
 };
 pub use switches::{
     pick_normalize, route_joined, set_argmax_row, set_attention_rows, set_pick_normalize,
@@ -119,7 +119,8 @@ use gather_scatter::{
 use matmul::materialized_batched_matmul;
 use sink_attention::fallback_named;
 use storage_cast::retyped;
-use switches::{SoftmaxRows, ARGMAX_ROW, ATTENTION_ROWS, SOFTMAX_ROWS};
+pub(crate) use switches::SoftmaxRows;
+use switches::{ARGMAX_ROW, ATTENTION_ROWS, SOFTMAX_ROWS};
 use views::{
     broadcast_view, device_view, mapped_native, pack_axis, repack_shape, resident_for_view,
     slice_assign_native, sliced_native, swapped_view,
@@ -140,7 +141,7 @@ fn retag(tensor: TtTensor, device: &TtDevice) -> TtTensor {
 }
 
 /// A device result as a tensor.
-fn device_result(device: TtDevice, id: crate::server::BufferId, dims: [usize; 2]) -> TtTensor {
+fn device_result(device: TtDevice, id: crate::server::BufferName, dims: [usize; 2]) -> TtTensor {
     device_view(device, id, dims, None, DType::F32)
 }
 
@@ -148,7 +149,7 @@ fn device_result(device: TtDevice, id: crate::server::BufferId, dims: [usize; 2]
 /// (`crate::tensor::stored_dims`).
 pub(crate) fn device_result_shaped(
     device: TtDevice,
-    id: crate::server::BufferId,
+    id: crate::server::BufferName,
     dims: [usize; 2],
     shape: burn_backend::Shape,
     dtype: DType,
@@ -195,7 +196,9 @@ fn native_zeros(shape: burn_backend::Shape, device: &TtDevice, dtype: DType) -> 
         return None;
     }
     let elem = match dtype {
-        DType::F32 | DType::BF16 | DType::F16 => Elem::F32,
+        DType::F32 => Elem::F32,
+        // Two bytes of zeros are zero in either format.
+        DType::BF16 | DType::F16 => Elem::BF16,
         DType::I32 => Elem::I32,
         DType::Bool(_) => Elem::Bool,
         _ => return None,
@@ -207,7 +210,7 @@ fn native_zeros(shape: burn_backend::Shape, device: &TtDevice, dtype: DType) -> 
     if dims.contains(&0) {
         return None;
     }
-    let (id, dims) = crate::server::zeros(*device, dims, elem, crate::tensor::is_half(dtype));
+    let (id, dims) = crate::server::zeros(*device, dims, elem);
     Some(device_result_shaped(*device, id, dims, shape, dtype))
 }
 
@@ -256,7 +259,11 @@ fn to_device_resident(tensor: TtTensor, device: &TtDevice) -> TtTensor {
 /// for the panic at the failing call.
 fn read_back(tensor: TtTensor) -> impl Future<Output = Result<TensorData, ExecutionError>> + Send {
     let strict = crate::report::strict_here();
+    let listed = crate::trace::listed(&tensor);
     async move {
+        if let Some(none) = listed {
+            return Ok(none);
+        }
         match tensor.try_into_host() {
             Ok(host) => Ok(host.into_data()),
             Err(e) if strict => panic!("{e}"),

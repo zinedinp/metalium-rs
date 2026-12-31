@@ -178,7 +178,7 @@ struct Request<'a> {
 }
 
 /// Build the plan `r` asks for and print its summary.
-fn make(r: &Request) -> Result<(), String> {
+fn make(r: &Request<'_>) -> Result<(), String> {
     if std::env::var_os("TT_PROFILE").is_some() {
         return Err(
             "TT_PROFILE is set: profile mode on a dummy card reads its stamps back as zeros; \
@@ -266,7 +266,7 @@ pub(crate) fn read_plan(dir: &Path) -> Result<Json, String> {
 pub(crate) fn traces(dir: &Path) -> Result<BTreeMap<String, Json>, String> {
     let mut out = BTreeMap::new();
     let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for e in rd.filter_map(|e| e.ok()) {
+    for e in rd.filter_map(std::result::Result::ok) {
         let p = e.path();
         if p.extension().is_none_or(|x| x != "json")
             || p.file_name().is_some_and(|n| n == "plan.json")

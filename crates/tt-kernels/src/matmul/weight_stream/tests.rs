@@ -1,8 +1,11 @@
 //! Host models of a streamed product's lists, interleaved at random.
 
-use super::jobs::{jobs, FREED, SENT};
-use crate::matmul::{Fidelity, Out};
+use super::jobs::{freed, Streamed, SENT};
+use crate::job::Entry;
+use crate::matmul::Fidelity;
 use crate::tensor::{self, DramAlloc, DramTensor, Elem, Job, Step};
+use tensix_isa::dm::record::GatherFlags;
+use tensix_isa::dm::words::{Buffer, Credit, L1Multicast, L1Write, WaitCredit};
 use tensix_isa::dm::{credit_word, op, record};
 use tensix_isa::format::TileFormat;
 
@@ -29,36 +32,42 @@ fn built([m, k, n]: [usize; 3], s: Shape, feed: Feed) -> tensor::Result<Built> {
     let tiles: Vec<(u8, u8)> = (2..12)
         .flat_map(|y| columns.clone().map(move |x| (x, y)))
         .collect();
-    let work = jobs(
-        &mut alloc,
-        &a,
-        &b,
-        s,
-        Fidelity::HiFi2,
-        Out::Fp32,
+    let product = Streamed {
+        a: &a,
+        b: &b,
+        shape: s,
         feed,
-        &tiles,
-        None,
-    )?;
+        fidelity: Fidelity::HiFi2,
+        out: Elem::F32,
+    };
+    let work = product.work(&mut alloc, &tiles, None)?;
     Ok((work.jobs, tiles))
 }
 
-/// One unit: RISCV B's entries, each chunk's kernel as `(B's slot and what it must hold, the
-/// partial it must find, whether it packs)`, RISCV NC's entries.
+/// One unit: RISCV B's entries, its chunks' kernels and RISCV NC's entries.
 struct Unit {
-    b: Vec<[u32; 8]>,
-    #[allow(clippy::type_complexity)]
-    kernels: Vec<((u32, [u32; 8]), Option<usize>, bool)>,
-    nc: Vec<[u32; 8]>,
+    b: Vec<Entry>,
+    kernels: Vec<Kernel>,
+    nc: Vec<Entry>,
+}
+
+/// One chunk's kernel: `B`'s slot and what it must hold, the subblock whose partial it must find, and
+/// whether it packs.
+struct Kernel {
+    b: (u32, Entry),
+    loads: Option<usize>,
+    packs: bool,
 }
 
 /// What a gather of `B` reads: its record but for the slot it lands in.
 fn read_of(e: &[[u32; 8]]) -> (u32, [u32; 8]) {
-    (e[0][3], [e[0][1], e[0][6], e[0][7], e[3][2], 0, 0, 0, 0])
+    let g = record::Gather::of(&e[0]).unwrap();
+    let first = record::TensorRef::decode([e[3], e[4]]).unwrap().first;
+    (g.b_at, [g.word.bits(), g.j0, g.cols, first, 0, 0, 0, 0])
 }
 
-#[allow(clippy::type_complexity)]
-fn lists(job: &Job) -> Vec<(&Vec<[u32; 8]>, &Vec<[u32; 8]>)> {
+/// Each chunk's gather and writer's lists.
+fn lists(job: &Job) -> Vec<(&Vec<Entry>, &Vec<Entry>)> {
     job.chunks(3)
         .map(|c| match c {
             [Step::List { entries: r, .. }, Step::Kernel { .. }, Step::List { entries: w, .. }] => {
@@ -72,7 +81,9 @@ fn lists(job: &Job) -> Vec<(&Vec<[u32; 8]>, &Vec<[u32; 8]>)> {
 /// The last gather of `B` in a list.
 fn last_gather(e: &[[u32; 8]]) -> usize {
     (0..e.len())
-        .rfind(|&i| e[i][0] == record::GATHER && e[i][1] & record::GATHER_A_RESIDENT != 0)
+        .rfind(|&i| {
+            record::Gather::of(&e[i]).is_some_and(|g| g.word.contains(GatherFlags::A_RESIDENT))
+        })
         .unwrap()
 }
 
@@ -92,11 +103,16 @@ fn units(own: &[Job], streamed: &[Job]) -> Vec<Unit> {
             let has = |l: &Vec<[u32; 8]>, op: u32| l.iter().any(|e| e[0] == op);
             let loads = r0
                 .iter()
-                .any(|e| e[0] == op::WAIT_CREDIT && e[1] == credit_word(SENT));
+                .filter_map(WaitCredit::of)
+                .any(|w| w.addr == SENT.address());
             let packs = has(w0, record::SCATTER) || has(w0, op::WRITE_L1);
             let b = read_of(&r0[last_gather(r0)..]);
-            unit.kernels.push((b, loads.then_some(subblock), packs));
-            subblock += packs as usize;
+            unit.kernels.push(Kernel {
+                b,
+                loads: loads.then_some(subblock),
+                packs,
+            });
+            subblock += usize::from(packs);
             sections.push(w.clone());
         }
         unit.nc = writer_list(
@@ -122,10 +138,10 @@ fn run(units: &[Unit], tiles: &[(u8, u8)], seed: u64) -> std::result::Result<(),
     let (mut out, mut partial) = (vec![0usize; n], vec![0usize; n]);
     let (mut packed, mut wrote) = (vec![0usize; n], vec![0usize; n]);
     let mut streams = vec![[[0u32; 2]; 3]; n];
-    let stream = |w: u32| match w {
-        w if w == Stream::Input.word() => 0,
-        w if w == Stream::Output.word() => 1,
-        _ => 2,
+    let stream = |s: Stream| match s {
+        Stream::Input => 0,
+        Stream::Output => 1,
+        Stream::Transfer => 2,
     };
     // B's, the kernel's (two steps a chunk) and NC's next.
     let mut pc = vec![[0usize; 3]; n];
@@ -136,11 +152,15 @@ fn run(units: &[Unit], tiles: &[(u8, u8)], seed: u64) -> std::result::Result<(),
         let mut runnable = Vec::new();
         for (u, unit) in units.iter().enumerate() {
             let ready = |e: &[u32; 8]| match e[0] {
-                op::WAIT_CREDIT => words[u][word(e[1]).unwrap()].wrapping_sub(e[2]) as i32 >= 0,
+                op::WAIT_CREDIT => {
+                    let w = WaitCredit::of(e).unwrap();
+                    words[u][word(w.addr).unwrap()].wrapping_sub(w.target) as i32 >= 0
+                }
                 op::CB => {
-                    let [rcv, cons] = streams[u][stream(e[1])];
-                    (e[2] != Action::Reserve.word() || rcv - cons < 2)
-                        && (e[2] != Action::Wait.word() || rcv > cons)
+                    let cb = Buffer::of(e).unwrap();
+                    let [rcv, cons] = streams[u][stream(cb.stream)];
+                    (cb.action != Action::Reserve || rcv - cons < 2)
+                        && (cb.action != Action::Wait || rcv > cons)
                 }
                 _ => true,
             };
@@ -170,7 +190,11 @@ fn run(units: &[Unit], tiles: &[(u8, u8)], seed: u64) -> std::result::Result<(),
         }
         if actor == 1 {
             let c = pc[u][1];
-            let ((slot, want), loads, packs) = units[u].kernels[c / 2];
+            let Kernel {
+                b: (slot, want),
+                loads,
+                packs,
+            } = units[u].kernels[c / 2];
             if slots[u].get(&slot) != Some(&want) {
                 return Err(format!(
                     "unit {u}'s chunk {}: its slot holds another",
@@ -204,27 +228,32 @@ fn run(units: &[Unit], tiles: &[(u8, u8)], seed: u64) -> std::result::Result<(),
         pc[u][actor] += record::len(e[0]).max(1);
         match e[0] {
             op::CREDIT => {
-                let w = &mut words[at(e[1], e[2])][word(e[3]).unwrap()];
-                *w = w.wrapping_add(e[4]);
+                let c = Credit::of(&e).unwrap();
+                let w = &mut words[at(c.x, c.y)][word(c.addr).unwrap()];
+                *w = w.wrapping_add(c.value);
             }
-            op::CB => match e[2] {
-                a if a == Action::Push.word() => streams[u][stream(e[1])][0] += 1,
-                a if a == Action::Pop.word() => streams[u][stream(e[1])][1] += 1,
-                _ => {}
-            },
+            op::CB => {
+                let cb = Buffer::of(&e).unwrap();
+                match cb.action {
+                    Action::Push => streams[u][stream(cb.stream)][0] += 1,
+                    Action::Pop => streams[u][stream(cb.stream)][1] += 1,
+                    _ => {}
+                }
+            }
             op::WRITE_L1_MCAST => {
-                let [x0, y0, x1, y1] = e[1].to_le_bytes();
+                let m = L1Multicast::of(&e).unwrap();
+                let ((x0, y0), (x1, y1)) = (m.corners.start, m.corners.end);
                 for (y, x) in (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| (y, x))) {
-                    let t = at(x as u32, y as u32);
+                    let t = at(u32::from(x), u32::from(y));
                     // The NIU leaves the sender out.
                     if t == u {
                         continue;
                     }
-                    match word(e[3]) {
+                    match word(m.to) {
                         Some(w) => words[t][w] = words[u][w],
                         None => {
-                            let sent = slots[u][&e[4]];
-                            slots[t].insert(e[3], sent);
+                            let sent = slots[u][&m.from];
+                            slots[t].insert(m.to, sent);
                         }
                     }
                 }
@@ -232,20 +261,23 @@ fn run(units: &[Unit], tiles: &[(u8, u8)], seed: u64) -> std::result::Result<(),
             op::WRITE_L1 | record::SCATTER => {
                 // A partial of several requests is one write of the subblock.
                 let first = p == 0 || list[p - 1][0] != op::WRITE_L1;
-                wrote[u] += first as usize;
+                wrote[u] += usize::from(first);
                 if out[u] != wrote[u] {
                     return Err(format!(
                         "unit {u} writes subblock {} for {}",
                         out[u], wrote[u]
                     ));
                 }
-                if e[0] == op::WRITE_L1 {
-                    partial[at(e[1], e[2])] = out[u];
+                if let Some(w) = L1Write::of(&e) {
+                    partial[at(w.x, w.y)] = out[u];
                 }
             }
-            record::GATHER if e[1] & record::GATHER_A_RESIDENT != 0 => {
-                let (slot, read) = read_of(&list[p..]);
-                slots[u].insert(slot, read);
+            record::GATHER => {
+                let g = record::Gather::of(&e).unwrap();
+                if g.word.contains(GatherFlags::A_RESIDENT) {
+                    let (slot, read) = read_of(&list[p..]);
+                    slots[u].insert(slot, read);
+                }
             }
             _ => {}
         }
@@ -334,17 +366,15 @@ fn a_chosen_cut_builds_and_its_lists_are_cut() {
         let b = crate::bfp::BfpTensor::from_parts(k * 32, n * 32, bfp, laid.unwrap());
         let b = DramTensor::from_bfp(b);
         let s = choose(&a, &b, fidelity, tiles.len())?;
-        let work = jobs(
-            &mut alloc,
-            &a,
-            &b,
-            s,
+        let product = Streamed {
+            a: &a,
+            b: &b,
+            shape: s,
+            feed: Feed::Stream,
             fidelity,
-            Out::Bf16,
-            Feed::Stream,
-            &tiles,
-            None,
-        );
+            out: Elem::BF16,
+        };
+        let work = product.work(&mut alloc, &tiles, None);
         let work = work.unwrap_or_else(|e| panic!("[{m}, {k}, {n}] {s:?}: {e}"));
         crate::session::linked_groups(&work.jobs, tiles.len())
             .unwrap_or_else(|e| panic!("[{m}, {k}, {n}] {s:?}: {e}"));
@@ -379,7 +409,7 @@ fn a_chosen_cut_builds_and_its_lists_are_cut() {
     let stored = [TileFormat::BFP8, TileFormat::BFP4, TileFormat::BFP2];
     let ends = [(data.end, 20), (data.base + data.len() / 2, 0)];
     for (stored, (end, least)) in stored.into_iter().flat_map(|f| ends.map(|e| (f, e))) {
-        let _arena = crate::l1::narrowed(end);
+        let _arena = crate::plan_context::narrowed(end);
         let mut chosen = 0;
         for m in [16, 23, 30, 32, 64] {
             for k in [64, 80, 129, 208, 400] {
@@ -417,9 +447,11 @@ fn a_sender_short_of_one_free_is_caught() {
         let (streamed, at) = product(tiles, s, Feed::Stream);
         let mut units = units(&own, &streamed);
         for e in units.iter_mut().flat_map(|u| &mut u.nc) {
-            if e[0] == op::WAIT_CREDIT && e[1] >= credit_word(FREED) {
-                e[2] = e[2].saturating_sub(1);
-            }
+            WaitCredit::edit(e, |w| {
+                if w.addr >= freed(0).address() {
+                    w.target = w.target.saturating_sub(1);
+                }
+            });
         }
         assert!(
             (0..40).any(|seed| run(&units, &at, seed).is_err()),

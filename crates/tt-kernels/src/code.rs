@@ -146,33 +146,19 @@ impl std::fmt::Debug for Programs {
 }
 
 /// Why a program's loops cannot be handed to the runner.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LoopError {
     /// More than `mailbox::loops::MAX`.
+    #[error("{0} block repeats, past the runner's {max}", max = loops::MAX)]
     TooMany(usize),
     /// A field does not fit `mailbox::loops::entry`, or a loop runs past the
     /// program.
+    #[error("block repeat {0:?} does not fit the runner's table")]
     Field(Loop),
     /// Two loops overlap without one holding the other, or one is three deep.
+    #[error("block repeats {0:?} and {1:?} neither disjoint nor nested once")]
     Nesting(Loop, Loop),
 }
-
-impl std::fmt::Display for LoopError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            LoopError::TooMany(n) => {
-                write!(f, "{n} block repeats, past the runner's {}", loops::MAX)
-            }
-            LoopError::Field(l) => write!(f, "block repeat {l:?} does not fit the runner's table"),
-            LoopError::Nesting(a, b) => write!(
-                f,
-                "block repeats {a:?} and {b:?} neither disjoint nor nested once"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for LoopError {}
 
 /// Instructions and the loops over them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -202,7 +188,7 @@ impl Code {
     }
 
     /// The stream the runner pushes: each loop's range `count` times, as
-    /// `tt_firmware::corpus::Pusher::span` walks it.
+    /// `Pusher::span` walks it (`tt-firmware/src/corpus/pusher.rs`).
     pub fn expand(&self) -> Vec<Instruction> {
         let mut out = Vec::new();
         span(&self.ins, &self.loops, 0, self.ins.len() as u32, &mut out);
@@ -467,8 +453,9 @@ mod tests {
     /// the loop runs twice, and in a body that is recorded and replayed.
     #[test]
     fn a_loop_that_ends_on_a_stepped_gpr_is_unsettled() {
-        let step = encode::adddmareg(10, 11, 10).unwrap();
-        let write = tensix_isa::backend::write_word(10, 72).unwrap();
+        use tensix_isa::backend::{add_gprs, write_word, ConfigWord, Gpr};
+        let step = add_gprs(Gpr::R10, Gpr::R11, Gpr::R10);
+        let write = write_word(Gpr::R10, ConfigWord::new(72).unwrap());
         let of = |body: Vec<Instruction>, count| {
             let len = body.len() as u32;
             let loops = vec![Loop {
@@ -521,7 +508,7 @@ mod tests {
     fn every_sfpu_kernel_fuses() {
         use crate::sfpu::{kernel, ops, ops::Broadcast};
         let mut fused = 0;
-        for kind in (1..=crate::kind::LAST).chain(0x100..=0x1ff) {
+        for &kind in crate::sfpu::SfpuOp::ALL {
             for (bcast, rows) in [
                 (Broadcast::None, 32),
                 (Broadcast::Row, 32),

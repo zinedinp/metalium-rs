@@ -10,14 +10,14 @@
 #![no_std]
 #![no_main]
 
-use tt_firmware::cfg::write_config_field;
-use tt_firmware::tensix::{push, read_dst32, wait_for_coprocessor};
-use tt_firmware::{fail, finish, l1_read32, publish, spin};
 use tensix_isa::backend;
 use tensix_isa::cfg::ConfigBank;
 use tensix_isa::mailbox::{self, panic_code};
 use tensix_isa::sfpu::{self, dst32_address, store_format};
 use tensix_isa::tensix::{RiscvT1, TensixThread, Thread1};
+use tt_firmware::cfg::write_config_field;
+use tt_firmware::tensix::{push, read_dst32, wait_for_coprocessor};
+use tt_firmware::{fail, finish, l1_read32, publish, spin};
 
 /// Which core this image is loaded onto, and which Tensix thread it therefore
 /// drives.
@@ -108,9 +108,7 @@ pub extern "Rust" fn firmware_main() -> ! {
     let Ok(store) = sfpu::store(2, store_format::FP32, 0, 0) else {
         fail(panic_code::EXPLICIT)
     };
-    let Ok(sfpu_barrier) = backend::wait_for_sfpu(backend::Before::EVERYTHING) else {
-        fail(panic_code::EXPLICIT)
-    };
+    let sfpu_barrier = backend::wait_for_sfpu(backend::Before::EVERYTHING);
 
     // SAFETY: `Riscv` may push to `Thread` -- the type system checked it; the host
     // released the Tensix

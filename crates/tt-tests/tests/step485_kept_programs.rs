@@ -28,7 +28,8 @@ use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
 use tt_kernels::sfpu::scan::ScanOp;
 use tt_kernels::sfpu::sort::Spec;
-use tt_kernels::tensor::{BlockOperand, DramTensor, Elem, Eltwise, Operand, TensorError};
+use tt_kernels::sfpu::SfpuOp;
+use tt_kernels::tensor::{BlockOperand, DramTensor, Elem, Eltwise, Number, Operand, TensorError};
 use tt_tests::harness::BUDGET;
 use tt_tests::kept::{runs_again, stored_again};
 use tt_ttsim::fork_scope;
@@ -100,6 +101,7 @@ struct Of {
     mask: DramTensor,
     /// `[64, 64]` of I32.
     whole: DramTensor,
+    rate: Number,
 }
 
 impl Of {
@@ -142,6 +144,7 @@ impl Of {
                 64,
                 Elem::I32,
             ),
+            rate: s.number(0.25).unwrap(),
         }
     }
 }
@@ -169,7 +172,7 @@ fn bits(s: &mut Session<Card<'_>>, t: &DramTensor) -> Vec<u32> {
 
 const HOW: (SrcRoute, Fidelity) = (SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
 
-fn apply(kind: u32, scalar: f32) -> Eltwise {
+fn apply(kind: SfpuOp, scalar: f32) -> Eltwise {
     Eltwise {
         kind,
         scalar,
@@ -189,6 +192,8 @@ fn arithmetic(x: &Of) -> Vec<Op<'_>> {
         "a sum": |s| s.eltwise(apply(kind::ADD, 0.0), a, Some(b))?,
         "a sum of rows and one": |s| s.eltwise(apply(kind::ADD, 0.0), &x.rows, Some(&x.row))?,
         "a scaling": |s| s.eltwise(apply(kind::MUL_SCALAR, 0.25), &x.ragged, None)?,
+        "a scaling by a number read": |s| s.eltwise_with_number(
+            kind::MUL_SCALAR, BlockOperand::whole(&x.ragged), &x.rate, None)?,
         "a quotient of integers": |s| s.eltwise(apply(kind_sfpu::INT_DIV, 0.0), &x.whole, Some(&x.whole))?,
         "a power": |s| s.pow(a, PowExponent::Scalar(1.5))?,
         "a product on the Matrix Unit": |s| s.matrix_eltwise(

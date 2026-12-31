@@ -35,6 +35,8 @@ use tensix_isa::dm::nc_counters as c;
 use tensix_isa::perf::niu;
 use tensix_isa::tensix::timestamper::WALL_CLOCK_L;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
+#[cfg(feature = "silicon")]
+use tt_kernels::profile_mode::CounterSet;
 use tt_kernels::profile_mode::{nc_samples, CounterTable};
 use tt_kernels::session::{Session, TileChoice};
 #[cfg(feature = "silicon")]
@@ -354,7 +356,7 @@ fn known_answers_on_a_card() {
         // whichever NIU the channel's write takes; B reads each input slot on NoC 0. So over the
         // copy's pairs the words sent on both NoCs add up to 65 a tile, exactly. (The upload, a
         // card tilize B reads from host memory, is counted apart and only printed.)
-        let noc = CounterTable::named("noc").unwrap();
+        let noc = CounterTable::of_set(CounterSet::Noc);
         let words = tensix_isa::dm::TILE_SLOT / 64;
         for cols in [256, 512] {
             let tiles = 8 * cols as u64 / 32;
@@ -401,7 +403,7 @@ fn known_answers_on_a_card() {
         }
 
         // The matrix unit, math's operands and T1's held instructions.
-        let compute = CounterTable::named("compute").unwrap();
+        let compute = CounterTable::of_set(CounterSet::Compute);
         let t = uploaded(s, 256);
         let c = counted(s, &compute, copy_of(t));
         told("compute, copy 256 x 256", &compute, &c);
@@ -471,10 +473,10 @@ fn counted_copy<T: tt_device::Transport>(
     s.free(t).unwrap();
     s.free(out).unwrap();
     let tr = report.traces.values().next().expect("one trace");
-    (
-        tr.counter_units.clone(),
-        tr.counters.iter().map(|c| c.pairs).collect(),
-    )
+    tr.by_op
+        .iter()
+        .map(|op| (op.streams.sampled.clone(), op.streams.counts.pairs))
+        .unzip()
 }
 
 /// `TT_PROFILE_COUNTERS` at the default detail: an op too big for the pipeline detail's window
@@ -487,7 +489,7 @@ fn counted_copy<T: tt_device::Transport>(
 fn counters_at_the_default_detail() {
     use tt_kernels::profile_mode::Detail;
     with_session(TileChoice::Rect { cols: 4, rows: 2 }, |s| {
-        let table = CounterTable::named("noc").unwrap();
+        let table = CounterTable::of_set(CounterSet::Noc);
         let (pipe_units, pipe_pairs) = counted_copy(s, Detail::Pipeline, Some(table));
         let (units, pairs) = counted_copy(s, Detail::Ops, Some(table));
         let (none, none_pairs) = counted_copy(s, Detail::Ops, None);
@@ -503,7 +505,8 @@ fn counters_at_the_default_detail() {
         assert_eq!(units, pipe_units, "the same units, op by op");
         assert_eq!(pairs, pipe_pairs, "as many pairs, op by op");
         assert!(
-            none.iter().all(|u| u.is_empty()) && none_pairs.iter().all(|&p| p == 0),
+            none.iter().all(std::collections::BTreeSet::is_empty)
+                && none_pairs.iter().all(|&p| p == 0),
             "no table, nothing sampled"
         );
     });
@@ -518,7 +521,7 @@ fn counters_at_the_default_detail() {
 fn every_unit_started_during_a_profile_is_sampled() {
     use tt_kernels::profile_mode::{Detail, ProfileOptions};
     with_session(TileChoice::Rect { cols: 4, rows: 2 }, |s| {
-        let table = CounterTable::named("compute").unwrap();
+        let table = CounterTable::of_set(CounterSet::Compute);
         let options = ProfileOptions {
             detail: Detail::Pipeline,
             counters: Some(table),
@@ -541,10 +544,11 @@ fn every_unit_started_during_a_profile_is_sampled() {
         s.free(t).unwrap();
         s.free(out).unwrap();
         let tr = report.traces.values().next().expect("one trace");
+        let streams = || tr.by_op.iter().map(|op| &op.streams);
         let ran: std::collections::BTreeSet<u16> =
-            tr.pipe_batches.iter().flatten().map(|u| u.0).collect();
+            streams().flat_map(|s| &s.first).map(|u| u.unit).collect();
         let sampled: std::collections::BTreeSet<u16> =
-            tr.counter_units.iter().flatten().copied().collect();
+            streams().flat_map(|s| &s.sampled).copied().collect();
         eprintln!(
             "{} units ran the copy's pairs, {} sampled: {sampled:?}",
             ran.len(),

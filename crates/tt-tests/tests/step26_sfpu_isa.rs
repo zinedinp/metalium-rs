@@ -75,13 +75,13 @@ fn on_device(dev: &mut harness::Dev<'_>, math: &[Instruction], a: &[u32], b: &[u
     unpack.extend(config_program(&words));
     unpack.extend(unpack_tile_to_dst(STAGE, 0));
     unpack.extend(unpack_tile_to_dst(STAGE_B, 64));
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     let mut m = vec![state_id()];
     m.extend_from_slice(math);
-    m.push(backend::wait_for_sfpu(Before::EVERYTHING).unwrap());
+    m.push(backend::wait_for_sfpu(Before::EVERYTHING));
     let mut pack = vec![state_id()];
     pack.extend(pack_tile_from_dst(OUT, 128));
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     let (ia, ib) = (image(a), image(b));
     let sentinel = vec![0xA5u8; 4096];
     let out = harness::run(
@@ -126,7 +126,7 @@ fn cases() -> Vec<(&'static str, Body)> {
             p.mad(LReg::L0, LReg::L3, LReg::L1, LReg::L2);
         }),
         ("negated mad", |p| {
-            p.nmad(LReg::L0, LReg::L1, LReg::L0, LReg::L2)
+            p.nmad(LReg::L0, LReg::L1, LReg::L0, LReg::L2);
         }),
         ("mad into its own operand, then used", |p| {
             p.mad(LReg::L0, LReg::L1, LReg::L1, LReg::L1);
@@ -150,7 +150,7 @@ fn cases() -> Vec<(&'static str, Body)> {
                 Cond::Gte0(LReg::L1),
                 |p| p.mul(LReg::L0, LReg::L1, LReg::L2),
                 |p| p.sub(LReg::L1, LReg::L0, LReg::L2),
-            )
+            );
         }),
         ("exponent and mantissa, added as integers", |p| {
             p.exponent(LReg::L0, true, LReg::L3);
@@ -158,10 +158,10 @@ fn cases() -> Vec<(&'static str, Body)> {
             p.iadd(LReg::L3, LReg::L2);
         }),
         ("an undebiased exponent", |p| {
-            p.exponent(LReg::L1, false, LReg::L2)
+            p.exponent(LReg::L1, false, LReg::L2);
         }),
         ("set the exponent", |p| {
-            p.set_exponent(LReg::L0, 127, LReg::L2)
+            p.set_exponent(LReg::L0, 127, LReg::L2);
         }),
         ("scale by 2^5 then 2^20", |p| {
             p.scale_by_pow2(LReg::L0, 5, LReg::L3);
@@ -178,7 +178,7 @@ fn cases() -> Vec<(&'static str, Body)> {
             p.mov(LReg::L0, LReg::L2);
         }),
         ("an immediate integer add", |p| {
-            p.iadd_imm(LReg::L0, -1000, LReg::L2)
+            p.iadd_imm(LReg::L0, -1000, LReg::L2);
         }),
         ("a logical right shift by a register", |p| {
             p.loadi_bits(LReg::L3, (-7i32) as u32);
@@ -186,7 +186,7 @@ fn cases() -> Vec<(&'static str, Body)> {
             p.shr_by(LReg::L3, LReg::L2);
         }),
         ("an approximate reciprocal", |p| {
-            p.approx_recip(LReg::L0, LReg::L2)
+            p.approx_recip(LReg::L0, LReg::L2);
         }),
         ("nested scopes, every condition", |p| {
             p.mov(LReg::L1, LReg::L2);
@@ -363,8 +363,9 @@ struct Case {
     body: Body,
     fmt: Format,
     /// ttsim runs it. `SFPLUTFP32` is modelled there only with `Mod1` 2 or 6,
-    /// and an encoding with `Mod1Mirror` set is refused at decode (divergence
-    /// row 70): those cases are silicon's alone.
+    /// an encoding with `Mod1Mirror` set is refused at decode (divergence
+    /// row 70), and so is `SFPARECIP` with `Mod1` 1 (row 102): those cases are
+    /// silicon's alone.
     sim: bool,
 }
 
@@ -386,6 +387,8 @@ fn program_with(policy: LoopPolicy, c: &Case) -> Program {
 /// The instructions milestone 10.2 adds (`isa-coverage.md` 10.2a), one
 /// case each, plus the Tier 2 `SFPLUTFP32` destination measured directly.
 fn cases_10_2a() -> Vec<Case> {
+    use tensix_isa::isa::generated::encode;
+    use tensix_isa::numerics::sfpu::arecip_mod1;
     use tt_kernels::sfpu::{ConfigLReg, LutTable};
     let c = |name, prologue, body, fmt| Case {
         name,
@@ -414,7 +417,7 @@ fn cases_10_2a() -> Vec<Case> {
             |p| {
                 p.mov(LReg::L1, LReg::L2);
                 p.if_(Cond::LessEq(LReg::L0, LReg::L1), |p| {
-                    p.mov(LReg::L0, LReg::L2)
+                    p.mov(LReg::L0, LReg::L2);
                 });
             },
             Format::Int32,
@@ -423,7 +426,7 @@ fn cases_10_2a() -> Vec<Case> {
             "SFPLE writing a mask",
             none,
             |p| {
-                p.raw(tensix_isa::isa::generated::encode::sfple(1, 0, 8).unwrap());
+                p.raw(encode::sfple(1, 0, 8).unwrap());
                 p.mov(LReg::L0, LReg::L2);
             },
             Format::Int32,
@@ -465,6 +468,27 @@ fn cases_10_2a() -> Vec<Case> {
                 p.addi(0.75, LReg::L2);
             },
             Format::Fp32,
+        ),
+        c(
+            "a logical right shift by an immediate",
+            none,
+            |p| p.raw(encode::sfpshft(-3i32 as u32 & 0xfff, 0, 2, 1 | 4).unwrap()),
+            Format::Int32,
+        ),
+        c(
+            "an arithmetic right shift by an immediate",
+            none,
+            |p| p.raw(encode::sfpshft(-7i32 as u32 & 0xfff, 0, 2, 1 | 2 | 4).unwrap()),
+            Format::Int32,
+        ),
+        c(
+            "an integer shift by the most negative amount",
+            |p| p.loadi_bits(LReg::L3, 0x8000_0000),
+            |p| {
+                p.mov(LReg::L0, LReg::L2);
+                p.shr_by(LReg::L3, LReg::L2);
+            },
+            Format::Int32,
         ),
         c(
             "xor",
@@ -571,6 +595,16 @@ fn cases_10_2a() -> Vec<Case> {
             },
             Format::Fp32,
         ),
+        // `VD` holds B first: a lane whose `VB` is not negative takes `VC`, and does not keep it.
+        si(
+            "the reciprocal where VB is negative",
+            none,
+            |p| {
+                p.mov(LReg::L1, LReg::L2);
+                p.raw(encode::sfparecip(1, 0, 2, arecip_mod1::COND_RECIP).unwrap());
+            },
+            Format::Fp32,
+        ),
         si(
             "a six-entry FP16 table split at 4.0",
             none,
@@ -616,7 +650,7 @@ fn cases_10_2a() -> Vec<Case> {
                 p.loadi_bits(LReg::L7, 5);
                 // `VD = 2`, `Mod1 = 10`, the mirror matching: the result lands in
                 // `L5`, and `L2` keeps B.
-                p.raw(tensix_isa::isa::generated::encode::sfplutfp32(8, 2, 10).unwrap());
+                p.raw(encode::sfplutfp32(8, 2, 10).unwrap());
                 p.xor(LReg::L5, LReg::L2);
             },
             Format::Int32,

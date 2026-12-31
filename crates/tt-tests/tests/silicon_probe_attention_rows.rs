@@ -15,7 +15,7 @@
 
 use std::time::Instant;
 
-use tt_kernels::attention::{probe_stages, Item};
+use tt_kernels::attention::{probe_stages, Item, Stage, Stages};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::profile_mode::OpBytes;
 use tt_kernels::session::{Session, TileChoice};
@@ -145,8 +145,8 @@ fn attention_rows_kernel_by_kernel() {
                 "l {l}: the replay is the eager op"
             );
             println!("MEASURE attention-rows l {l}: whole op {whole:.1} us");
-            for (n, name) in KERNELS.iter().enumerate().skip(1) {
-                probe_stages(!(1 << n));
+            for (stage, name) in Stage::ALL.into_iter().zip(KERNELS).skip(1) {
+                probe_stages(Stages::Without(stage));
                 let (us, out) = op_us(&mut s, &mut op);
                 s.free(out).unwrap();
                 println!(
@@ -154,30 +154,30 @@ fn attention_rows_kernel_by_kernel() {
                     whole - us
                 );
             }
-            probe_stages(1);
+            probe_stages(Stages::Only(&[Stage::Scores]));
             let (us, out) = op_us(&mut s, &mut op);
             s.free(out).unwrap();
             println!("MEASURE attention-rows l {l}: reads, qk and writes only {us:.1} us");
             // Which kernel before `SUB_EXP` or `DIV` makes it slow, if any.
             for set in [
-                &[3usize][..],
-                &[5],
-                &[1, 5],
-                &[4, 5],
-                &[2, 3],
-                &[1, 3],
-                &[3, 5],
+                &[Stage::SubExp][..],
+                &[Stage::Div],
+                &[Stage::ScaleMask, Stage::Div],
+                &[Stage::Sum, Stage::Div],
+                &[Stage::Max, Stage::SubExp],
+                &[Stage::ScaleMask, Stage::SubExp],
+                &[Stage::SubExp, Stage::Div],
             ] {
-                probe_stages(set.iter().map(|&n| 1 << n).sum());
+                probe_stages(Stages::Only(set));
                 let (with, out) = op_us(&mut s, &mut op);
                 s.free(out).unwrap();
-                let names: Vec<_> = set.iter().map(|&n| KERNELS[n]).collect();
+                let names: Vec<_> = set.iter().map(|&s| KERNELS[s as usize]).collect();
                 println!(
                     "MEASURE attention-rows l {l}: qk, {names:?}: {with:.1} us ({:.1} over qk alone)",
                     with - us
                 );
             }
-            probe_stages(u32::MAX);
+            probe_stages(Stages::All);
             // The same kinds as ordinary element-wise ops on one unit: `[1, l]` by a `[1, 1]`
             // column, row-limited, as RMSNorm's `DIV` runs.
             s.set_spread(tt_kernels::session::Spread::Fixed(1));
@@ -356,8 +356,8 @@ fn attention_rows_batched() {
                  ({kv_mb:.1} MB of keys and values, {:.0} GB/s)",
                 kv_mb * 1e3 / whole
             );
-            for (n, name) in KERNELS.iter().enumerate().skip(1) {
-                probe_stages(!(1 << n));
+            for (stage, name) in Stage::ALL.into_iter().zip(KERNELS).skip(1) {
+                probe_stages(Stages::Without(stage));
                 let (us, out) = op_us(&mut s, |s| op(s, &all));
                 s.free(out).unwrap();
                 println!(
@@ -365,11 +365,11 @@ fn attention_rows_batched() {
                     whole - us
                 );
             }
-            probe_stages(1);
+            probe_stages(Stages::Only(&[Stage::Scores]));
             let (us, out) = op_us(&mut s, |s| op(s, &all));
             s.free(out).unwrap();
             println!("MEASURE attention-batched l {l}: reads, qk and writes only {us:.1} us");
-            probe_stages(u32::MAX);
+            probe_stages(Stages::All);
             // Batch 1, 4, 8 and 32's items (32 heads a sequence), as many heads a job as fit and
             // one a job.
             for n in [32usize, 120, 256, 480, 1024] {
@@ -424,17 +424,19 @@ fn attention_rows_batched() {
 #[test]
 #[ignore = "benchmark"]
 fn attention_rows_read_ahead_bound() {
-    use tt_kernels::attention::{probe_skip_gathers, probe_skip_mask, probe_stages};
+    use tt_kernels::attention::{probe_skip_gathers, probe_skip_mask};
     let card = device_index();
-    let counts: Vec<usize> = std::env::var("TT_ATTENTION_ITEMS").map_or(vec![1024, 256], |v| {
-        v.split(',').map(|x| x.trim().parse().unwrap()).collect()
-    });
+    let counts: Vec<usize> = std::env::var("TT_ATTENTION_ITEMS").map_or_else(
+        |_| vec![1024, 256],
+        |v| v.split(',').map(|x| x.trim().parse().unwrap()).collect(),
+    );
     // B's own reads' cap, as `DataMover` sets it (`TT_IN_FLIGHT_CAP`, a development knob).
     let cap = std::env::var("TT_IN_FLIGHT_CAP")
         .unwrap_or_else(|_| tensix_isa::dm::TILE_IN_FLIGHT_CAP.to_string());
-    let lengths: Vec<usize> = std::env::var("TT_ATTENTION_LENGTHS").map_or(vec![256, 512], |v| {
-        v.split(',').map(|x| x.trim().parse().unwrap()).collect()
-    });
+    let lengths: Vec<usize> = std::env::var("TT_ATTENTION_LENGTHS").map_or_else(
+        |_| vec![256, 512],
+        |v| v.split(',').map(|x| x.trim().parse().unwrap()).collect(),
+    );
     let capture_arena = std::env::var("TT_ATTENTION_ARENA").is_ok_and(|v| v == "capture");
     let metered = std::env::var("TT_ATTENTION_PIPELINE").is_ok_and(|v| v == "1");
     if let Err(e) = fork_scope(|| {
@@ -505,14 +507,15 @@ fn attention_rows_read_ahead_bound() {
                     "l {l}, {n} items: the replay is the eager op"
                 );
                 // (name, kernels kept, reads skipped, mask skipped)
-                let variants: [(&str, u32, bool, bool); 5] = [
-                    ("whole op", u32::MAX, false, false),
-                    ("reads and writes, the maximum alone", 1 << 2, false, false),
-                    ("kernels and writes, no reads", u32::MAX, true, false),
-                    ("whole op, no mask", u32::MAX, false, true),
+                let maximum = Stages::Only(&[Stage::Max]);
+                let variants: [(&str, Stages<'_>, bool, bool); 5] = [
+                    ("whole op", Stages::All, false, false),
+                    ("reads and writes, the maximum alone", maximum, false, false),
+                    ("kernels and writes, no reads", Stages::All, true, false),
+                    ("whole op, no mask", Stages::All, false, true),
                     (
                         "reads and writes, the maximum alone, no mask",
-                        1 << 2,
+                        maximum,
                         false,
                         true,
                     ),
@@ -558,7 +561,7 @@ fn attention_rows_read_ahead_bound() {
                         );
                     }
                 }
-                probe_stages(u32::MAX);
+                probe_stages(Stages::All);
                 probe_skip_gathers(false);
                 probe_skip_mask(false);
                 let [whole_t, reads, kernels, no_mask, reads_no_mask] = times;
@@ -692,7 +695,8 @@ fn attention_rows_split_in_half() {
             let split = time(&mut s, &halves, l / 2, 2 * heads);
             let one_rate = time(&mut s, &halves[..heads], l / 2, heads);
             let mb = (2 * l * heads * d * 4) as f64 / 1e6;
-            let show = |t: Option<f64>| t.map_or("does not fit".into(), |t| format!("{t:.1} us"));
+            let show =
+                |t: Option<f64>| t.map_or_else(|| "does not fit".into(), |t| format!("{t:.1} us"));
             println!(
                 "MEASURE attention-split l {l} ({mb:.2} MB): today {} on {heads} units, \
                  halves {} on {} units, one half a head on {heads} units {}",

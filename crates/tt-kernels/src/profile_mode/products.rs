@@ -128,8 +128,8 @@ impl ProfileReport {
                     "| {i} | {} | {span:.1} | {} | {} | {items}{} | {} | {} | {} | {} | {:.2} | {} | \
                      {} | {} | {} |",
                     named(o.label),
-                    model.map_or("-".into(), |m| format!("{m:.1}")),
-                    model.map_or("-".into(), |m| format!("{:.1}", span / m.max(1e-3))),
+                    model.map_or_else(|| "-".into(), |m| format!("{m:.1}")),
+                    model.map_or_else(|| "-".into(), |m| format!("{:.1}", span / m.max(1e-3))),
                     by(p.tiles),
                     p.form,
                     by(p.block),
@@ -192,12 +192,11 @@ mod tests {
             work: 531_900,
             ..UnitTime::default()
         };
-        let t = TraceSamples {
-            ops: vec![op("inject", vec![plan]), op("other", Vec::new())],
-            samples: vec![vec![time], vec![time]],
-            units: vec![vec![unit], vec![unit]],
-            ..TraceSamples::default()
-        };
+        let mut t = TraceSamples::of(vec![op("inject", vec![plan]), op("other", Vec::new())]);
+        for op in &mut t.by_op {
+            op.times.push(time);
+            op.units.push(unit);
+        }
         let report = ProfileReport {
             ticks_per_us: 1350.0,
             ..ProfileReport::default()

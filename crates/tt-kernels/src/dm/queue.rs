@@ -73,12 +73,7 @@ impl<N: NocId> DataMover<N> {
         }
         // The mover's own checks, run first, so a bad entry costs no PCIe.
         self.check(entries)?;
-        let bytes: Vec<u8> = entries
-            .iter()
-            .flatten()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        d.l1_write(w, self.tile, self.mover.list, &bytes)?;
+        self.write_entries(d, w, 0, entries)?;
         d.write32(w, self.tile, self.mover.at(dm::OP), op::LIST)?;
         d.write32(w, self.tile, self.mover.at(dm::LEN), entries.len() as u32)?;
         self.seq = self.seq.wrapping_add(1).max(1);
@@ -128,7 +123,7 @@ impl<N: NocId> DataMover<N> {
                     .held
                     .first()
                     .copied()
-                    .or(self.in_flight.front().map(|f| f.0))
+                    .or_else(|| self.in_flight.front().map(|f| f.0))
                     .unwrap_or(0),
             });
         }
@@ -230,24 +225,29 @@ impl<N: NocId> DataMover<N> {
                 .0;
             self.wait_for(d, w, oldest)?;
         };
-        let bytes: Vec<u8> = entries
-            .iter()
-            .flatten()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        d.l1_write(
-            w,
-            self.tile,
-            self.mover.list + first as u64 * dm::ENTRY_BYTES,
-            &bytes,
-        )?;
-        let slot = self.mover.at(dm::QUEUE_SLOTS) + (self.head % dm::QUEUE_LEN) as u64 * 4;
+        self.write_entries(d, w, first, entries)?;
+        let slot = self.mover.at(dm::QUEUE_SLOTS) + u64::from(self.head % dm::QUEUE_LEN) * 4;
         d.write32(w, self.tile, slot, dm::queue_slot(first, n))?;
         self.head = self.head.wrapping_add(1);
         d.write32(w, self.tile, self.mover.at(dm::QUEUE_HEAD), self.head)?;
         self.in_flight.push_back((self.head, first, n));
         self.write_at = first + n;
         Ok(self.head)
+    }
+
+    /// `entries` into the ring of lists, from its entry `first` on.
+    fn write_entries<T: Transport>(
+        &mut self,
+        d: &mut Device<T>,
+        w: &Window,
+        first: u32,
+        entries: &[[u32; 8]],
+    ) -> Result<()> {
+        self.bytes.clear();
+        self.bytes
+            .extend(entries.iter().flatten().flat_map(|v| v.to_le_bytes()));
+        let at = self.mover.list + u64::from(first) * dm::ENTRY_BYTES;
+        Ok(d.l1_write(w, self.tile, at, &self.bytes)?)
     }
 
     fn room(&self, n: u32) -> Option<u32> {

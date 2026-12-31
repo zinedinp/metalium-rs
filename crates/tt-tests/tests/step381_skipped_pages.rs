@@ -1,5 +1,5 @@
 //! A grouped product's pages that hold no tokens read nothing (`docs/guide/mixture-of-experts.md`;
-//! `Session::matmul_grouped_skipping`, `record::GATHER_INDEXED`'s skip word): the mover drops both
+//! `Session::matmul_grouped`, `record::GATHER_INDEXED`'s skip word): the mover drops both
 //! operands of a page whose id is the zero block, and only the table's last page, whose last row is
 //! the slot of every pick not on the card, is still read.
 //!
@@ -117,7 +117,7 @@ fn skipped_pages_of_rows_read_nothing() {
     check(Routed::Rows, 4, 96);
 }
 
-/// Several blocks a page, `A` held across them (`record::GATHER_A_RESIDENT`).
+/// Several blocks a page, `A` held across them (`record::GatherFlags::A_RESIDENT`).
 #[test]
 fn skipped_pages_of_several_blocks_read_nothing() {
     check(Routed::Columns, 16, 768);

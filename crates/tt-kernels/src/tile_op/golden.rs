@@ -1,10 +1,10 @@
 //! Every job the builders [`super`] replaces emit, pinned word for word (F3.1).
 //!
 //! One golden a client, under `golden/`: `jobs_eltwise.txt` (the pointwise SFPU family,
-//! [`tensor::sfpu_eltwise`] and [`super::eltwise`], which replaced `tensor::sfpu_eltwise_blocks`), `jobs_reduce.txt`
+//! [`tensor::SfpuEltwise`] and [`super::eltwise`], which replaced `tensor::sfpu_eltwise_blocks`), `jobs_reduce.txt`
 //! ([`tensor::sfpu_reduce_then`], with its chunked fallback), `jobs_matmul.txt` (every lowering
 //! behind [`tensor::matmul_dram`], the builder `Session::matmul_dram` calls) and
-//! `jobs_batched.txt` ([`tensor::matmul_dram_batched_limited`], the batched products of blocks
+//! `jobs_batched.txt` ([`tensor::BatchedProduct`], the batched products of blocks
 //! `Session::matmul_dram_batched` builds, which share those lowerings). Each
 //! case is built on a fresh allocator, so its output and addresses are its own. A job is dumped as
 //! its steps: a list or transfer as every entry's eight words, a kernel as each role's length and a
@@ -25,14 +25,16 @@ use std::fmt::Write as _;
 use tensix_isa::dram::Dram;
 use tensix_isa::format::TileFormat;
 
+use crate::choice::{own, Own};
 use crate::kind;
 use crate::matmul::{Fidelity, PairOrder, SrcRoute, ORDER_HERE};
 use crate::sfpu::kernel::Operands;
-use crate::sfpu::ops::{self, kind_sfpu};
+use crate::sfpu::ops::kind_sfpu;
 use crate::sfpu::reduce::{Axis, ReduceOp};
+use crate::sfpu::SfpuOp;
 use crate::tensor::{
-    self, Block, BlockOperand, BlockStream, DramAlloc, DramTensor, Elem, Eltwise, Job, Overlap,
-    Reads, Step, Work,
+    self, Block, BlockOperand, BlockStream, DramAlloc, DramTensor, Elem, Eltwise, Job, Number,
+    Overlap, Reads, Step, Work,
 };
 
 /// FNV-1a, 64 bits: a stable hash of words.
@@ -40,7 +42,7 @@ pub(crate) fn fnv(words: impl IntoIterator<Item = u32>) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for w in words {
         for b in w.to_le_bytes() {
-            h ^= b as u64;
+            h ^= u64::from(b);
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
@@ -145,7 +147,7 @@ fn case(out: &mut String, name: &str, work: Result<Option<Work>, tensor::TensorE
             planned.top,
             planned.need
         )
-        .unwrap()
+        .unwrap();
     });
     writeln!(out, "case {name}").unwrap();
     match work {
@@ -205,7 +207,7 @@ fn compact(full: &str) -> String {
 
 fn fnv_bytes(mut h: u64, line: &str) -> u64 {
     for b in line.bytes().chain(*b"\n") {
-        h ^= b as u64;
+        h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
@@ -265,7 +267,7 @@ fn pinned_twice(client: &str, cases: impl Fn(&mut String)) {
         NOTES.with(|n| n.borrow_mut().clear());
         let mut out = String::new();
         cases(&mut out);
-        (out, NOTES.with(|n| n.take()))
+        (out, NOTES.with(std::cell::RefCell::take))
     };
     let (jobs, notes) = build();
     let (again, renoted) = build();
@@ -282,7 +284,7 @@ fn pinned_twice(client: &str, cases: impl Fn(&mut String)) {
 }
 
 /// The switches the goldens are the defaults of, held for the test's length.
-fn defaults() -> std::sync::MutexGuard<'static, ()> {
+fn defaults() -> (std::sync::MutexGuard<'static, ()>, Own<PairOrder>) {
     for var in [
         "TT_PAIR_ORDER",
         "TT_MATMUL_BLOCK",
@@ -295,9 +297,10 @@ fn defaults() -> std::sync::MutexGuard<'static, ()> {
             "{var} is set: the job goldens are the builders' defaults"
         );
     }
-    let held = tensor::SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
-    ORDER_HERE.set(Some(PairOrder::Auto));
-    held
+    let held = tensor::SWITCHES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (held, own(&ORDER_HERE, PairOrder::Auto))
 }
 
 fn fresh() -> DramAlloc {
@@ -309,17 +312,12 @@ fn operand(alloc: &mut DramAlloc, [rows, cols]: [usize; 2], elem: Elem) -> DramT
     DramTensor::alloc_elem(alloc, rows, cols, elem).unwrap()
 }
 
-fn ew(kind: u32, scalar: f32, scalar2: f32) -> Eltwise {
+fn ew(kind: SfpuOp, scalar: f32, scalar2: f32) -> Eltwise {
     Eltwise {
         kind,
         scalar,
         scalar2,
     }
-}
-
-/// Every kind with an SFPU program, from `kind` and `kind_sfpu`'s ranges.
-fn kinds() -> impl Iterator<Item = u32> {
-    (1..=kind::LAST).chain(0x100..=0x1ff)
 }
 
 /// Each operand's shape: `a`'s, then `b`'s and `c`'s as `operands` reads them.
@@ -343,12 +341,12 @@ fn eltwise_case(
     twin: bool,
 ) {
     let mut alloc = fresh();
-    let sig = ops::elems(op.kind);
+    let sig = op.kind.sig();
     let ts: Vec<DramTensor> = shapes
         .iter()
         .enumerate()
         .map(|(i, &s)| {
-            let elem = sig.inputs.get(i).or(sig.inputs.last()).copied();
+            let elem = sig.inputs.get(i).or_else(|| sig.inputs.last()).copied();
             operand(&mut alloc, s, elem.unwrap_or(Elem::F32))
         })
         .collect();
@@ -360,16 +358,13 @@ fn eltwise_case(
         op.scalar2,
         twin.is_some()
     );
-    let work = tensor::sfpu_eltwise(
-        &mut alloc,
-        op,
-        &ts[0],
-        ts.get(1),
-        ts.get(2),
-        units,
-        overlap,
-        twin.as_ref(),
-    );
+    let work = tensor::SfpuEltwise {
+        b: ts.get(1),
+        c: ts.get(2),
+        twin: twin.as_ref(),
+        ..tensor::SfpuEltwise::new(op, &ts[0])
+    };
+    let work = work.work(&mut alloc, units, overlap);
     case(out, &name, work);
 }
 
@@ -378,10 +373,8 @@ fn eltwise_jobs_are_pinned() {
     let _held = defaults();
     pinned_twice("eltwise", |out| {
         // Every kind, ragged over a few tiles and whole over more, plain and pipelined.
-        for kind in kinds() {
-            let Some(operands) = ops::operands(kind) else {
-                continue;
-            };
+        for &kind in SfpuOp::ALL {
+            let operands = kind.operands();
             for (a, units, overlap) in [([37, 70], 3, Overlap::Fresh), ([64, 128], 1, Overlap::Off)]
             {
                 let shapes = operand_shapes(operands, a);
@@ -395,7 +388,7 @@ fn eltwise_jobs_are_pinned() {
             kind_sfpu::DIV,
             kind_sfpu::SILU_MUL,
         ] {
-            let operands = ops::operands(kind).unwrap();
+            let operands = kind.operands();
             for units in [1, 3, 8, 120] {
                 for overlap in [Overlap::Off, Overlap::Fresh, Overlap::Captured] {
                     let shapes = operand_shapes(operands, [256, 512]);
@@ -414,6 +407,29 @@ fn eltwise_jobs_are_pinned() {
                     ] {
                         eltwise_case(out, ew(kind, 0.0, 0.0), &[[r, c], b], units, overlap, false);
                     }
+                }
+            }
+        }
+        // A number read from GDDR, one of its tiles a run.
+        for kind in [kind::ADD_SCALAR, kind::MUL_SCALAR, kind_sfpu::DIV_SCALAR] {
+            for shape in [[1, 70], [37, 70], [256, 512]] {
+                for (units, overlap) in [
+                    (1, Overlap::Off),
+                    (5, Overlap::Captured),
+                    (4, Overlap::Fresh),
+                ] {
+                    let mut alloc = fresh();
+                    let a = operand(&mut alloc, shape, Elem::F32);
+                    let n = Number::of_filled(operand(&mut alloc, Number::DIMS, Elem::F32));
+                    let made = crate::tile_op::eltwise_with_number(
+                        kind,
+                        BlockOperand::whole(&a),
+                        &n,
+                        None,
+                    );
+                    let work = made.and_then(|mut o| o.build(&mut alloc, units, overlap));
+                    let name = format!("{kind:#x} {shape:?} number read units {units} {overlap:?}");
+                    case(out, &name, work.map(Some));
                 }
             }
         }
@@ -493,6 +509,7 @@ fn reduce_jobs_are_pinned() {
             let mut alloc = fresh();
             let a = operand(&mut alloc, shape, op.elem());
             let work = tensor::sfpu_reduce_then(&mut alloc, &a, op, axis, units, overlap, then);
+            let then = then.map(|(kind, by)| (kind.number(), by));
             case(
                 out,
                 &format!("{op:?} {axis:?} {shape:?} units {units} {overlap:?} then {then:?}"),
@@ -601,7 +618,7 @@ impl Product {
     }
 
     fn run(&self, out: &mut String, order: PairOrder) {
-        ORDER_HERE.set(Some(order));
+        let _order = own(&ORDER_HERE, order);
         let mut alloc = fresh();
         let elem = |f: TileFormat| {
             if f == TileFormat::FP32 {
@@ -646,7 +663,7 @@ impl Product {
             if self.a_transposed { "^T" } else { "" },
             self.b,
             if self.b_transposed { "^T" } else { "" },
-            self.formats.map(|f| f.l1()),
+            self.formats.map(TileFormat::l1),
             self.units,
             self.spread,
             self.pipeline,
@@ -679,18 +696,17 @@ impl Product {
             }
             Err(e) => case(out, &name, Err(e)),
         }
-        ORDER_HERE.set(Some(PairOrder::Auto));
     }
 }
 
-fn reads_label(r: &Reads) -> String {
+fn reads_label(r: &Reads<'_>) -> String {
     format!(
         "thin {} resident {} unpack_b {} stream_k {} stream_prefetch {} prefetch_units {:?} block {:?}",
-        r.thin as u8,
-        r.resident_a as u8,
-        r.unpack_b as u8,
-        r.stream_k as u8,
-        r.stream_prefetch as u8,
+        u8::from(r.thin),
+        u8::from(r.resident_a),
+        u8::from(r.unpack_b),
+        u8::from(r.stream_k),
+        u8::from(r.stream_prefetch),
         r.prefetch_units,
         r.block_stream,
     )
@@ -753,11 +769,12 @@ fn matmul_jobs_are_pinned() {
         let mut p = Product::new([1024, 2048], [2048, 2048], 120);
         p.reads.block_stream = BlockStream::Off;
         p.run(out, PairOrder::Auto);
-        crate::matmul::LOOPS_HERE.set(Some(false));
         let mut p = Product::new([256, 512], [512, 416], 3);
         p.reads.block_stream = BlockStream::Fixed([3, 4, 5]);
-        p.run(out, PairOrder::Auto);
-        crate::matmul::LOOPS_HERE.set(None);
+        {
+            let _written_out = own(&crate::matmul::LOOPS_HERE, false);
+            p.run(out, PairOrder::Auto);
+        }
         // K blocked by a limit, and by the program slot alone.
         for (a, b, limit) in [
             ([64, 8192], [8192, 512], Some(64)),
@@ -927,23 +944,26 @@ impl Batched {
             self.unpack_b,
             self.block_stream,
         );
-        let work = tensor::matmul_dram_batched_limited(
-            &mut alloc,
-            &a,
-            &b,
-            &self.items,
-            self.mkn,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            self.units,
-            false,
-            self.pipeline,
-            self.max_k_tiles.and_then(std::num::NonZeroUsize::new),
-            self.padded,
-            self.unpack_b,
-            self.block_stream,
+        let product = tensor::BatchedProduct {
+            a: &a,
+            b: &b,
+            items: &self.items,
+            mkn: self.mkn,
+            how: (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
+        };
+        let on = tensor::BatchedJobs {
+            units: self.units,
+            allow_mop: false,
+            pipeline: self.pipeline,
+            max_k_tiles: self.max_k_tiles.and_then(std::num::NonZeroUsize::new),
+            unpack_b: self.unpack_b,
+            block_stream: self.block_stream,
+        };
+        case(
+            out,
+            &name,
+            product.work(&mut alloc, self.padded, on).map(Some),
         );
-        case(out, &name, work.map(Some));
     }
 }
 
@@ -982,7 +1002,7 @@ fn batched_jobs_are_pinned() {
                 }
             }
             // `K` transposed by the mover rather than the unpacker.
-            let mut p = Batched::new([s, heads * dk], [s, heads * dk], qk.clone(), [s, dk, s]);
+            let mut p = Batched::new([s, heads * dk], [s, heads * dk], qk, [s, dk, s]);
             p.unpack_b = false;
             p.run(out);
         }

@@ -265,7 +265,9 @@ fn dst_clear_prelude(dump_rows: u32) -> Vec<Instruction> {
             p.push(sfpu::store(0, sfpu::store_format::FP32, 0, (group * 4) | cols).unwrap());
         }
     }
-    p.push(tensix_isa::backend::wait_for_sfpu(tensix_isa::backend::Before::EVERYTHING).unwrap());
+    p.push(tensix_isa::backend::wait_for_sfpu(
+        tensix_isa::backend::Before::EVERYTHING,
+    ));
     p
 }
 

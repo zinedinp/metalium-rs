@@ -14,7 +14,7 @@
 
 use tensix_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
-use tt_kernels::matmul::weight_stream::{self, Feed, Probe, Shape};
+use tt_kernels::matmul::weight_stream::{self, Feed, Probe, Shape, Streamed};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem, Pad};
@@ -98,7 +98,7 @@ fn weight_stream_products() {
                 let b = s.store_bfp(&w, BfpFormat::of(stored).unwrap()).unwrap();
                 s.free(w).unwrap();
                 let product = |s: &mut Session<tt_kmd::Kmd>| {
-                    s.matmul_dram_as(&a, false, &b, false, SrcRoute::Tf32FromFp32, Fidelity::HiFi2, BUDGET, Elem::F32)
+                    s.matmul_dram_as(&a, &b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi2), BUDGET, Elem::F32)
                         .unwrap()
                 };
                 let c = product(&mut s);
@@ -117,7 +117,7 @@ fn weight_stream_products() {
             if auto {
                 let run = |s: &mut Session<tt_kmd::Kmd>| {
                     let route = SrcRoute::Tf32FromFp32;
-                    s.matmul_dram_as(a, false, b, false, route, Fidelity::HiFi2, BUDGET, Elem::F32)
+                    s.matmul_dram_as(a, b, (route, Fidelity::HiFi2), BUDGET, Elem::F32)
                         .unwrap()
                 };
                 s.set_weight_stream(true);
@@ -151,7 +151,15 @@ fn weight_stream_products() {
             for name in parts[2].split('/') {
                 let f = feed(name);
                 let run = |s: &mut Session<tt_kmd::Kmd>| {
-                    s.matmul_weight_stream(a, b, shape, Fidelity::HiFi2, Elem::F32, f, BUDGET)
+                    let product = Streamed {
+                        a,
+                        b,
+                        shape,
+                        feed: f,
+                        fidelity: Fidelity::HiFi2,
+                        out: Elem::F32,
+                    };
+                    s.matmul_weight_stream(product, BUDGET)
                 };
                 let c = match run(&mut s) {
                     Ok(c) => c,
@@ -288,11 +296,8 @@ fn what_bounds_a_stream() {
                 let c = s
                     .matmul_dram_as(
                         &a,
-                        false,
                         &b,
-                        false,
-                        SrcRoute::Tf32FromFp32,
-                        Fidelity::HiFi2,
+                        (SrcRoute::Tf32FromFp32, Fidelity::HiFi2),
                         BUDGET,
                         Elem::F32,
                     )
@@ -303,7 +308,15 @@ fn what_bounds_a_stream() {
             }
             let (_, a, b, want) = held.as_ref().unwrap();
             let run = |s: &mut Session<tt_kmd::Kmd>, feed: Feed| {
-                s.matmul_weight_stream(a, b, shape, Fidelity::HiFi2, Elem::F32, feed, BUDGET)
+                let product = Streamed {
+                    a,
+                    b,
+                    shape,
+                    feed,
+                    fidelity: Fidelity::HiFi2,
+                    out: Elem::F32,
+                };
+                s.matmul_weight_stream(product, BUDGET)
             };
             let arms: Vec<&str> = parts[2].split('/').map(str::trim).collect();
             let there = arms.iter().map(|a| (*a, "there"));

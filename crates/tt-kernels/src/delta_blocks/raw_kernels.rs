@@ -1,59 +1,46 @@
 //! The kernels of a raw job: a block's wide tensors, computed in L1, then its recurrence.
 
 use std::sync::Arc;
+use tensix_isa::backend::Gpr;
+use tensix_isa::l1::SLOT_DATA;
 
-use tensix_isa::dm::{TILE_DATA, TILE_SLOT};
+use tensix_isa::dm::TILE_SLOT;
 use tensix_isa::tile::L1Format;
 
-use super::raw::{plan_raw_slots, probing_raw, raw_tiles_needed};
-use super::{kernels, shape_error, slot};
-use crate::matmul::{self, Fidelity, OutputTile, SrcRoute, Staging};
+use super::raw::{plan_raw_slots, probing_raw, raw_tiles_needed, RawSlots};
+use super::{kernels, shape_error};
+use crate::emit;
+use crate::job::slot;
+use crate::laid;
+use crate::matmul::{self, Arithmetic, KernelForm, OutputTile, SrcRoute};
 use crate::memo::{Keep, KeptPrograms};
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::Broadcast;
-use crate::tensor::{Result, Step, TensorError};
+use crate::sfpu::SfpuOp;
+use crate::sfpu_roles::SfpuRoles;
+use crate::tensor::{Result, Step};
 
 /// `Dst` row holding `g_scan` (`G[i]` broadcast across columns) in `prep_g_beta` while `OUT_ROW`
 /// computes `exp(G[i])`. Disjoint from `A_ROW..SPILL_ROW` (0..320); well inside 32-bit `Dst` (512).
 pub(super) const G_SCAN_ROW: u32 = 320;
 
 /// GPRs for multi-tile unpack/pack helpers in `delta_blocks_raw`.
-pub(super) const RAW_A_GPR: u32 = 32;
-pub(super) const RAW_B_GPR: u32 = 33;
-pub(super) const RAW_OUT_GPR: u32 = 34;
+pub(super) const RAW_A_GPR: Gpr = Gpr::R32;
+pub(super) const RAW_B_GPR: Gpr = Gpr::R33;
+pub(super) const RAW_OUT_GPR: Gpr = Gpr::R34;
 
 /// Pack one `Dst` tile base (`row`) to L1 slot `dst` using `RAW_OUT_GPR`.
-fn pack_one_tile(pack: &mut Vec<tensix_isa::isa::Instruction>, dst: u64, row: u32) {
+fn pack_one_tile(pack: &mut Vec<tensix_isa::isa::Instruction>, dst: u32, row: u32) {
     use tensix_isa::backend::set_gpr;
-    pack.extend(
-        set_gpr(
-            RAW_OUT_GPR,
-            crate::datapath::pack_dest_units(dst + TILE_DATA),
-        )
-        .unwrap(),
-    );
+    pack.extend(set_gpr(
+        RAW_OUT_GPR,
+        crate::datapath::pack_dest_units(dst + SLOT_DATA),
+    ));
     pack.extend(crate::datapath::pack_tile_from_dst_gpr_as(
         RAW_OUT_GPR,
         None,
         row,
         L1Format::Fp32,
-    ));
-}
-
-/// Unpack one L1 tile at `src` into `Dst` at `dst_row` using `gpr`.
-pub(super) fn unpack_one_tile(
-    unpack: &mut Vec<tensix_isa::isa::Instruction>,
-    src: u64,
-    dst_row: u32,
-    gpr: u32,
-) {
-    use tensix_isa::backend::set_gpr;
-    unpack.extend(set_gpr(gpr, crate::datapath::tile_base_units(src)).unwrap());
-    unpack.extend(crate::datapath::unpack_datums_to_dst_gpr(
-        gpr,
-        None,
-        crate::datapath::TILE_DATUMS,
-        dst_row,
     ));
 }
 
@@ -251,128 +238,52 @@ pub(crate) fn decay_masks_code(skip_decay: bool) -> crate::code::Code {
     p.finish_code()
 }
 
-/// Build the 3-role program for K0a (`prep_g_beta`).
-#[allow(clippy::too_many_arguments)]
-fn prep_g_beta_step(
-    keep: &Keep,
-    g_at: u64,
-    beta_at: u64,
-    beta_col_at: u64,
-    g_scan_at: u64,
-    grow_at: u64,
-    gamma_at: u64,
-    tail_at: u64,
-    col: u32,
-    sems: sk::SfpuSemaphores,
-    init: Vec<(tensix_isa::sync::Semaphore, u8, u8)>,
-    skip_decay: bool,
-) -> Result<Step> {
-    use tensix_isa::backend::{self, Before};
-    use tensix_isa::sync::{self, Unit};
-    let mut unpack = crate::datapath::thread_config();
-    unpack.extend(crate::datapath::clear_unpacker0_adcs());
-    let mut words = backend::ConfigWords::new();
-    crate::datapath::tile_unpack_config(&mut words, g_at);
-    unpack.extend(crate::datapath::config_program(&words));
-    unpack.extend(sync::take(sems.free, Before::UNPACKER));
-    unpack_one_tile(&mut unpack, g_at, sk::A_ROW, RAW_A_GPR);
-    unpack_one_tile(&mut unpack, beta_at, sk::B_ROW, RAW_B_GPR);
-    unpack.extend(sync::post_after(Unit::Unpacker0, sems.unpacked));
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-
-    let body = prep_g_beta_code(col, skip_decay);
-    let mut math = vec![crate::datapath::state_id()];
-    math.extend(sync::take(sems.unpacked, Before::SFPU));
-    let at = math.len() as u32;
-    math.extend_from_slice(&body.ins);
-    let math_loops: Vec<crate::code::Loop> = body
-        .loops
-        .iter()
-        .map(|l| crate::code::Loop {
-            start: l.start + at,
-            ..*l
-        })
-        .collect();
-    math.extend(sync::post_after(Unit::Sfpu, sems.computed));
-
-    let mut pack = vec![crate::datapath::state_id()];
-    pack.extend(sync::take(sems.computed, Before::PACKER));
-    pack_one_tile(&mut pack, beta_col_at, sk::B_ROW);
-    pack_one_tile(&mut pack, g_scan_at, G_SCAN_ROW);
-    pack_one_tile(&mut pack, grow_at, sk::OUT_ROW);
-    pack_one_tile(&mut pack, gamma_at, sk::C_ROW);
-    pack_one_tile(&mut pack, tail_at, sk::SPILL_ROW);
-    pack.extend(sync::post_after(Unit::Packer, sems.free));
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
-
-    let loops = [Vec::new(), math_loops, Vec::new()];
-    let roles = [unpack, math, pack];
-    for t in 0..3 {
-        crate::code::check(&loops[t], roles[t].len() as u32)
-            .map_err(|e| shape_error(format!("prep_g_beta role {t}: {e}")))?;
-    }
-    Ok(Step::kernel(keep.programs((roles, loops)), init, None))
+/// K0a (`prep_g_beta`): a block's `beta` and running gate sums, for a head in column `col` of their tiles.
+fn prep_g_beta_step(keep: &Keep, at: &RawSlots, col: u32, skip_decay: bool) -> Result<Step> {
+    let planned = sk::plan_layout(1, sk::Operands::Binary).map_err(shape_error)?;
+    let mut roles = SfpuRoles::new(at.g_tile, planned.sems);
+    roles.unpacks(None, |unpack| {
+        unpack.unpack_tile(RAW_A_GPR, at.g_tile, sk::A_ROW);
+        unpack.unpack_tile(RAW_B_GPR, at.beta_tile, sk::B_ROW);
+    });
+    roles.computes(None, |math| math.code(&prep_g_beta_code(col, skip_decay)));
+    roles.packs(None, |pack| {
+        for (to, row) in [
+            (at.beta_col, sk::B_ROW),
+            (at.g_scan, G_SCAN_ROW),
+            (at.grow, sk::OUT_ROW),
+            (at.inner.gamma, sk::C_ROW),
+            (at.tail, sk::SPILL_ROW),
+        ] {
+            pack.pack_tile(RAW_OUT_GPR, to, row);
+        }
+    });
+    let roles = roles.finish("prep_g_beta").map_err(shape_error)?;
+    Ok(Step::kernel(keep.programs(roles), planned.init, None))
 }
 
-/// Build the 3-role program for K0b (`decay_masks`).
-fn decay_masks_step(
-    keep: &Keep,
-    g_scan_at: u64,
-    strict_at: u64,
-    lower_at: u64,
-    sems: sk::SfpuSemaphores,
-    init: Vec<(tensix_isa::sync::Semaphore, u8, u8)>,
-    skip_decay: bool,
-) -> Result<Step> {
-    use tensix_isa::backend::{self, Before};
-    use tensix_isa::sync::{self, Unit};
-    let mut unpack = crate::datapath::thread_config();
-    unpack.extend(crate::datapath::clear_unpacker0_adcs());
-    let mut words = backend::ConfigWords::new();
-    crate::datapath::tile_unpack_config(&mut words, g_scan_at);
-    unpack.extend(crate::datapath::config_program(&words));
-    unpack.extend(sync::take(sems.free, Before::UNPACKER));
-    unpack_one_tile(&mut unpack, g_scan_at, sk::A_ROW, RAW_A_GPR);
-    unpack.extend(sync::post_after(Unit::Unpacker0, sems.unpacked));
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-
-    let body = decay_masks_code(skip_decay);
-    let mut math = vec![crate::datapath::state_id()];
-    math.extend(sync::take(sems.unpacked, Before::SFPU));
-    let at = math.len() as u32;
-    math.extend_from_slice(&body.ins);
-    let math_loops: Vec<crate::code::Loop> = body
-        .loops
-        .iter()
-        .map(|l| crate::code::Loop {
-            start: l.start + at,
-            ..*l
-        })
-        .collect();
-    math.extend(sync::post_after(Unit::Sfpu, sems.computed));
-
-    let mut pack = vec![crate::datapath::state_id()];
-    pack.extend(sync::take(sems.computed, Before::PACKER));
-    pack_one_tile(&mut pack, strict_at, sk::OUT_ROW);
-    pack_one_tile(&mut pack, lower_at, sk::C_ROW);
-    pack.extend(sync::post_after(Unit::Packer, sems.free));
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
-
-    let loops = [Vec::new(), math_loops, Vec::new()];
-    let roles = [unpack, math, pack];
-    for t in 0..3 {
-        crate::code::check(&loops[t], roles[t].len() as u32)
-            .map_err(|e| shape_error(format!("decay_masks role {t}: {e}")))?;
-    }
-    Ok(Step::kernel(keep.programs((roles, loops)), init, None))
+/// K0b (`decay_masks`): the decay between every two rows of a block, below the diagonal and from it.
+fn decay_masks_step(keep: &Keep, at: &RawSlots, skip_decay: bool) -> Result<Step> {
+    let planned = sk::plan_layout(1, sk::Operands::Binary).map_err(shape_error)?;
+    let mut roles = SfpuRoles::new(at.g_scan, planned.sems);
+    roles.unpacks(None, |unpack| {
+        unpack.unpack_tile(RAW_A_GPR, at.g_scan, sk::A_ROW);
+    });
+    roles.computes(None, |math| math.code(&decay_masks_code(skip_decay)));
+    roles.packs(None, |pack| {
+        pack.pack_tile(RAW_OUT_GPR, at.strict, sk::OUT_ROW);
+        pack.pack_tile(RAW_OUT_GPR, at.lower, sk::C_ROW);
+    });
+    let roles = roles.finish("decay_masks").map_err(shape_error)?;
+    Ok(Step::kernel(keep.programs(roles), planned.init, None))
 }
 
 /// Hardware L1 tile transpose (`kt` tiles from `src` to `dst`) via `unpack_src_transposed_config`
 /// (`Haloize_mode = 1`, TF32 matching `outer`'s `SrcRoute::Tf32FromFp32`) + `MOVA2D(move8_rows=1)`.
 fn transpose_kdt_step(
     keep: &Keep,
-    src_base: u64,
-    dst_base: u64,
+    src_base: u32,
+    dst_base: u32,
     kt: usize,
     route: SrcRoute,
     sems: sk::SfpuSemaphores,
@@ -380,7 +291,8 @@ fn transpose_kdt_step(
 ) -> Result<Step> {
     use tensix_isa::backend::{self, Before};
     use tensix_isa::cfg::generated::alu;
-    use tensix_isa::isa::generated::encode;
+    use tensix_isa::isa::generated::typed;
+    use tensix_isa::isa::Bits;
     use tensix_isa::matrix::Banks;
     use tensix_isa::sync::{self, Unit};
     let mut unpack = crate::datapath::src_thread_config();
@@ -390,8 +302,8 @@ fn transpose_kdt_step(
 
     let mut banks = Banks::after_reset();
     for t in 0..kt {
-        let src = src_base + t as u64 * TILE_SLOT;
-        let dst = dst_base + t as u64 * TILE_SLOT;
+        let src = slot(src_base, t);
+        let dst = slot(dst_base, t);
         for (out_f, src_f) in [0u32, 2, 1, 3].into_iter().enumerate() {
             let last_face = out_f == 3;
             unpack.extend(sync::take(sems.free, Before::UNPACKER));
@@ -399,47 +311,40 @@ fn transpose_kdt_step(
             crate::datapath::unpack_src_transposed_config(
                 &mut words,
                 crate::datapath::flat_descriptor(256),
-                src + src_f as u64 * 1024,
+                src + src_f * 1024,
                 route.formats().1,
             )
             .map_err(|e| shape_error(format!("transpose_kdt config: {e:?}")))?;
-            words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
-            words
-                .set(alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 1)
-                .unwrap();
+            emit::built(words.set_all(&[
+                (alu::ALU_ACC_CTRL_Fp32_enabled, 1),
+                (alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 1),
+            ]));
             unpack.extend(crate::datapath::config_program(&words));
             unpack.push(crate::datapath::set_adc_x(
                 crate::datapath::Unpacker::SrcA,
                 0,
                 255,
             ));
-            let (u, next) = banks
-                .unpack_a(encode::UnpacrRegular::ZERO.multi_context_mode(1))
-                .unwrap();
+            let (u, next) = banks.unpack_a(crate::datapath::UNPACK);
             unpack.push(u);
             unpack.extend(sync::post_after(Unit::Unpacker0, sems.unpacked));
 
             math.extend(sync::take(sems.unpacked, Before::MATRIX));
-            let (m0, next) = next
-                .mova2d(
-                    encode::Mova2D::ZERO
-                        .move8_rows(1)
-                        .src_row(0)
-                        .dst_row(out_f as u32 * 16),
-                )
-                .unwrap();
+            let (m0, next) = next.mova2d(typed::Mova2D {
+                move8_rows: Bits::ONE,
+                dst_row: emit::dst_row(out_f as u32 * 16),
+                ..typed::Mova2D::ZERO
+            });
             math.push(m0);
-            let (m1, next) = next
-                .mova2d(
-                    encode::Mova2D::ZERO
-                        .move8_rows(1)
-                        .src_row(8)
-                        .dst_row(out_f as u32 * 16 + 8),
-                )
-                .unwrap();
+            let (m1, next) = next.mova2d(typed::Mova2D {
+                move8_rows: Bits::ONE,
+                src_row: Bits::of::<8>(),
+                dst_row: emit::dst_row(out_f as u32 * 16 + 8),
+                ..typed::Mova2D::ZERO
+            });
             math.push(m1);
-            math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-            let (rel, next) = next.release_a().unwrap();
+            math.push(backend::wait_for_matrix(Before::EVERYTHING));
+            let (rel, next) = next.release_a();
             math.push(rel);
             banks = next;
             math.extend(sync::post_after(
@@ -451,8 +356,8 @@ fn transpose_kdt_step(
         pack_one_tile(&mut pack, dst, 0);
         pack.extend(sync::post_after(Unit::Packer, sems.free));
     }
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
 
     let roles = [unpack, math, pack];
     let loops = [Vec::new(), Vec::new(), Vec::new()];
@@ -468,48 +373,24 @@ fn transpose_kdt_step(
 /// [`delta_blocks_raw`]: super::delta_blocks_raw
 fn raw_shared_kernels(
     [kt, vt]: [usize; 2],
-    route: SrcRoute,
-    fidelity: Fidelity,
+    how: Arithmetic,
     skip_decay: bool,
 ) -> Result<Arc<Vec<Step>>> {
-    type Key = ([usize; 2], SrcRoute, Fidelity, bool);
+    type Key = ([usize; 2], Arithmetic, bool);
     static KEPT: KeptPrograms<Key, Arc<Vec<Step>>> = KeptPrograms::new("raw delta block kernels");
-    let key = ([kt, vt], route, fidelity, skip_decay);
+    let key = ([kt, vt], how, skip_decay);
     KEPT.get_or_try_build(key, (), |keep, k, ()| {
-        let &([kt, vt], route, fidelity, skip_decay) = k;
+        let &([kt, vt], how, skip_decay) = k;
         let at =
             plan_raw_slots([kt, vt]).ok_or_else(|| shape_error("a raw job does not fit L1"))?;
         crate::l1::note_planned_top(
             crate::l1::arena().base + raw_tiles_needed([kt, vt]) as u64 * TILE_SLOT,
         );
         let planned_1 = sk::plan_layout(1, sk::Operands::Binary).map_err(shape_error)?;
-        let masks = decay_masks_step(
-            keep,
-            at.g_scan,
-            at.strict,
-            at.lower,
-            planned_1.sems,
-            planned_1.init.clone(),
-            skip_decay,
-        )?;
+        let masks = decay_masks_step(keep, &at, skip_decay)?;
 
-        let sfpu_on = |kind: u32, bcast: Broadcast, tiles: usize, a: u64, b: u64, out: u64| {
-            let (operands, code) = crate::sfpu::ops::code_for_rows(kind, [0.0, 0.0], bcast, 32)
-                .ok_or_else(|| shape_error(format!("no program for kind {kind:#x}")))?;
-            let planned = sk::plan_layout(tiles, operands).map_err(shape_error)?;
-            let layout = sk::Layout {
-                tiles,
-                a_at: a,
-                b_at: Some(b),
-                b_once: bcast == Broadcast::Col,
-                b_per: None,
-                c_at: None,
-                out_at: out,
-                sems: planned.sems,
-                init: planned.init,
-            };
-            let programs = keep.programs(sk::roles_code(&layout, operands, &code));
-            Ok::<_, TensorError>(Step::kernel(programs, layout.init, None))
+        let sfpu_on = |kind: SfpuOp, bcast: Broadcast, tiles: usize, a: u32, b: u32, out: u32| {
+            laid::binary(keep, kind, bcast, tiles, [a, b, out]).map_err(shape_error)
         };
 
         let kbeta = sfpu_on(
@@ -534,7 +415,7 @@ fn raw_shared_kernels(
             vt,
             at.v_raw,
             at.beta_col,
-            at.inner.r + kt as u64 * TILE_SLOT,
+            slot(at.inner.r, kt),
         )?;
         let qg = sfpu_on(
             crate::kind::MUL,
@@ -554,39 +435,26 @@ fn raw_shared_kernels(
         )?;
 
         // `A_raw = kbeta @ k_raw^T`, `P_raw = q_raw @ k_raw^T` (1 matmul kernel, `b_transposed = true`).
-        let ap_layout = matmul::plan_layout_in([2, kt, 1], L1Format::Fp32, Staging::Slots)
-            .map_err(shape_error)?;
         let ap_outs = vec![
             OutputTile {
                 pairs: (0..kt)
                     .map(|kk| (slot(at.kbeta, kk), slot(at.k_raw, kk)))
                     .collect(),
-                out: at.a_raw + TILE_DATA,
+                out: at.a_raw + SLOT_DATA,
             },
             OutputTile {
                 pairs: (0..kt)
                     .map(|kk| (slot(at.q_raw, kk), slot(at.k_raw, kk)))
                     .collect(),
-                out: at.p_raw + TILE_DATA,
+                out: at.p_raw + SLOT_DATA,
             },
         ];
-        let (ap_roles, ap_mop) = matmul::matmul_kernel_with(
-            &ap_outs,
-            ap_layout.sems,
-            route.src_formats(),
-            fidelity,
-            false,
-            matmul::KernelForm {
-                b_transposed: true,
-                ..matmul::KernelForm::PLAIN
-            },
-        );
-        let ap_mm = Step::Kernel {
-            programs: keep.plain(ap_roles),
-            init: ap_layout.init,
-            mop: Box::new(ap_mop),
-            half: None,
+        let transposed = KernelForm {
+            b_transposed: true,
+            ..KernelForm::PLAIN
         };
+        let ap_mm =
+            laid::product(keep, &ap_outs, [2, kt, 1], how, transposed).map_err(shape_error)?;
 
         let mask_a = sfpu_on(
             crate::kind::MUL,
@@ -609,12 +477,12 @@ fn raw_shared_kernels(
             at.kd_tmp,
             at.inner.kdt,
             kt,
-            route,
+            how.route,
             planned_1.sems,
-            planned_1.init.clone(),
+            planned_1.init,
         )?;
 
-        let inner = kernels([kt, vt], route, fidelity)?;
+        let inner = kernels([kt, vt], how)?;
         let mut all = vec![masks, kbeta, rw, ru, qg, kd_tmp, ap_mm, mask_a, mask_p, kdt];
         all.extend(inner.iter().cloned());
         Ok(Arc::new(all))
@@ -629,45 +497,25 @@ fn build_raw_kernels(
     keep: &Keep,
     [kt, vt]: [usize; 2],
     col: u32,
-    route: SrcRoute,
-    fidelity: Fidelity,
+    how: Arithmetic,
     skip_decay: bool,
 ) -> Result<Vec<Step>> {
     let at = plan_raw_slots([kt, vt]).ok_or_else(|| shape_error("a raw job does not fit L1"))?;
-    let planned_1 = sk::plan_layout(1, sk::Operands::Binary).map_err(shape_error)?;
-    let prep_g = prep_g_beta_step(
-        keep,
-        at.g_tile,
-        at.beta_tile,
-        at.beta_col,
-        at.g_scan,
-        at.grow,
-        at.inner.gamma,
-        at.tail,
-        col,
-        planned_1.sems,
-        planned_1.init,
-        skip_decay,
-    )?;
-    let shared = raw_shared_kernels([kt, vt], route, fidelity, skip_decay)?;
+    let prep_g = prep_g_beta_step(keep, &at, col, skip_decay)?;
+    let shared = raw_shared_kernels([kt, vt], how, skip_decay)?;
     let mut all = Vec::with_capacity(1 + shared.len());
     all.push(prep_g);
     all.extend(shared.iter().cloned());
     Ok(all)
 }
 
-pub(super) fn raw_kernels(
-    tiles: [usize; 2],
-    col: u32,
-    route: SrcRoute,
-    fidelity: Fidelity,
-) -> Result<Arc<Vec<Step>>> {
-    type Key = ([usize; 2], u32, SrcRoute, Fidelity, bool);
+pub(super) fn raw_kernels(tiles: [usize; 2], col: u32, how: Arithmetic) -> Result<Arc<Vec<Step>>> {
+    type Key = ([usize; 2], u32, Arithmetic, bool);
     static KEPT: KeptPrograms<Key, Arc<Vec<Step>>> =
         KeptPrograms::new("raw delta block kernels by column");
-    let key = (tiles, col, route, fidelity, probing_raw());
+    let key = (tiles, col, how, probing_raw());
     KEPT.get_or_try_build(key, (), |keep, k, ()| {
-        let &(tiles, col, route, fidelity, skip_decay) = k;
-        build_raw_kernels(keep, tiles, col, route, fidelity, skip_decay).map(Arc::new)
+        let &(tiles, col, how, skip_decay) = k;
+        build_raw_kernels(keep, tiles, col, how, skip_decay).map(Arc::new)
     })
 }

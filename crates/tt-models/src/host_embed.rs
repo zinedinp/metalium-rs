@@ -114,7 +114,7 @@ impl HostEmbedding {
                 let at = self.offset + token * h * 2;
                 let bytes = &self.map[at..at + h * 2];
                 for (y, b) in row.iter_mut().zip(bytes.chunks_exact(2)) {
-                    *y = f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16);
+                    *y = f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16);
                 }
             }
             Dtype::F32 => {

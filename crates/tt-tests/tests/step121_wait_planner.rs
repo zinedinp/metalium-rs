@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 
-use tensix_isa::backend::{self, block, cond, Before};
+use tensix_isa::backend::{self, Before, Until};
 use tensix_isa::hazard::{self, Finding, Kind, Unit};
 use tensix_isa::isa::generated::ALL;
 use tensix_isa::isa::Instruction;
@@ -28,6 +28,7 @@ use tt_kernels::sfpu::kernel::{self, Operands};
 use tt_kernels::sfpu::ops::{self, kind_sfpu, Broadcast};
 use tt_kernels::sfpu::reduce::{self, Axis, ReduceOp};
 use tt_kernels::sfpu::scan::{self, ScanOp};
+use tt_kernels::sfpu::SfpuOp;
 
 /// A program the corpus checked, and what the checker said.
 struct Checked {
@@ -167,8 +168,7 @@ fn corpus() -> Vec<Checked> {
     }
 
     // SFPU element-wise: every kind that has a program, each broadcast form.
-    let kinds = (1..=tt_kernels::kind::LAST).chain(0x100..=kind_sfpu::LAST);
-    for kind in kinds {
+    for &kind in SfpuOp::ALL {
         for (bcast, name) in [
             (Broadcast::None, ""),
             (Broadcast::Row, " row"),
@@ -280,7 +280,7 @@ fn every_builder_program_has_every_wait_its_hazards_need() {
                 );
                 let e = bad_groups
                     .entry(key)
-                    .or_insert((0, p.label.clone(), f.index));
+                    .or_insert_with(|| (0, p.label.clone(), f.index));
                 e.0 += 1;
             } else {
                 // Group by program family (the label up to the first digit run
@@ -294,7 +294,9 @@ fn every_builder_program_has_every_wait_its_hazards_need() {
                     .next()
                     .unwrap()
                     .to_string();
-                let e = redundant.entry(family).or_insert((0, p.label.clone()));
+                let e = redundant
+                    .entry(family)
+                    .or_insert_with(|| (0, p.label.clone()));
                 e.0 += 1;
             }
         }
@@ -409,7 +411,7 @@ fn the_block_table_is_the_specification_s() {
         let Some((_, want)) = row else { continue };
         let i = Instruction::new(def.skeleton(), def);
         compared += 1;
-        let got = hazard::blocked_by(i);
+        let got = hazard::blocked_by(i).bits();
         // A wait and the gate itself are blocked by every bit.
         if got != want {
             mismatches.push(format!(
@@ -425,9 +427,7 @@ fn the_block_table_is_the_specification_s() {
 // Negative controls: remove a required wait from a real program.
 
 fn sfpu_unary_roles() -> [Vec<Instruction>; 3] {
-    let (operands, code) = ops::code_for(kind_sfpu::LAST.min(0x100), [0.5, 2.0], Broadcast::None)
-        .or_else(|| ops::code_for(5, [0.0, 0.0], Broadcast::None))
-        .unwrap();
+    let (operands, code) = ops::code_for(kind_sfpu::RECIP, [0.5, 2.0], Broadcast::None).unwrap();
     let layout = kernel::plan_layout(2, operands).unwrap();
     sfpu_roles(&layout, operands, &code)
 }
@@ -436,7 +436,7 @@ fn misses(stream: &[Instruction]) -> Vec<Finding> {
     let mut f = Vec::new();
     hazard::check(stream.iter().copied(), true, |x| {
         if x.kind.is_miss() {
-            f.push(x)
+            f.push(x);
         }
     });
     f
@@ -452,10 +452,10 @@ fn remove_first(
     v
 }
 
-fn is_wait(i: &Instruction, block_bits: u32, cond_bits: u32) -> bool {
+fn is_wait(i: &Instruction, before: Before, until: Until) -> bool {
     i.def().mnemonic() == "STALLWAIT"
-        && i.operand("BlockMask") == Some(block_bits)
-        && i.operand("ConditionMask") == Some(cond_bits)
+        && i.operand("BlockMask") == Some(before.bits())
+        && i.operand("ConditionMask") == Some(until.bits())
 }
 
 #[test]
@@ -466,10 +466,8 @@ fn the_unmodified_sfpu_kernel_passes_and_each_removed_wait_is_flagged() {
     }
 
     // 1. The unpack role's announcement: drop the wait in front of the post.
-    let every = Before::EVERYTHING.mask();
-    let m = remove_first(&unpack, |i| {
-        is_wait(i, every | block::UNPACKER, cond::UNPACKER0_BUSY)
-    });
+    let every = Before::EVERYTHING;
+    let m = remove_first(&unpack, |i| is_wait(i, every, Until::UNPACKER0_BUSY));
     let f = misses(&m);
     assert!(
         f.iter()
@@ -486,7 +484,7 @@ fn the_unmodified_sfpu_kernel_passes_and_each_removed_wait_is_flagged() {
         .expect("the pack role takes `computed`");
     let words = m[at].word();
     let field = m[at].def().field("BlockMask").unwrap();
-    let cleared = (words & !field.place(0x1ff)) | field.place(block::SYNC);
+    let cleared = (words & !field.place(0x1ff)) | field.place(Before::SYNC.bits());
     m[at] = Instruction::new(cleared, m[at].def());
     let f = misses(&m);
     assert!(
@@ -498,7 +496,7 @@ fn the_unmodified_sfpu_kernel_passes_and_each_removed_wait_is_flagged() {
     // `STALLWAIT(PACKER | CONFIG, CONFIG_BUSY)` of `pack_tile_from_dst_gpr` alone
     // leaves the separating `SFPNOP` (the documented separation, one instruction),
     // which suffices; dropping the wait and the `SFPNOP` both is the miss.
-    let wait = |i: &Instruction| is_wait(i, block::PACKER | block::CONFIG, cond::CONFIG_BUSY);
+    let wait = |i: &Instruction| is_wait(i, Before::PACKER | Before::CONFIG, Until::CONFIG_BUSY);
     let m = remove_first(&pack, wait);
     assert!(
         misses(&m).is_empty(),
@@ -531,7 +529,7 @@ fn the_unmodified_sfpu_kernel_passes_and_each_removed_wait_is_flagged() {
     m.retain(|i| {
         at += 1;
         i.def().mnemonic() != "STALLWAIT"
-            || i.operand("ConditionMask") != Some(cond::PACKER_BUSY)
+            || i.operand("ConditionMask") != Some(Until::PACKER_BUSY.bits())
             || at - 1 == last
     });
     assert!(
@@ -543,9 +541,9 @@ fn the_unmodified_sfpu_kernel_passes_and_each_removed_wait_is_flagged() {
     // redundant after the last `post_after` (which already drained), so dropping
     // it alone passes; dropping the last tile's whole announcement and the
     // closing drain leaves its `PACR`s in flight.
-    let mut m = pack.clone();
+    let mut m = pack;
     let last = m.pop().unwrap();
-    assert!(is_wait(&last, every | block::PACKER, cond::PACKER_BUSY));
+    assert!(is_wait(&last, every, Until::PACKER_BUSY));
     assert!(misses(&m).is_empty(), "closing drain is redundant here");
     m.truncate(m.len() - 2); // the last tile's `post_after`: wait, SEMPOST
     assert!(
@@ -559,7 +557,7 @@ fn a_multiply_add_followed_by_a_case_stalling_misses_needs_its_nop() {
     // Find a real SFPU program with an SFPMAD-family instruction followed by an
     // SFPNOP the builder inserted, and remove the NOP.
     let mut found = None;
-    for kind in 1..=0x1f0 {
+    for &kind in SfpuOp::ALL {
         let Some((_, code)) = ops::code_for(kind, [0.5, 2.0], Broadcast::None) else {
             continue;
         };
@@ -600,22 +598,14 @@ fn an_unpacker_write_read_by_sfpload_in_one_thread_needs_its_wait() {
     use tensix_isa::isa::generated::encode;
     let unpacr = tt_kernels::datapath::unpack_instruction();
     let load = tensix_isa::sfpu::load(0, 0, 0, 0).unwrap();
-    let weak = [
-        unpacr,
-        backend::wait_for_unpacker0(Before::UNPACKER).unwrap(),
-        load,
-    ];
-    let strong = [
-        unpacr,
-        backend::wait_for_unpacker0(Before::SFPU).unwrap(),
-        load,
-    ];
+    let weak = [unpacr, backend::wait_for_unpacker0(Before::UNPACKER), load];
+    let strong = [unpacr, backend::wait_for_unpacker0(Before::SFPU), load];
     let _ = encode::nop;
     let f = |s: &[Instruction]| {
         let mut v = Vec::new();
         hazard::check(s.iter().copied(), false, |x| {
             if x.kind.is_miss() {
-                v.push(x)
+                v.push(x);
             }
         });
         v
@@ -638,8 +628,8 @@ fn an_unpacker_write_read_by_sfpload_in_one_thread_needs_its_wait() {
 #[test]
 fn how_push_bound_are_the_sfpu_math_programs() {
     const CYCLES_PER_WORD: f64 = 2.8;
-    let mut rows: Vec<(u32, usize, usize, f64)> = Vec::new();
-    for kind in (1..=tt_kernels::kind::LAST).chain(0x100..=kind_sfpu::LAST) {
+    let mut rows: Vec<(SfpuOp, usize, usize, f64)> = Vec::new();
+    for &kind in SfpuOp::ALL {
         let Some((_, code)) = ops::code_for(kind, [0.5, 2.0], Broadcast::None) else {
             continue;
         };
@@ -705,19 +695,18 @@ fn per_kind_push_table() {
         ("col", Broadcast::Col, 32),
         ("rows1", Broadcast::None, 1),
     ];
-    // The original range, then the integer, rounding and index kinds and the fused ones past it.
-    for kind in (1..=tt_kernels::kind::LAST).chain(0x100..=0x1ff) {
+    for &kind in SfpuOp::ALL {
         for (form, bcast, rows) in forms {
             let Some((operands, code)) = ops::code_for_rows(kind, [0.5, 2.0], bcast, rows) else {
                 continue;
             };
-            if rows < 32 && !ops::row_limited_at(kind, rows) {
+            if rows < 32 && !kind.row_limited_at(rows) {
                 continue;
             }
             let words = |c: &Code| c.expand().iter().map(|i| i.word()).collect::<Vec<u32>>();
             let scalar_free = ops::code_for_rows(kind, [0.75, 3.0], bcast, rows)
                 .is_some_and(|(_, other)| words(&other) == words(&code));
-            let staged = rows == 32 && ops::is_staged(kind);
+            let staged = rows == 32 && kind.is_staged();
             let pushed = code.expand().len();
             let stored = code.stored().map_or(0, |(w, _)| w.len());
             let backend_words = backend_of_code(&code).len();

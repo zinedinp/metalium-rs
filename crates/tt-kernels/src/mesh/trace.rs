@@ -186,7 +186,7 @@ where
             match ended[c].take().flatten().expect("each card once") {
                 Ok(t) => traces.push((c, t)),
                 Err(e) => {
-                    failed.get_or_insert(on(c)(e));
+                    failed.get_or_insert_with(|| on(c)(e));
                 }
             }
         }
@@ -305,21 +305,21 @@ where
         let issued = self.each_card(|c, s| part(c).map_or(Ok(()), |t| s.replay(t)));
         // Refilled while the cards run, before any sync a card's session deferred: a sync
         // would wait for exchanges whose transfers are not yet written.
-        let all_issued = issued.iter().all(|r| r.is_ok());
-        let streamed = match all_issued {
-            true => self.stream(&mut streams),
-            false => Err(MeshError::Refused(
-                "a card's replay was not issued: its streamed sender list stopped".into(),
-            )),
+        let all_issued = issued.iter().all(std::result::Result::is_ok);
+        let exchanged = if all_issued {
+            self.stream(&mut streams)
+        } else if lists.iter().any(Option::is_some) {
+            // The cards that did issue wait for exchanges the others will not ring.
+            Err(MeshError::Refused(
+                "a card's replay was not issued: the others' exchanges were cancelled".into(),
+            ))
+        } else {
+            Ok(())
         };
-        let streamed = match streamed {
-            Err(e) if streams.iter().any(Option::is_some) => {
-                self.abort_exchanges();
-                self.stopped = Some(e.to_string());
-                Err(e)
-            }
-            _ => Ok(()),
-        };
+        if let Err(e) = &exchanged {
+            self.abort_exchanges();
+            self.stopped = Some(e.to_string());
+        }
         for (s, st) in streams.iter().enumerate() {
             if let Some(st) = st {
                 self.lanes[s].streamed = Some(st.stats());
@@ -339,8 +339,8 @@ where
         }
         // A card whose replay was not issued says why; otherwise a failed stream does.
         match all_issued {
-            true => streamed.and(first),
-            false => first.and(streamed),
+            true => exchanged.and(first),
+            false => first.and(exchanged),
         }
     }
 }
@@ -416,25 +416,25 @@ impl<T: Transport> Mesh<T> {
 
     /// The trace [`Mesh::write_trace`] wrote, of a mesh [`Mesh::joined`] as this one, once each card has its
     /// half (`Session::put_read`). `None` where `r` is not whole.
-    pub fn read_trace(&mut self, r: &mut Reader) -> Result<Option<MeshTrace>> {
+    pub fn read_trace(&mut self, r: &mut Reader<'_>) -> Result<Option<MeshTrace>> {
         let mut channels = Vec::new();
         for (c, card) in self.cards.iter_mut().enumerate() {
             channels.push(card.session.dram_channels().map_err(on(c))?);
         }
         let (n, lanes) = (self.lanes.len(), &self.lanes);
-        let read = |r: &mut Reader| {
+        let read = |r: &mut Reader<'_>| {
             let of = r.all(|r| {
                 let c = r.size().filter(|&c| c < channels.len())?;
                 Some((c, TraceId::from_raw(r.u64()?)))
             })?;
             let (cards, traces) = of.into_iter().unzip();
-            let place = |r: &mut Reader, c: usize| {
+            let place = |r: &mut Reader<'_>, c: usize| {
                 let (channel, at) = (r.u64()?, r.u64()?);
                 let mut of = channels[c].iter();
                 let channel = of.find(|k| u64::from(k.index()) == channel)?;
                 Some((*channel, at))
             };
-            let list = |r: &mut Reader, lane: &Lane| {
+            let list = |r: &mut Reader<'_>, lane: &Lane| {
                 r.all(|r| {
                     let pieces = r.all(|r| {
                         let (from, to, len) = (place(r, lane.from)?, place(r, lane.to)?, r.u64()?);
@@ -452,9 +452,11 @@ impl<T: Transport> Mesh<T> {
             let lists = lists?;
             let exchanges = r.all(|r| {
                 let label = r.text()?.into();
-                let counts = |r: &mut Reader| (0..n).map(|_| r.u32()).collect::<Option<Vec<_>>>();
+                let counts =
+                    |r: &mut Reader<'_>| (0..n).map(|_| r.u32()).collect::<Option<Vec<_>>>();
                 let (transfers, pieces) = (counts(r)?, counts(r)?);
-                let sizes = |r: &mut Reader| (0..n).map(|_| r.u64()).collect::<Option<Vec<_>>>();
+                let sizes =
+                    |r: &mut Reader<'_>| (0..n).map(|_| r.u64()).collect::<Option<Vec<_>>>();
                 let (bytes, tensor_bytes) = (sizes(r)?, sizes(r)?);
                 Some(ExchangeRecord {
                     label,

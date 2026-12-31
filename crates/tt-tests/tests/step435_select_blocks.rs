@@ -1,5 +1,5 @@
 //! Blocks of a table's rows chosen by ids on the card (`Session::select_row_blocks`, B's
-//! `SELECT_ROWS` with `record::select_rows_block`): a sparse attention's key groups out of a cache.
+//! `SELECT_ROWS` with `record::SelectRowsWord::with_block`): a sparse attention's key groups out of a cache.
 //!
 //! The claims: for blocks of 1, 2, 4, 8 and 16 rows of BF16, F32 and I32 tables, one tile column and
 //! several, repeated ids and the last block, over more ids than one index tile holds and a last tile
@@ -87,7 +87,7 @@ fn check(tiles: TileChoice) {
                 assert_eq!((out.elem, out.pad()), (elem, table.pad()));
                 let got = if elem == Elem::BF16 {
                     let high = s.download_bf16(&out.as_bf16().unwrap()).unwrap();
-                    high.iter().map(|&h| (h as u32) << 16).collect()
+                    high.iter().map(|&h| u32::from(h) << 16).collect()
                 } else {
                     s.download_bits(&out).unwrap()
                 };

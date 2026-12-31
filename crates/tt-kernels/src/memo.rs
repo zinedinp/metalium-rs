@@ -80,15 +80,15 @@ impl<K: Eq + Hash + Send, V: Clone + Send> MemoCache<K, V> {
             registry().push(self);
             Mutex::default()
         });
-        entries.lock().unwrap_or_else(|p| p.into_inner())
+        entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
 /// A [`MemoCache`] of what is built from layouts planned in this thread's arena ([`l1::arena`]):
 /// keyed by the arena's end too, since the values name its addresses, and with what their plans
 /// noted ([`l1::note_planned`]), noted again on every hit.
-///
-/// What is planned against [`l1::ring_end`] has that in its own key.
 pub(crate) struct PlannedMemo<K, V>(MemoCache<(K, u64), (V, Planned)>);
 
 impl<K: Eq + Hash + Send, V: Clone + Send> PlannedMemo<K, V> {
@@ -121,10 +121,10 @@ impl<K: Eq + Hash + Send, V: Clone + Send> PlannedMemo<K, V> {
 /// The programs that hold one are built again for each value, so it is a part of its own in the key
 /// and in the builder's arguments.
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct Scalar(u32);
+pub struct Scalar(u32);
 
 impl Scalar {
-    pub(crate) fn get(self) -> f32 {
+    pub fn get(self) -> f32 {
         f32::from_bits(self.0)
     }
 }
@@ -180,7 +180,7 @@ impl Keep {
 ///
 /// The arena's end ([`l1::arena`]) and the settings and probes any builder may meet ([`settings`])
 /// are a part of every key, and what a build's plans noted ([`l1::note_planned`]) is noted again on
-/// every hit. What is planned against [`l1::ring_end`] has that in its own key.
+/// every hit.
 pub(crate) struct KeptPrograms<K, V>(MemoCache<(K, u64, u32), Made<V>>);
 
 /// The process-wide settings and probes of the Matrix Unit's and the SFPU's shared code, which every
@@ -367,7 +367,7 @@ pub fn probe_check_kept(on: bool) {
 #[doc(hidden)]
 pub fn probe_forget_kept() {
     let used = registry().clone();
-    used.into_iter().for_each(|c| c.forget());
+    used.into_iter().for_each(Counted::forget);
 }
 
 /// A cache's name and how many entries it holds.
@@ -389,14 +389,15 @@ impl<K: Eq + Hash + Send, V: Clone + Send> Counted for MemoCache<K, V> {
 /// Every cache used so far.
 fn registry() -> MutexGuard<'static, Vec<&'static dyn Counted>> {
     static USED: Mutex<Vec<&'static dyn Counted>> = Mutex::new(Vec::new());
-    USED.lock().unwrap_or_else(|p| p.into_inner())
+    USED.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The entries of each cache used so far, by name: whether a long run's caches settle. Only one that
 /// keeps growing needs a bound.
 pub fn counts() -> Vec<(&'static str, usize)> {
     let used = registry().clone();
-    let mut counts: Vec<_> = used.into_iter().map(|c| c.count()).collect();
+    let mut counts: Vec<_> = used.into_iter().map(Counted::count).collect();
     counts.sort_unstable();
     counts
 }
@@ -531,7 +532,7 @@ mod tests {
             assert_eq!(l1::take_planned().top, base + 0x2000);
         }
         let end = l1::arena().end - 0x4000;
-        let narrowed = l1::narrowed(end);
+        let narrowed = crate::plan_context::narrowed(end);
         assert_eq!(ask(), Ok(end));
         drop(narrowed);
         l1::take_planned();

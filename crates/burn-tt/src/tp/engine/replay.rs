@@ -16,7 +16,7 @@ where
 {
     fn trace_footprint(
         &mut self,
-        EngineTrace(trace): EngineTrace,
+        trace: EngineTrace,
     ) -> Result<Vec<Option<tt_kernels::trace::UnitFootprint>>, TtError> {
         let t = self
             .traces
@@ -27,23 +27,20 @@ where
     }
     fn run_trace(
         &mut self,
-        EngineTrace(trace): EngineTrace,
+        trace: EngineTrace,
         input: BufferId,
         values: &[f32],
         output: BufferId,
     ) -> Result<TraceRun, TtError> {
         let run = self.run_generic_trace(
-            EngineTrace(trace),
+            trace,
             &[(input, InputPayload::F32(values.to_vec()))],
             &[(output, OutputKind::F32)],
         )?;
-        let output = match run.outputs.into_iter().next() {
-            Some(OutputPayload::F32(v)) => v,
-            _ => {
-                return Err(TtError::Device(
-                    "tensor parallelism: no trace output".into(),
-                ))
-            }
+        let Some(OutputPayload::F32(output)) = run.outputs.into_iter().next() else {
+            return Err(TtError::Device(
+                "tensor parallelism: no trace output".into(),
+            ));
         };
         Ok(TraceRun {
             output,
@@ -54,7 +51,7 @@ where
     }
     fn run_generic_trace(
         &mut self,
-        EngineTrace(trace): EngineTrace,
+        trace: EngineTrace,
         inputs: &[(BufferId, InputPayload)],
         outputs: &[(BufferId, OutputKind)],
     ) -> Result<GenericTraceRun, TtError> {
@@ -83,7 +80,7 @@ where
                     .get(&trace)
                     .cloned()
                     .unwrap_or_else(|| format!("#{trace}"));
-                let e = m.entry(name).or_insert((0, r.clone()));
+                let e = m.entry(name).or_insert_with(|| (0, r.clone()));
                 *e = (e.0 + 1, r);
             }
             None => self.mesh.replay(t)?,
@@ -92,9 +89,7 @@ where
         // The trace's split results hold this replay's columns a card: split again.
         for (id, p) in self.split_outputs.get(&trace).cloned().unwrap_or_default() {
             match self.placed.get(&id) {
-                Some(Placed::Rep(ids)) | Some(Placed::Pending(Pending { ids, .. }))
-                    if *ids == p.ids =>
-                {
+                Some(Placed::Rep(ids) | Placed::Pending(Pending { ids, .. })) if *ids == p.ids => {
                     self.placed.insert(id, Placed::Pending(p));
                 }
                 _ => {}
@@ -129,7 +124,7 @@ where
             read,
         })
     }
-    fn set_trace_name(&mut self, EngineTrace(trace): EngineTrace, name: String) {
+    fn set_trace_name(&mut self, trace: EngineTrace, name: String) {
         if let Some(t) = self.traces.get(&trace) {
             for c in 0..2 {
                 self.card_names[c].insert(t.traces()[c].raw(), name.clone());
@@ -137,7 +132,7 @@ where
         }
         self.trace_names.insert(trace, name);
     }
-    fn release_trace(&mut self, EngineTrace(trace): EngineTrace) {
+    fn release_trace(&mut self, trace: EngineTrace) {
         self.split_outputs.remove(&trace);
         self.joins.remove(&trace);
         if let Some(t) = self.traces.remove(&trace) {
@@ -160,7 +155,7 @@ where
     }
     fn trace_ops(
         &mut self,
-        EngineTrace(trace): EngineTrace,
+        trace: EngineTrace,
     ) -> Result<Vec<tt_kernels::trace::OpRecord>, TtError> {
         let t = self
             .traces
@@ -176,7 +171,7 @@ where
     }
     /// Card 0's: the trace's ops are card 0's too (`trace_ops`); card 1's records are its own
     /// thread's in the startup report.
-    fn trace_record_id(&mut self, EngineTrace(trace): EngineTrace) -> Result<u64, TtError> {
+    fn trace_record_id(&mut self, trace: EngineTrace) -> Result<u64, TtError> {
         let t = self
             .traces
             .get(&trace)

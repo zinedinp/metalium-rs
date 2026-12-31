@@ -3,8 +3,7 @@
 use super::host_tilize::{detilize_packed, tilize_f32};
 use super::layout::{plan_layout, tile_image_bytes, Layout, Staging};
 use super::live_rows::LiveRows;
-use super::src_route::SrcRoute;
-use super::{programs, Fidelity, MatmulSemaphores, OutputTile};
+use super::{programs, Arithmetic, MatmulSemaphores, OutputTile};
 use tensix_isa::format::TileFormat;
 use tensix_isa::tile::L1Format;
 
@@ -25,7 +24,7 @@ pub struct StagedMatmul {
     pub n: usize,
     pub a: Vec<u8>,
     pub b: Vec<u8>,
-    pub b_at: u64,
+    pub b_at: u32,
     pub outputs: Vec<OutputTile>,
     pub sems: MatmulSemaphores,
     pub init: Vec<crate::runtime::SemaphoreInit>,
@@ -38,25 +37,12 @@ impl StagedMatmul {
     }
 }
 
-/// Tile `a` and `b` (row-major) in `in_fmt` and plan one [`OutputTile`] per
-/// output tile, row-major, each accumulating its `k / 32` tile pairs in order
-/// ([`plan_layout`]).
+/// `A[m, k]` and `B[k, n]` (row-major) tiled in the format given for each, each `B` tile at the
+/// stride of an `A` one (`B`'s image no larger), and one [`OutputTile`] planned per output tile,
+/// row-major, each accumulating its `k / 32` tile pairs in order ([`plan_layout`]).
 ///
 /// Padding is `tensix_layout`'s zero, which is the identity for the accumulation.
 pub fn stage_matmul(
-    a: &[f32],
-    b: &[f32],
-    m: usize,
-    k: usize,
-    n: usize,
-    in_fmt: L1Format,
-) -> Result<StagedMatmul, crate::runtime::RunError> {
-    stage_matmul_with(a, b, [m, k, n], (in_fmt, in_fmt))
-}
-
-/// [`stage_matmul`] with `A` tiled in `formats.0` and `B` in `formats.1`, each `B` tile at the
-/// stride of an `A` one (`formats.1`'s image no larger), as [`plan_layout`] places them.
-pub fn stage_matmul_with(
     a: &[f32],
     b: &[f32],
     [m, k, n]: [usize; 3],
@@ -97,7 +83,10 @@ pub fn stage_matmul_with(
             tile.copy_within(from..from + data, to);
         }
     }
-    debug_assert_eq!(b_at, (MATMUL_STAGE + ta.len() as u64).next_multiple_of(16));
+    debug_assert_eq!(
+        u64::from(b_at),
+        (MATMUL_STAGE + ta.len() as u64).next_multiple_of(16)
+    );
     Ok(StagedMatmul {
         m,
         n,
@@ -110,29 +99,34 @@ pub fn stage_matmul_with(
     })
 }
 
-/// `C[m, n] = A[m, k] @ B[k, n]` for row-major `f32` operands, on the Tensix
-/// tile at `tile`, in one run: tiled and zero-padded by `tensix_layout`, multiplied
-/// through `route` at `fidelity`, accumulated in FP32 `Dst`, packed as FP32 and
-/// de-tiled.
+/// `C[m, n] = A[m, k] @ B[k, n]` of operands the host holds, and how it is computed.
+#[derive(Clone, Copy)]
+pub struct HostProduct<'a> {
+    /// `A`, row-major.
+    pub a: &'a [f32],
+    /// `B`, row-major.
+    pub b: &'a [f32],
+    /// `[m, k, n]`.
+    pub mkn: [usize; 3],
+    pub how: Arithmetic,
+}
+
+/// `product`, row-major, on the Tensix tile at `tile`, in one run: tiled and zero-padded by
+/// `tensix_layout`, multiplied, accumulated in FP32 `Dst`, packed as FP32 and de-tiled.
 ///
 /// A shape too large for one run is refused ([`RunError::DoesNotFit`],
 /// [`RunError::ProgramTooLong`]); [`plan`] and [`matmul_chunked`] split one.
 ///
 /// [`RunError::DoesNotFit`]: crate::runtime::RunError::DoesNotFit
 /// [`RunError::ProgramTooLong`]: crate::runtime::RunError::ProgramTooLong
-#[allow(clippy::too_many_arguments)]
 pub fn matmul<T: tt_device::Transport, N: tensix_isa::noc::NocId>(
     dev: &mut tt_device::Device<T>,
     tile: tensix_isa::noc::NocCoord<N>,
     images: &crate::runtime::RoleImages<'_>,
-    a: &[f32],
-    b: &[f32],
-    mkn: [usize; 3],
-    route: SrcRoute,
-    fidelity: Fidelity,
+    product: HostProduct<'_>,
     budget: u64,
 ) -> Result<Vec<f32>, crate::runtime::RunError> {
-    matmul_with(a, b, mkn, route, fidelity, |kernel| {
+    matmul_with(product, |kernel| {
         crate::runtime::run(dev, tile, images, kernel, budget)
     })
 }
@@ -140,19 +134,16 @@ pub fn matmul<T: tt_device::Transport, N: tensix_isa::noc::NocId>(
 /// [`matmul`], with the kernel handed to `run` -- [`crate::runtime::run`], or a
 /// [`crate::runtime::Resident`]'s `run` -- instead of a fixed runner.
 pub fn matmul_with(
-    a: &[f32],
-    b: &[f32],
-    [m, k, n]: [usize; 3],
-    route: SrcRoute,
-    fidelity: Fidelity,
+    HostProduct { a, b, mkn, how }: HostProduct<'_>,
     run: impl FnOnce(
         &crate::runtime::Kernel<'_>,
     ) -> Result<crate::runtime::Outcome, crate::runtime::RunError>,
 ) -> Result<Vec<f32>, crate::runtime::RunError> {
     use crate::runtime::{Kernel, Schedule};
+    let Arithmetic { route, fidelity } = how;
     let fmts = route.src_formats();
-    let staged = stage_matmul_with(a, b, [m, k, n], (fmts.a, fmts.b))?;
-    let tiles = [m.div_ceil(32), k.div_ceil(32), n.div_ceil(32)];
+    let staged = stage_matmul(a, b, mkn, (fmts.a, fmts.b))?;
+    let tiles = mkn.map(|n| n.div_ceil(32));
     let programs = programs(
         (tiles, Staging::Host),
         route,
@@ -164,7 +155,7 @@ pub fn matmul_with(
     let [unpack, math, pack] = programs.roles();
     let stage = [
         (MATMUL_STAGE, staged.a.as_slice()),
-        (staged.b_at, staged.b.as_slice()),
+        (staged.b_at.into(), staged.b.as_slice()),
     ];
     let read_back = [(MATMUL_OUT, staged.out_bytes())];
     let kernel = Kernel {
@@ -175,5 +166,5 @@ pub fn matmul_with(
         ..Kernel::new([unpack, math, pack], Schedule::Concurrent(&staged.init))
     };
     let out = run(&kernel)?;
-    Ok(detilize_packed(&out.l1[0], m, n))
+    Ok(detilize_packed(&out.l1[0], staged.m, staged.n))
 }

@@ -3,7 +3,7 @@
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Int, Tensor};
 
-use super::hybrid_cache::HybridCache;
+use super::hybrid_cache::{HybridCache, Kept};
 use super::Qwen35;
 use crate::generate::FixedShapeDecoder;
 
@@ -63,9 +63,12 @@ impl<B: Backend> Qwen35<B> {
             0..self.config.layers,
             convs,
             max_len,
-            dtype,
-            (kv, whole),
-            None,
+            Kept {
+                table: dtype,
+                kv,
+                whole,
+                blocks: None,
+            },
             device,
         )
     }
@@ -94,7 +97,10 @@ impl<B: Backend> Qwen35<B> {
         }
         let (at_all, recurrent) = cache.fixed_at(cfg, &at, t, len, true);
 
-        let kv = cache.kv.as_ref().map_or_else(Vec::new, |kv| kv.state());
+        let kv = cache
+            .kv
+            .as_ref()
+            .map_or_else(Vec::new, super::super::kv_cache::FixedCache::state);
         let (mut kv_new, mut rec_new) = (Vec::with_capacity(kv.len()), Vec::new());
         let (mut kv_at, mut rec_at) = (0, 0);
         for layer in &self.layers {

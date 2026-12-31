@@ -1,7 +1,7 @@
 //! Tensors that live in GDDR, and the matmul that reads and writes them there.
 //!
-//! Phase 9's point: a tensor is uploaded once, stays on the card, and ops read
-//! and write it there, so what crosses PCIe per op is descriptors, not data.
+//! A tensor is uploaded once, stays on the card, and ops read and write it there,
+//! so what crosses PCIe per op is descriptors, not data.
 //!
 //! A [`DramTensor`] is a row-major `[rows, cols]` FP32 matrix stored as 32x32
 //! tiles, one `tensix_isa::dm::TILE_SLOT` each, interleaved across the chip's
@@ -41,6 +41,7 @@ mod host_io;
 mod layout;
 mod matmul_dram;
 mod metadata;
+mod number;
 mod packed_rows;
 mod padding;
 mod pick_normalize;
@@ -86,7 +87,7 @@ pub(crate) use eltwise::{
 };
 pub use eltwise::{
     block_repeats, broadcast_of, eltwise_rows, probe_bf16_result, probe_tile_casts, reduction_rows,
-    sfpu_eltwise, sfpu_eltwise_as, BlockOperand, Eltwise,
+    BlockOperand, Eltwise, SfpuEltwise,
 };
 pub use error::{Result, TensorError};
 pub use gather::{
@@ -99,8 +100,8 @@ pub use host_dma::{
     TILIZE_CHUNK,
 };
 pub use layout::{Layout, Slots};
-pub use matmul_dram::batched::{block_fits, matmul_dram_batched, Block};
-pub(crate) use matmul_dram::batched::{block_ref, matmul_dram_batched_limited};
+pub use matmul_dram::batched::{block_fits, BatchedProduct, Block};
+pub(crate) use matmul_dram::batched::{block_ref, BatchedJobs};
 pub(crate) use matmul_dram::block_model::count_products;
 pub use matmul_dram::block_model::{
     block_stream_model, blocked_paths_model, BlockStreamShape, ProductPlan, Rival, BLOCK_SIDE_MAX,
@@ -110,18 +111,19 @@ pub use matmul_dram::block_stream::{
     product_question, MEASURED_BLOCKS, SHORT_MEASURED_BLOCKS, SHORT_ROWS,
 };
 pub use matmul_dram::choices_file::{block_cache, use_block_cache, BlockCache};
-pub use matmul_dram::grouped::RowsWrite;
 pub(crate) use matmul_dram::grouped::{
-    dense_row_writes, grouped_bytes, matmul_grouped, FACE_ROWS_RUN,
+    dense_row_writes, grouped_bytes, GroupedProduct, FACE_ROWS_RUN,
 };
+pub use matmul_dram::grouped::{Grouped, RowsWrite};
 pub(crate) use matmul_dram::k_blocks::{packed_a_slots, stream_chunks};
 pub(crate) use matmul_dram::measured::{
-    ask, note_measured, note_measurement, note_shortlist, note_thin_shortlist, note_trials,
-    note_unanswered, shortlisted, thin_shortlisted,
+    ask, note_measured, note_measurement, note_shortlist, note_thin_measured, note_thin_shortlist,
+    note_trials, note_unanswered, shortlisted, thin_shortlisted,
 };
 pub use matmul_dram::measured::{
-    forget_measured, measured, measured_choice, measured_trials, unanswered_questions, BlockChoice,
-    BlockQuestion, BlockSource, Question, Trials,
+    forget_measured, measured, measured_choice, measured_trials, thin_measured,
+    thin_measured_choice, thin_measured_trials, unanswered_questions, BlockChoice, BlockQuestion,
+    BlockSource, Measured, Question, Trials,
 };
 pub use matmul_dram::probes::{
     channel_run_gathers, channel_runs, probe_channel_runs_unpermuted, probe_column_shift,
@@ -137,21 +139,19 @@ pub(crate) use matmul_dram::probes::{
 };
 pub(crate) use matmul_dram::reads::Reads;
 pub use matmul_dram::reads::{thin_rows, BlockStream, Reuse};
-pub(crate) use matmul_dram::routed::{
-    matmul_routed, matmul_routed_joined, matmul_routed_rows, JoinedWork,
-};
 pub use matmul_dram::routed::{
-    probe_joined_parts_aliased, probe_routed_rows_swapped, Routed, ROUTED_ROWS_MAX,
+    probe_joined_parts_aliased, probe_routed_rows_swapped, Routed, Routes, ROUTED_ROWS_MAX,
 };
+pub(crate) use matmul_dram::routed::{IndexedJobs, JoinedWork, RoutedProduct};
+pub(crate) use matmul_dram::thin::probing_deal;
 pub use matmul_dram::thin::{
-    dealt_runs, probe_deal, thin_blocks, thin_measured, thin_measured_choice, thin_measured_trials,
-    thin_runs, weighted_counts, ThinChoice, ThinQuestion, ThinTrials, THIN_BLOCKS,
-    THIN_BLOCK_HOLDERS, THIN_PULL_HOLDERS,
+    dealt_runs, probe_deal, thin_blocks, thin_runs, weighted_counts, ThinChoice, ThinQuestion,
+    ThinTrials, THIN_BLOCKS, THIN_BLOCK_HOLDERS, THIN_PULL_HOLDERS,
 };
-pub(crate) use matmul_dram::thin::{note_thin_measured, probing_deal};
 pub(crate) use matmul_dram::{matmul_dram, ProductJobs};
 pub use matmul_dram::{BUSY_PREFETCH, PREFETCH};
 pub(crate) use metadata::metadata;
+pub use number::{Number, NumberPadding, Numbers};
 pub use packed_rows::{
     pack_row, pack_rows, packed_row_bytes, probe_split_row, probe_stack_shift, split_row,
     stack_rows, stacks_made, stacks_read, unpack_rows, RowSplit, SplitRowProbe,
@@ -166,9 +166,10 @@ pub use pick_normalize::{
     pick_normalize_fits, pick_normalize_rows, probe_pick_normalize_scale_first,
     PICK_NORMALIZE_TILES,
 };
+pub(crate) use product::{dense_product_out, product_out};
 pub use product::{Operand, Product};
-pub(crate) use programs::{reduce_group, reduce_programs, sfpu_group, sfpu_programs};
-pub(crate) use reduce::{chunk_programs, Chunk};
+pub(crate) use programs::{reduce_group, sfpu_group, ReduceRun, SfpuRun};
+pub(crate) use reduce::chunk_programs;
 pub use reduce::{
     reduce_split_partials, reduce_splits, reduce_then_fits, sfpu_reduce, sfpu_reduce_then,
     sum_rows, ReduceThen, SPLIT_ROWS,
@@ -178,9 +179,9 @@ pub use repack::{
     row_twins, set_column_blocks, set_row_twins, spread_cols,
 };
 pub(crate) use repack::{fold_copies, whole_source_tile};
-pub use rope::{rope_blocks, rope_blocks_into};
+pub use rope::Rope;
 pub use row_normalize::{
-    rms_divide, row_statistic_apply, row_statistic_apply_from, row_statistic_apply_grouped,
+    row_statistic_apply, row_statistic_apply_from, row_statistic_apply_grouped, RmsDivide,
     RowSource,
 };
 pub use row_statistic::{
@@ -207,7 +208,6 @@ pub(crate) use work::share_semaphore_init;
 pub use work::{blocks, pipelining_pays, runs, Job, Step, TransferBatch, Work, TRANSFER_SIDE_MAX};
 pub use write_rows::{write_row_runs, write_rows, RowRunWrite};
 
-#[cfg(test)]
 #[cfg(test)]
 pub(crate) use packed_rows::face_row_jobs;
 #[cfg(test)]
@@ -255,6 +255,12 @@ impl Elem {
     pub const BF16: Elem = Elem::Packed(TileFormat::BF16);
     /// BFP8 tiles: a stored weight's, or a product's result ([`crate::sfpu::kernel::Out::Bfp8`]).
     pub const BFP8: Elem = Elem::Packed(TileFormat::BFP8);
+
+    /// What a product's operand is stored as: `packed`, the format its route unpacks, or FP32 where the
+    /// route names none.
+    pub(crate) fn of_operand(packed: Option<TileFormat>) -> Elem {
+        packed.map_or(Elem::F32, Elem::Packed)
+    }
 }
 
 /// The packed formats, as a snapshot numbers them ([`DramTensor::write_to`]).
@@ -267,22 +273,40 @@ const PACKED: [TileFormat; 6] = [
     TileFormat::BFP2,
 ];
 
-/// A `[rows, cols]` matrix of 32-bit datums in GDDR, tiled, FP32 unless
-/// [`DramTensor::elem`] says otherwise. See the module documentation.
+/// A `[rows, cols]` matrix of 32-bit datums in GDDR, tiled, FP32 unless its
+/// `elem` says otherwise. See the module documentation.
+///
+/// Its shape, elements and place are read as its own fields ([`Tiled`]) and
+/// never written: another shape over the same slots is another tensor
+/// ([`DramTensor::over`], and the views of `views.rs`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DramTensor {
-    pub rows: usize,
-    pub cols: usize,
-    pub elem: Elem,
-    pub placement: Placement,
+    tiled: Tiled,
     /// What the padding holds. Behind a cell because filling it changes no
     /// element of the tensor: the session refreshes it through a shared
     /// reference ([`DramTensor::set_pad`]).
     pub(crate) pad: std::cell::Cell<Pad>,
 }
 
+/// What a [`DramTensor`] is but for its padding: its shape, its elements and the slots of its tiles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tiled {
+    pub rows: usize,
+    pub cols: usize,
+    pub elem: Elem,
+    pub placement: Placement,
+}
+
+impl std::ops::Deref for DramTensor {
+    type Target = Tiled;
+
+    fn deref(&self) -> &Tiled {
+        &self.tiled
+    }
+}
+
 /// What [`WeakTensor::write_to`] writes before the placement.
-fn read_header(r: &mut Reader) -> Option<(usize, usize, Elem, Pad, [bool; 2])> {
+fn read_header(r: &mut Reader<'_>) -> Option<(usize, usize, Elem, Pad, [bool; 2])> {
     let (rows, cols) = (r.size()?, r.size()?);
     let elem = match r.size()? {
         0 => Elem::F32,
@@ -320,13 +344,9 @@ pub(crate) struct WeakTensor {
 impl WeakTensor {
     /// The tensor, if something still holds it.
     pub(crate) fn upgrade(&self) -> Option<DramTensor> {
-        Some(DramTensor {
-            rows: self.rows,
-            cols: self.cols,
-            elem: self.elem,
-            placement: self.placement.upgrade()?,
-            pad: std::cell::Cell::new(self.pad),
-        })
+        let placement = self.placement.upgrade()?;
+        let dims = [self.rows, self.cols];
+        Some(DramTensor::over(placement, dims, self.elem, self.pad))
     }
 
     /// As [`DramTensor::write_to`].
@@ -349,7 +369,7 @@ impl WeakTensor {
     }
 
     /// What it wrote, of a tensor `of` knows a holder of.
-    pub(crate) fn read_from(r: &mut Reader, of: &Restored) -> Option<WeakTensor> {
+    pub(crate) fn read_from(r: &mut Reader<'_>, of: &Restored) -> Option<WeakTensor> {
         let (rows, cols, elem, pad, padding) = read_header(r)?;
         let placement = of.weak(r)?;
         read_padding(placement.padding(), padding);
@@ -381,19 +401,21 @@ impl DramTensor {
         self.downgrade().write_to(w);
     }
 
+    /// [`DramTensor::write_to`] of the same slots and shape said to hold `elem`: a constant kept by the
+    /// element it is read as.
+    pub(crate) fn write_as(&self, elem: Elem, w: &mut Writer) {
+        let mut said = self.downgrade();
+        said.elem = elem;
+        said.write_to(w);
+    }
+
     /// What [`DramTensor::write_to`] wrote, held as `of` holds a snapshot's tensors.
     #[doc(hidden)]
-    pub fn read_from(r: &mut Reader, of: &Restored) -> Option<DramTensor> {
+    pub fn read_from(r: &mut Reader<'_>, of: &Restored) -> Option<DramTensor> {
         let (rows, cols, elem, pad, padding) = read_header(r)?;
         let placement = of.placement(r)?;
         read_padding(placement.padding(), padding);
-        Some(DramTensor {
-            rows,
-            cols,
-            elem,
-            placement,
-            pad: std::cell::Cell::new(pad),
-        })
+        Some(DramTensor::over(placement, [rows, cols], elem, pad))
     }
 
     /// What the padding holds, for an op to act on: who is told [`Pad::Zero`] may take it for good,
@@ -472,13 +494,9 @@ impl DramTensor {
     /// A BFP tensor's slots as a stored BFP weight ([`Elem::Packed`]): a product's `B`
     /// ([`SrcRoute::Tf32WithB`]). A BFP tensor's padding is zero.
     pub fn from_bfp(t: crate::bfp::BfpTensor) -> Self {
-        let d = DramTensor {
-            rows: t.rows(),
-            cols: t.cols(),
-            elem: Elem::Packed(TileFormat::new(t.format().l1_format())),
-            placement: t.placement,
-            pad: std::cell::Cell::new(Pad::Undefined),
-        };
+        let elem = Elem::Packed(TileFormat::new(t.format().l1_format()));
+        let dims = [t.rows(), t.cols()];
+        let d = DramTensor::over(t.placement, dims, elem, Pad::Undefined);
         d.set_pad(Pad::Zero);
         d
     }
@@ -486,13 +504,7 @@ impl DramTensor {
     /// A BF16 tensor's slots as a stored BF16 weight ([`Elem::BF16`]): a product's `B`
     /// ([`SrcRoute::Tf32WithB`]), whose padding is `pad`.
     pub fn from_bf16(t: crate::bf16::Bf16Tensor, pad: Pad) -> Self {
-        let d = DramTensor {
-            rows: t.rows,
-            cols: t.cols,
-            elem: Elem::BF16,
-            placement: t.placement,
-            pad: std::cell::Cell::new(Pad::Undefined),
-        };
+        let d = DramTensor::over(t.placement, [t.rows, t.cols], Elem::BF16, Pad::Undefined);
         d.set_pad(pad);
         d
     }
@@ -522,6 +534,45 @@ impl DramTensor {
         })
     }
 
+    /// `[rows, cols]` datums of `elem` in the slots of `placement`, a tile a slot, what the padding holds
+    /// taken as `pad` says ([`DramTensor::set_pad`] is for a claim that a tensor with no padding
+    /// widens).
+    pub(crate) fn over(
+        placement: Placement,
+        [rows, cols]: [usize; 2],
+        elem: Elem,
+        pad: Pad,
+    ) -> Self {
+        let tiles = rows.div_ceil(32).max(1) * cols.div_ceil(32).max(1);
+        debug_assert!(
+            tiles <= placement.tiles,
+            "[{rows}, {cols}] in {} tiles",
+            placement.tiles
+        );
+        DramTensor {
+            tiled: Tiled {
+                rows,
+                cols,
+                elem,
+                placement,
+            },
+            pad: std::cell::Cell::new(pad),
+        }
+    }
+
+    /// Its slots, given up.
+    pub(crate) fn into_placement(self) -> Placement {
+        self.tiled.placement
+    }
+
+    /// A gate's forged handle: this tensor's slots said to hold `rows` rows, which they may not.
+    #[doc(hidden)]
+    pub fn probe_with_rows(&self, rows: usize) -> Self {
+        let mut forged = self.clone();
+        forged.tiled.rows = rows;
+        forged
+    }
+
     /// Allocate a `[rows, cols]` FP32 tensor, contents undefined.
     pub fn alloc(alloc: &mut DramAlloc, rows: usize, cols: usize) -> Result<Self> {
         Self::alloc_elem(alloc, rows, cols, Elem::F32)
@@ -536,13 +587,8 @@ impl DramTensor {
             Elem::Packed(format) => format.slot_bytes(),
             _ => TILE_SLOT,
         };
-        let t = DramTensor {
-            rows,
-            cols,
-            elem,
-            placement: alloc.alloc_slots(tiles, slot)?,
-            pad: std::cell::Cell::new(Pad::Undefined),
-        };
+        let placement = alloc.alloc_slots(tiles, slot)?;
+        let t = DramTensor::over(placement, [rows, cols], elem, Pad::Undefined);
         t.set_pad(Pad::Undefined);
         Ok(t)
     }

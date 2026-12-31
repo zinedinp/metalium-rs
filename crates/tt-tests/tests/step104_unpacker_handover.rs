@@ -1,10 +1,11 @@
 //! Healthy-bank explicit publication; no recovery or opcode sweeps.
 use tensix_isa::{
-    backend::{self, Before},
+    backend::{self, Before, Until},
     isa::generated::encode,
     matrix::{Banks, ShiftBMode},
     tile::{L1Format, TileImage},
 };
+use tt_kernels::datapath::UNPACK;
 use tt_kernels::source_banks::{self, Clear, Handover, Selection};
 use tt_tests::harness::{self, Roles, Run};
 
@@ -243,25 +244,27 @@ fn want(formats: [u32; 4], changed: bool) -> Vec<u32> {
 fn handover_encoding_wait_order_and_independent_state_model() {
     for operand in 0..2 {
         let (seq, _) = if operand == 0 {
-            let (_, b) = Banks::after_reset()
-                .unpack_a_partial(encode::UnpacrRegular::ZERO)
-                .unwrap();
-            let (seq, _) = b.handover_a().unwrap();
+            let (_, b) = Banks::after_reset().unpack_a_partial(UNPACK);
+            let (seq, _) = b.handover_a();
             (seq, ())
         } else {
-            let (_, b) = Banks::after_reset()
-                .unpack_b_partial(encode::UnpacrRegular::ZERO)
-                .unwrap();
-            let (seq, _) = b.handover_b().unwrap();
+            let (_, b) = Banks::after_reset().unpack_b_partial(UNPACK);
+            let (seq, _) = b.handover_b();
             (seq, ())
         };
         assert_eq!(
             seq[0],
-            backend::stallwait(Before::EVERYTHING.mask(), 1 << (operand + 1)).unwrap()
+            backend::stallwait(
+                Before::EVERYTHING,
+                Until::from_bits_retain(1 << (operand + 1))
+            )
         );
         assert_eq!(
             seq[1],
-            backend::stallwait(Before::EVERYTHING.mask(), 1 << (operand + 5)).unwrap()
+            backend::stallwait(
+                Before::EVERYTHING,
+                Until::from_bits_retain(1 << (operand + 5))
+            )
         );
         assert_eq!(seq[2], encode::unpacr_nop_setdvalid(operand).unwrap());
         assert_eq!(seq[2].operand("WhichUnpacker"), Some(operand));
@@ -443,32 +446,29 @@ fn bisect_one_bank_with_waits(handover: Handover, wait_only: Option<Selection>, 
     }
     cfg.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
     up.extend(datapath::config_program(&cfg));
-    up.push(backend::stallwait(Before::EVERYTHING.mask(), backend::cond::CONFIG_BUSY).unwrap());
-    let regular = encode::UnpacrRegular::ZERO.multi_context_mode(1);
-    let (i, b) = Banks::after_reset().unpack_a_partial(regular).unwrap();
+    up.push(backend::wait_for_config(Before::EVERYTHING));
+    let regular = encode::UnpacrRegular::ZERO
+        .multi_context_mode(1)
+        .checked()
+        .unwrap();
+    let (i, b) = Banks::after_reset().unpack_a_partial(regular);
     up.push(i);
-    let (i, b) = b.unpack_b_partial(regular).unwrap();
+    let (i, b) = b.unpack_b_partial(regular);
     up.push(i);
     // The only change from the surviving regular control: the two waits from
     // the checked handover helper, with regular FlipSrc still publishing data.
     // This separates C1/C5 and C2/C6 from the unverified NOP word.
     if let Some(selected) = wait_only {
         let (busy, owner) = match selected {
-            Selection::A => (
-                backend::cond::UNPACKER0_BUSY,
-                backend::cond::SRCA_NOT_UNPACKER,
-            ),
-            Selection::B => (
-                backend::cond::UNPACKER1_BUSY,
-                backend::cond::SRCB_NOT_UNPACKER,
-            ),
+            Selection::A => (Until::UNPACKER0_BUSY, Until::SRCA_NOT_UNPACKER),
+            Selection::B => (Until::UNPACKER1_BUSY, Until::SRCB_NOT_UNPACKER),
             Selection::Both => unreachable!("one operand per bisect boundary"),
         };
-        up.push(backend::stallwait(Before::EVERYTHING.mask(), busy).unwrap());
-        up.push(backend::stallwait(Before::EVERYTHING.mask(), owner).unwrap());
+        up.push(backend::stallwait(Before::EVERYTHING, busy));
+        up.push(backend::stallwait(Before::EVERYTHING, owner));
     }
     let b = if matches!(handover, Handover::Explicit(Selection::A | Selection::Both)) {
-        let (seq, b) = b.handover_a().unwrap();
+        let (seq, b) = b.handover_a();
         up.extend(if let Some(mode) = llk {
             llk_candidate(seq, mode)
         } else {
@@ -476,12 +476,12 @@ fn bisect_one_bank_with_waits(handover: Handover, wait_only: Option<Selection>, 
         });
         b
     } else {
-        let (i, b) = b.unpack_a(regular).unwrap();
+        let (i, b) = b.unpack_a(regular);
         up.push(i);
         b
     };
     let mut b = if matches!(handover, Handover::Explicit(Selection::B | Selection::Both)) {
-        let (seq, b) = b.handover_b().unwrap();
+        let (seq, b) = b.handover_b();
         up.extend(if let Some(mode) = llk {
             llk_candidate(seq, mode)
         } else {
@@ -489,21 +489,21 @@ fn bisect_one_bank_with_waits(handover: Handover, wait_only: Option<Selection>, 
         });
         b
     } else {
-        let (i, b) = b.unpack_b(regular).unwrap();
+        let (i, b) = b.unpack_b(regular);
         up.push(i);
         b
     };
-    up.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    up.push(backend::wait_for_unpacker1(Before::EVERYTHING).unwrap());
+    up.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    up.push(backend::wait_for_unpacker1(Before::EVERYTHING));
     let mut math = tt_kernels::matmul::math_prelude();
-    let (i, next) = b.mova2d(encode::Mova2D::ZERO.move8_rows(1)).unwrap();
+    let (i, next) = b.mova2d(encode::Mova2D::ZERO.move8_rows(1).checked().unwrap());
     math.push(i);
     b = next;
-    let (i, b) = b.movb2d(encode::Movb2D::ZERO.dst_row(8)).unwrap();
+    let (i, b) = b.movb2d(encode::Movb2D::ZERO.dst_row(8).checked().unwrap());
     math.push(i);
-    let (i, _empty) = b.cleardvalid_both().unwrap();
+    let (i, _empty) = b.cleardvalid_both();
     math.push(i);
-    math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+    math.push(backend::wait_for_matrix(Before::EVERYTHING));
     harness::in_device(|dev| {
         let out = harness::run(
             dev,
@@ -512,7 +512,7 @@ fn bisect_one_bank_with_waits(handover: Handover, wait_only: Option<Selection>, 
                 math: &math,
                 pack: &[],
             })
-            .stage(&[(input, &staged)])
+            .stage(&[(input.into(), &staged)])
             .dump_rows(9),
         );
         for row in [0, 8] {
@@ -613,6 +613,7 @@ fn simulator_refuses_explicit_forms_with_surviving_regular_control() {
 fn handover_release_feeds_matmul_pooling_and_changed_input_replay() {
     use tensix_isa::{
         backend::{self, Before},
+        isa::Bits,
         sync::{self, Unit},
     };
     use tt_kernels::{datapath as d, l1::Requirements, matmul};
@@ -671,32 +672,32 @@ fn handover_release_feeds_matmul_pooling_and_changed_input_replay() {
                     nb,
                     out: if pool { 5 } else { 4 },
                 }));
-                p.unpack.push(
-                    backend::stallwait(Before::EVERYTHING.mask(), backend::cond::CONFIG_BUSY)
-                        .unwrap(),
-                );
+                p.unpack.push(backend::wait_for_config(Before::EVERYTHING));
                 p.unpack.push(d::set_adc_x(d::Unpacker::SrcA, 0, na - 1));
                 p.unpack.push(d::set_adc_x(d::Unpacker::SrcB, 0, nb - 1));
-                let unpack = encode::UnpacrRegular::ZERO.multi_context_mode(1);
+                let unpack = encode::UnpacrRegular::ZERO
+                    .multi_context_mode(1)
+                    .checked()
+                    .unwrap();
                 let mut banks = if matches!(handover, Handover::Explicit(_)) {
-                    let (i, banks) = p.banks.unpack_a_partial(unpack).unwrap();
+                    let (i, banks) = p.banks.unpack_a_partial(unpack);
                     p.unpack.push(i);
-                    let (i, banks) = banks.unpack_b_partial(unpack).unwrap();
+                    let (i, banks) = banks.unpack_b_partial(unpack);
                     p.unpack.push(i);
-                    let (seq, banks) = banks.handover_a().unwrap();
+                    let (seq, banks) = banks.handover_a();
                     p.unpack.extend(seq);
-                    let (seq, banks) = banks.handover_b().unwrap();
+                    let (seq, banks) = banks.handover_b();
                     p.unpack.extend(seq);
                     banks
                 } else {
-                    let (i, banks) = p.banks.unpack_a(unpack).unwrap();
+                    let (i, banks) = p.banks.unpack_a(unpack);
                     p.unpack.push(i);
-                    let (i, banks) = banks.unpack_b(unpack).unwrap();
+                    let (i, banks) = banks.unpack_b(unpack);
                     p.unpack.push(i);
                     banks
                 };
                 p.unpack
-                    .push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+                    .push(backend::wait_for_unpacker0(Before::EVERYTHING));
                 p.unpack.extend(sync::post_after(Unit::Unpacker1, ready));
                 p.math.extend(sync::take(ready, Before::EVERYTHING));
                 p.math.extend(matmul::math_prelude());
@@ -705,23 +706,24 @@ fn handover_release_feeds_matmul_pooling_and_changed_input_replay() {
                 // regular FlipSrc supplying the matching control.
                 for _ in 0..4 {
                     let (i, next) = if pool {
-                        banks.gapool(matmul::MATH_AM_PHASE, 0).unwrap()
+                        banks.gapool(matmul::MATH_AM_PHASE, Bits::ZERO)
                     } else {
-                        banks
-                            .mvmul(encode::Mvmul::ZERO.addr_mod(matmul::MATH_AM_PHASE))
-                            .unwrap()
+                        banks.mvmul(
+                            encode::Mvmul::ZERO
+                                .addr_mod(matmul::MATH_AM_PHASE.get())
+                                .checked()
+                                .unwrap(),
+                        )
                     };
                     p.math.push(i);
                     banks = next;
                 }
-                p.math
-                    .push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-                let (i, banks) = banks.release_a().unwrap();
+                p.math.push(backend::wait_for_matrix(Before::EVERYTHING));
+                let (i, banks) = banks.release_a();
                 p.math.push(i);
-                let (i, _) = banks.release_b().unwrap();
+                let (i, _) = banks.release_b();
                 p.math.push(i);
-                p.math
-                    .push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+                p.math.push(backend::wait_for_matrix(Before::EVERYTHING));
                 let image = TileImage::new(d::flat_descriptor(512), L1Format::Fp32).unwrap();
                 let mut stage = vec![0; image.total_bytes()];
                 for (i, bits) in data().into_iter().enumerate() {
@@ -736,7 +738,7 @@ fn handover_release_feeds_matmul_pooling_and_changed_input_replay() {
                         pack: &[],
                     })
                     .concurrent(&p.init)
-                    .stage(&[(p.input, &stage), (at, &a), (at + 2048, &b)])
+                    .stage(&[(p.input, &stage), (at.into(), &a), ((at + 2048).into(), &b)])
                     .dump_rows(8),
                 );
                 for row in 0..if pool { 1 } else { 8 } {
@@ -815,13 +817,22 @@ fn explicit_b_resets_source_row_to_nonzero_base() {
     up.push(d::thread_entry(thread::SRCB_SET_Base, 0));
     let mut math = tt_kernels::matmul::math_prelude();
     let mut banks = Banks::after_reset();
-    let unpack = encode::UnpacrRegular::ZERO.multi_context_mode(1);
-    for round in 0..4 {
+    let unpack = encode::UnpacrRegular::ZERO
+        .multi_context_mode(1)
+        .checked()
+        .unwrap();
+    // Rounds 2 and 3 are the test. 4 and 5 put the base and the source row back to zero in both
+    // banks: the row outlives the program, and setting the base alone does not reload it.
+    for round in 0..6 {
+        let tested = matches!(round, 2 | 3);
         if round != 0 {
             up.extend(sync::take(released, Before::EVERYTHING));
         }
         if round == 2 {
             up.push(d::thread_entry(thread::SRCB_SET_Base, 1));
+        }
+        if round == 4 {
+            up.push(d::thread_entry(thread::SRCB_SET_Base, 0));
         }
         let mut cfg = ConfigWords::new();
         d::unpack_src_config(
@@ -830,7 +841,7 @@ fn explicit_b_resets_source_row_to_nonzero_base() {
             d::flat_descriptor(512),
             input
                 + if round == 3 {
-                    image.total_bytes() as u64
+                    image.total_bytes() as u32
                 } else {
                     0
                 },
@@ -839,43 +850,43 @@ fn explicit_b_resets_source_row_to_nonzero_base() {
         cfg.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
         cfg.set(
             thcon::THCON_SEC1_REG2_Unpack_Src_Reg_Set_Upd,
-            u32::from(round >= 2),
+            u32::from(tested),
         )
         .unwrap();
         up.extend(d::config_program(&cfg));
-        up.push(backend::stallwait(Before::EVERYTHING.mask(), backend::cond::CONFIG_BUSY).unwrap());
+        up.push(backend::wait_for_config(Before::EVERYTHING));
         up.push(d::set_adc_x(d::Unpacker::SrcB, 0, 15));
-        let (i, b) = banks.unpacr_nop_zerosrc_b().unwrap();
+        let (i, b) = banks.unpacr_nop_zerosrc_b();
         up.push(i);
-        let loaded = if round < 2 {
+        let loaded = if !tested {
             // Establish both banks and source-row zero with regular FlipSrc.
-            let (i, b) = b.unpack_b(unpack).unwrap();
+            let (i, b) = b.unpack_b(unpack);
             up.push(i);
             b
         } else {
             // Round 2 advances SrcRow from 0 to 32. Handover must reset
             // it to Base<<4 = 16 before round 3 writes the other bank.
-            let (i, b) = b.unpack_b_partial(unpack).unwrap();
+            let (i, b) = b.unpack_b_partial(unpack);
             up.push(i);
-            let (seq, b) = b.handover_b().unwrap();
+            let (seq, b) = b.handover_b();
             up.extend(seq);
             b
         };
         up.extend(sync::post_after(Unit::Unpacker1, ready));
         math.extend(sync::take(ready, Before::EVERYTHING));
         let mut loaded = loaded;
-        if round >= 2 {
-            let (i, b) = loaded
-                .movb2d(
-                    encode::Movb2D::ZERO
-                        .src_row(if round == 2 { 0 } else { 16 })
-                        .dst_row(round - 2),
-                )
-                .unwrap();
+        if tested {
+            let (i, b) = loaded.movb2d(
+                encode::Movb2D::ZERO
+                    .src_row(if round == 2 { 0 } else { 16 })
+                    .dst_row(round - 2)
+                    .checked()
+                    .unwrap(),
+            );
             math.push(i);
             loaded = b;
         }
-        let (i, b) = loaded.release_b().unwrap();
+        let (i, b) = loaded.release_b();
         math.push(i);
         banks = b;
         math.extend(sync::post_after(Unit::Matrix, released));
@@ -890,7 +901,7 @@ fn explicit_b_resets_source_row_to_nonzero_base() {
                 pack: &[],
             })
             .concurrent(&plan.semaphore_init())
-            .stage(&[(input, &stage)])
+            .stage(&[(input.into(), &stage)])
             .dump_rows(2),
         );
         for row in 0..2 {

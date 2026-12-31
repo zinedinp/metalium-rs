@@ -23,6 +23,7 @@
 //! Every case forks, so a refusal is a recorded result rather than a dead runner.
 
 use tensix_isa::backend;
+use tensix_isa::backend::Gpr;
 use tensix_isa::cfg::generated::alu;
 use tensix_isa::cfg::ConfigField;
 use tensix_isa::isa::Instruction;
@@ -40,7 +41,7 @@ const CORE_THREAD: u32 = harness::CORE_THREAD;
 const DST_FMT_FP32: u32 = 0;
 const BUDGET: u64 = 400_000;
 /// A scratch GPR well clear of anything the firmware touches.
-const SCRATCH_GPR: u32 = 8;
+const SCRATCH_GPR: Gpr = Gpr::R8;
 
 fn tile() -> NocCoord<Noc0> {
     harness::tensix_tile()
@@ -160,7 +161,7 @@ fn read_config_word(
     tile: NocCoord<Noc0>,
     field: ConfigField,
 ) -> u32 {
-    dev.write32(w, tile, tensix::CFGREG_RD_CNTL, field.addr32() as u32)
+    dev.write32(w, tile, tensix::CFGREG_RD_CNTL, u32::from(field.addr32()))
         .unwrap();
     // "a few cycles later" (`BackendConfiguration.md`).
     advance(dev, 64);
@@ -258,7 +259,7 @@ fn search_for_the_cfgreg_debug_registers() {
                     w,
                     tile,
                     cntl,
-                    alu::RISC_DEST_ACCESS_CTRL_SEC1_fmt.addr32() as u32,
+                    u32::from(alu::RISC_DEST_ACCESS_CTRL_SEC1_fmt.addr32()),
                 )
                 .unwrap();
                 dev.tick(64);

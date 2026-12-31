@@ -198,13 +198,10 @@ fn setup(path: Path) -> Vec<Instruction> {
             .unwrap();
     }
     p.extend(config_program(&words));
-    p.push(
-        backend::stallwait(
-            backend::block::UNPACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
-    );
+    p.push(backend::stallwait(
+        backend::Before::UNPACKER | backend::Before::CONFIG,
+        backend::Until::CONFIG_BUSY,
+    ));
     p.extend(clear_unpacker0_adcs());
     p
 }
@@ -224,7 +221,7 @@ fn set_adc(channel: u32, xyzw: u32, value: u32) -> Instruction {
 fn run_words(path: Path, run: RunSpec, slot: u32) -> Vec<Instruction> {
     match path {
         Path::Config => unpack_datums_to_dst(
-            WINDOW_AT + run.z as u64 * TILE_BYTES,
+            WINDOW_AT + u64::from(run.z) * TILE_BYTES,
             run.first,
             run.count,
             slot + run.dst_row,
@@ -239,7 +236,7 @@ fn run_words(path: Path, run: RunSpec, slot: u32) -> Vec<Instruction> {
             }
             p.push(unpack_instruction());
             if path == Path::AdcRetired {
-                p.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+                p.push(backend::wait_for_unpacker0(Before::EVERYTHING));
             }
             p
         }
@@ -255,7 +252,7 @@ fn unpack_program(path: Path, slots: &[(u32, Vec<RunSpec>)]) -> Vec<Instruction>
             p.extend(run_words(path, r, slot * SLOT_ROWS));
         }
     }
-    p.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     p.extend(clear_unpacker0_adcs());
     p
 }
@@ -265,11 +262,11 @@ fn pack_program(n: u32) -> Vec<Instruction> {
     let mut p = vec![state_id()];
     for i in 0..n {
         p.extend(pack_tile_from_dst(
-            OUT + i as u64 * TILE_BYTES,
+            OUT + u64::from(i) * TILE_BYTES,
             i * SLOT_ROWS,
         ));
     }
-    p.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_packer(Before::EVERYTHING));
     p
 }
 
@@ -327,7 +324,8 @@ const SHIFTS: [usize; 8] = [0, 1, 2, 3, 6, 9, 16, 17];
 fn check_path(path: Path) {
     let t = tiles();
     let image = window_image(&t);
-    let cases: Vec<(usize, Source<'_>)> = SHIFTS.iter().map(|&s| (s, &pair as Source)).collect();
+    let cases: Vec<(usize, Source<'_>)> =
+        SHIFTS.iter().map(|&s| (s, &pair as Source<'_>)).collect();
     harness::in_device(|dev| {
         let got = shifted_on(dev, path, &cases, &image);
         for (i, &(s, src)) in cases.iter().enumerate() {
@@ -501,7 +499,7 @@ fn silicon_shift_cost() {
                 }
                 pushed += body.len() * N as usize;
             }
-            unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+            unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
             unpack.extend(clear_unpacker0_adcs());
             let pack = pack_program(taps.len() as u32);
             let bytes = taps.len() * TILE_BYTES as usize;
@@ -536,7 +534,7 @@ fn silicon_shift_cost() {
                 "MEASURE conv_shift {name}: {N} output tiles, {runs_a_tile} runs and {} words a tile \
                  ({pushed} pushed), push {push} cycles, retire +{retire}, {:.1} cycles a tile, {bits}",
                 body.len(),
-                (push + retire) as f64 / N as f64
+                (push + retire) as f64 / f64::from(N)
             );
         }
         // Every variant is timed before a wrong one fails the test.

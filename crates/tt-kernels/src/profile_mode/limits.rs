@@ -271,7 +271,7 @@ impl Timed<'_> {
 impl ProfileReport {
     /// A trace's ops against their best possible time: by label, then the ops that lost the most.
     pub(super) fn limits_table(&self, out: &mut String, t: &TraceSamples) {
-        let ops: Vec<Timed> = t
+        let ops: Vec<Timed<'_>> = t
             .ops
             .iter()
             .zip(t.breakdowns())
@@ -281,7 +281,7 @@ impl ProfileReport {
                     index,
                     op,
                     us: self.us(b?.span),
-                    replays: t.samples[index].len(),
+                    replays: t.by_op[index].times.len(),
                     limits: Limits::of(op, self.ticks_per_us),
                 })
             })
@@ -352,7 +352,7 @@ impl ProfileReport {
                 "- {quiet} ops do arithmetic off the matrix unit, which `math` leaves out."
             );
         }
-        let mut worst: Vec<&Timed> = ops.iter().collect();
+        let mut worst: Vec<&Timed<'_>> = ops.iter().collect();
         worst.sort_by(|a, b| b.lost().total_cmp(&a.lost()));
         let _ = writeln!(
             out,
@@ -428,7 +428,10 @@ impl ProfileReport {
         for (_, i, one, even) in held.into_iter().take(25) {
             let o = &t.ops[i];
             let (channel, bytes, reads) = busiest_channel(&o.bytes);
-            let us = parts[i].map_or("not sampled".into(), |b| format!("{:.1}", self.us(b.span)));
+            let us = parts[i].map_or_else(
+                || "not sampled".into(),
+                |b| format!("{:.1}", self.us(b.span)),
+            );
             let _ = writeln!(
                 out,
                 "| {i} | {} | {} | {us} | {channel} | {bytes:.0} | {reads:.0} | {} | {:.0} | {} \
@@ -519,7 +522,7 @@ impl ProfileReport {
              times over |\n|--:|---|---|--:|--:|--:|--:|--:|--:|"
         );
         let times = |moved, distinct| {
-            times_over(moved, distinct).map_or("-".to_string(), |t| format!("{t:.1}"))
+            times_over(moved, distinct).map_or_else(|| "-".to_string(), |t| format!("{t:.1}"))
         };
         for (i, o) in ops.into_iter().take(25) {
             let [read, write] = o.bytes.placed();
@@ -623,12 +626,20 @@ mod tests {
     use super::super::entries::Core;
     use super::super::*;
     use super::*;
-    use tensix_isa::dm::op;
+    use tensix_isa::dm::words;
 
     const TICKS: f64 = 1350.0;
 
     fn read(len: u32) -> [u32; 8] {
-        [op::READ, 0, 0, 0, 0x2_0000, len, 0, 0]
+        words::Move {
+            op: words::MoveOp::Read,
+            channel: 0,
+            port: 0,
+            offset: 0,
+            l1: 0x2_0000,
+            len,
+        }
+        .encode()
     }
 
     /// An op whose every unit runs `entries`, the GDDR reads going round the channels.
@@ -638,9 +649,11 @@ mod tests {
             .map(|u| {
                 let mut unit = OpBytes::default();
                 for (i, mut e) in entries.iter().copied().enumerate() {
-                    if e[0] == op::READ {
-                        e[1] = ((i + u as usize) % CHANNELS) as u32;
-                    }
+                    words::Move::edit(&mut e, |m| {
+                        if m.op == words::MoveOp::Read {
+                            m.channel = ((i + u as usize) % CHANNELS) as u32;
+                        }
+                    });
                     unit.count_on(&[e], Some((1, 2)), Core::B, None);
                 }
                 bytes.add(&unit);
@@ -724,7 +737,16 @@ mod tests {
     /// A tile's reads of its own L1 and of another's: only the second is the NoC's.
     #[test]
     fn reads_of_other_tiles_are_told_from_its_own() {
-        let l1 = |x, y| [op::READ_L1, x, y, 0x2_0000, 0x3_0000, 256, 0, 0];
+        let l1 = |x, y| {
+            words::L1Read {
+                x,
+                y,
+                from: 0x2_0000,
+                to: 0x3_0000,
+                len: 256,
+            }
+            .encode()
+        };
         let entries = [l1(1, 2), l1(3, 2), l1(3, 2)];
         let o = op_of(&entries, 1);
         assert_eq!((o.bytes.l1_reads, o.bytes.reads), (3, 0));
@@ -776,10 +798,14 @@ mod tests {
     #[test]
     fn ops_are_ranked_by_the_time_they_lost() {
         let time = |us| {
-            vec![OpTime {
+            let time = OpTime {
                 span: us,
                 ..OpTime::default()
-            }]
+            };
+            OpSamples {
+                times: vec![time],
+                ..OpSamples::default()
+            }
         };
         // At one tick a microsecond a unit's read costs 100 us: 80 reads take 8,000, 64 6,400.
         let t = TraceSamples {
@@ -793,7 +819,7 @@ mod tests {
                     ..op_of(&vec![read(64); 64], 120)
                 },
             ],
-            samples: vec![time(8010), time(6500)],
+            by_op: vec![time(8010), time(6500)],
             ..TraceSamples::default()
         };
         let report = ProfileReport {
@@ -818,7 +844,17 @@ mod tests {
     /// another channel's same offset another byte.
     #[test]
     fn a_tensor_every_unit_reads_is_counted_once() {
-        let at = |channel, offset| [op::READ, channel, 0, offset, 0x2_0000, 4096, 0, 0];
+        let at = |channel, offset| {
+            words::Move {
+                op: words::MoveOp::Read,
+                channel,
+                port: 0,
+                offset,
+                l1: 0x2_0000,
+                len: 4096,
+            }
+            .encode()
+        };
         let tensor = [at(0, 0), at(0, 4096), at(1, 0)];
         let mut touched = Touched::default();
         let mut bytes = OpBytes::default();
@@ -826,7 +862,15 @@ mod tests {
             bytes.count_on(&tensor, None, Core::B, Some(&mut touched));
         }
         bytes.count_on(
-            &[[op::WRITE, 0, 0, 0, 0x2_0000, 64, 0, 0]],
+            &[words::Move {
+                op: words::MoveOp::Write,
+                channel: 0,
+                port: 0,
+                offset: 0,
+                l1: 0x2_0000,
+                len: 64,
+            }
+            .encode()],
             None,
             Core::Nc,
             Some(&mut touched),
@@ -857,7 +901,15 @@ mod tests {
             for (c, &n) in channels.iter().enumerate() {
                 for _ in 0..n {
                     unit.count_on(
-                        &[[op::READ, c as u32, 0, 0, 0x2_0000, bytes, 0, 0]],
+                        &[words::Move {
+                            op: words::MoveOp::Read,
+                            channel: c as u32,
+                            port: 0,
+                            offset: 0,
+                            l1: 0x2_0000,
+                            len: bytes,
+                        }
+                        .encode()],
                         None,
                         Core::B,
                         None,
@@ -880,10 +932,13 @@ mod tests {
         let mut t = TraceSamples::default();
         let mut push = |o: OpInfo, us: f64| {
             t.ops.push(o);
-            t.samples.push(vec![OpTime {
-                span: (us * 1350.0) as u64,
-                ..OpTime::default()
-            }]);
+            t.by_op.push(OpSamples {
+                times: vec![OpTime {
+                    span: (us * 1350.0) as u64,
+                    ..OpTime::default()
+                }],
+                ..OpSamples::default()
+            });
         };
         push(op_of("large", [7_000; CHANNELS], 2112), 400.0);
         push(op_of("small", [20_000; CHANNELS], 64), 400.0);
@@ -926,12 +981,30 @@ mod tests {
     /// **Control:** the data alone has no address read twice and nothing read back.
     #[test]
     fn one_row_of_zeros_read_for_every_padded_row_is_named() {
-        let read = |channel, at| [op::READ, channel, 0, at, 0x2_0000, 64, 0, 0];
+        let read = |channel, at| {
+            words::Move {
+                op: words::MoveOp::Read,
+                channel,
+                port: 0,
+                offset: at,
+                l1: 0x2_0000,
+                len: 64,
+            }
+            .encode()
+        };
         let data: Vec<[u32; 8]> = (0..16_384)
             .map(|i| read(i % 8, 0x10_0000 + i * 64))
             .collect();
         let zeros = (0..114_688).map(|i| read(0, 64 * (i % 2)));
-        let written = [op::WRITE, 1, 0, 0x10_0000 + 64, 0x2_0000, 128, 0, 0];
+        let written = words::Move {
+            op: words::MoveOp::Write,
+            channel: 1,
+            port: 0,
+            offset: 0x10_0000 + 64,
+            l1: 0x2_0000,
+            len: 128,
+        }
+        .encode();
         let reuse = |entries: &[[u32; 8]]| {
             let (mut b, mut t) = (OpBytes::default(), Touched::default());
             b.count_on(entries, None, Core::B, Some(&mut t));
@@ -994,9 +1067,13 @@ mod tests {
             b.count_on(rec, None, Core::B, Some(&mut t));
             (b, t)
         };
-        let bytes = |moves: &[[u32; 8]]| moves.iter().map(|e| u64::from(e[5])).sum::<u64>();
+        let bytes = |moves: &[[u32; 8]]| -> u64 {
+            let moves = moves.iter().filter_map(words::Move::of);
+            moves.map(|m| u64::from(m.len)).sum()
+        };
         let places = |moves: &[[u32; 8]]| {
-            let mut p: Vec<_> = moves.iter().map(|e| (e[1], e[3])).collect();
+            let moves = moves.iter().filter_map(words::Move::of);
+            let mut p: Vec<_> = moves.map(|m| (m.channel, m.offset)).collect();
             p.sort_unstable();
             p.dedup();
             p
@@ -1006,7 +1083,16 @@ mod tests {
         let zeros = [0; 32];
 
         let select = [
-            [record::SELECT_ROWS, IDX, 32, 256, 0, 2, 0x2_0000, 0],
+            record::SelectRows {
+                idx_at: IDX,
+                count: 32,
+                bound: 256,
+                j0: 0,
+                cols: 2,
+                stage_at: 0x2_0000,
+                word: record::SelectRowsWord::default(),
+            }
+            .encode(),
             x0,
             x1,
         ];
@@ -1019,7 +1105,16 @@ mod tests {
         assert!(places(&moved).len() > 8 * places(&mover(&select, &zeros, false)).len());
 
         let scatter = [
-            [record::SCATTER_ROWS, IDX, 32, 256, 0, 2, 0x2_0000, 0],
+            record::ScatterRows {
+                idx_at: IDX,
+                count: 32,
+                bound: 256,
+                j0: 0,
+                cols: 2,
+                stage_at: 0x2_0000,
+                word: record::ScatterRowsWord::default(),
+            }
+            .encode(),
             x0,
             x1,
         ];
@@ -1036,21 +1131,30 @@ mod tests {
 
         let kt = 2;
         let gather = [
-            [
-                record::GATHER_INDEXED,
-                kt << 8,
-                0x2_0000,
-                0x6_0000,
-                0,
-                1,
-                0,
-                2,
-            ],
+            record::Gather {
+                op: record::GatherOp::Indexed,
+                word: record::GatherWord::new(kt),
+                a_at: 0x2_0000,
+                b_at: 0x6_0000,
+                i0: 0,
+                rows: 1,
+                j0: 0,
+                cols: 2,
+            }
+            .encode(),
             x0,
             x1,
             x0,
             x1,
-            [IDX, 7, kt, 4, record::GATHER_INDEXED_ROWS, 0, 0, 0],
+            record::IndexedBy {
+                idx_at: IDX,
+                r: 7,
+                block: kt,
+                bound: 4,
+                mode: record::GATHER_INDEXED_ROWS,
+                skip: 0,
+            }
+            .encode(),
         ];
         let (b, t) = count(&gather);
         let moved = mover(

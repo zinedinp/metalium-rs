@@ -151,7 +151,7 @@ impl<T: Transport> Session<T> {
     /// rounding of them. The caller chooses that by asking for such a row.
     pub fn rms(&mut self, a: &DramTensor, eps: f32) -> Result<DramTensor, TensorError> {
         let kt = a.cols / 32;
-        if self.packed_rms
+        if self.settings.packed_rms
             && a.rows == 1
             && a.cols % 32 == 0
             && kt >= PACKED_A_K_TILES
@@ -251,7 +251,7 @@ impl<T: Transport> Session<T> {
     /// [`Session::sum_norm_add`]'s ops: its two results, their padding not yet said.
     fn sum_norm_add_on(
         &mut self,
-        stream: &crate::sandwich::Stream,
+        stream: &crate::sandwich::Stream<'_>,
     ) -> Result<(DramTensor, Option<DramTensor>), TensorError> {
         use crate::sandwich;
         let &sandwich::Stream {
