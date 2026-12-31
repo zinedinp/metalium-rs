@@ -41,6 +41,8 @@ memmap2.workspace = true
 libc.workspace = true
 safetensors.workspace = true
 rayon.workspace = true
+# The block-float formats a weight is rounded for (`quant::grid`).
+tensix-layout.workspace = true
 # A quantized checkpoint's formats (`quant::QuantManifest`).
 # The transcripts `glimmer-acceptance` reads.
 serde = { workspace = true, features = ["std"] }

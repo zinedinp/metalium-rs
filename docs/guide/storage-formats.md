@@ -137,7 +137,9 @@ let check = quant::apply(model_on_flex, &plan, &quant::Emulated);    // Emulated
   `f32_kv_cache`, `untied_head`.
 - A checkpoint made by [`tt-quant`](../../crates/tt-quant/README.md) names each matrix's format itself:
   `for_inference_as(numerics, options, &QuantManifest::read(dir)?.plan())`. Its values already lie on those formats' grids,
-  so packing them loses nothing. Packing any other weight to BFP4 or BFP2 **truncates** its magnitudes to 3 bits or 1.
+  so packing them loses nothing. Packing any other weight to BFP4 or BFP2 **truncates** its magnitudes to 3 bits or 1,
+  which makes every weight smaller. `quant::Nearest` puts a matrix on the format's grid first (`quant::grid`: to nearest,
+  under the exponent of least squared error); Qwen3.5 loads its weights so, `quant::Native` leaves the rounding to the packer.
   BFP4 is a choice for each matrix, not for a model: on SmolLM2-1.7B a quarter of them pass the contract's floors and all
   of them do not. Its attention inputs (`q`, `k`, `v`) are the most sensitive, `o` and the MLP's `down` the least. BFP2 cost it
   about 20 times what BFP4 does and has not been usable.

@@ -167,7 +167,7 @@ impl<B: burn_tt::storage::StorageBackend> Qwen35<B> {
         let mut model = crate::quant::apply(
             self,
             &crate::quant::Plan::for_numerics(numerics, options),
-            &crate::quant::Native,
+            &crate::quant::Nearest,
         );
         model.numerics = Some(numerics);
         model.stream = Some(stream);

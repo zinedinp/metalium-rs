@@ -25,10 +25,11 @@ pub mod files;
 pub mod glimmer;
 pub mod goal;
 pub mod gptq;
-pub mod grid;
 pub mod linalg;
 pub mod moments;
 pub mod refine;
 pub mod solve;
 pub mod stages;
 pub mod tune;
+
+pub use tt_models::quant::grid;

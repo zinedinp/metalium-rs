@@ -8,12 +8,15 @@
 //! of each matrix by a substring of its parameter path (`layers.3.mlp.down_proj.weight`), and
 //! [`apply`] rewrites a model's matrices accordingly.
 //!
-//! Two quantisers apply a plan. [`Native`] is for burn-tt: BFP becomes resident BFP storage and the
-//! half types become logical casts. [`Emulated`] is the reference for any backend, burn-flex in
+//! Three quantisers apply a plan. [`Native`] is for burn-tt: BFP becomes resident BFP storage and the
+//! half types become logical casts. [`Nearest`] is the same for a checkpoint's weights, which it first
+//! rounds to the values BFP4 and BFP2 can hold. [`Emulated`] is the reference for any backend, burn-flex in
 //! particular: BFP is rounded on the host by [`bfp_round_trip`] (an independent model of the packer
 //! and the unpacker) and the result kept as ordinary F32, which is what the device computes with
-//! after decoding. Both run the same model code, so a comparison between them measures the device's
+//! after decoding. All run the same model code, so a comparison between them measures the device's
 //! arithmetic on identical quantised values.
+
+pub mod grid;
 
 use burn::module::{Module, ModuleMapper, Param};
 use burn::tensor::backend::Backend;
@@ -401,6 +404,31 @@ impl<B: StorageBackend> Quantizer<B> for Native {
         } else {
             t
         }
+    }
+}
+
+/// [`Native`] for a checkpoint's weights: a matrix for BFP4 or BFP2 is first put on the format's grid
+/// ([`grid::nearest_matrix`], on the host), so packing it is exact. The packer alone cuts the low bits
+/// off, which makes every weight smaller: with a 27B's `gate` and `up` so, its predictions were several
+/// times further from the F32 model's (`docs/guide/storage-formats.md`).
+pub struct Nearest;
+
+impl<B: StorageBackend> Quantizer<B> for Nearest {
+    fn matrix(&self, format: Format, t: Tensor<B, 2>) -> Tensor<B, 2> {
+        let bfp = match format {
+            Format::Bfp4 => tensix_layout::bfp::BfpFormat::Bfp4,
+            Format::Bfp2 => tensix_layout::bfp::BfpFormat::Bfp2,
+            _ => return Native.matrix(format, t),
+        };
+        let (device, dims) = (t.device(), t.dims());
+        let values = t.into_data().convert::<f32>().to_vec::<f32>();
+        let on_grid = grid::nearest_matrix(&values.expect("F32 values"), dims[1], bfp);
+        let t = Tensor::from_data(TensorData::new(on_grid, dims), (&device, DType::F32));
+        Native.matrix(format, t)
+    }
+
+    fn activation<const D: usize>(&self, format: Format, t: Tensor<B, D>) -> Tensor<B, D> {
+        Native.activation(format, t)
     }
 }
 

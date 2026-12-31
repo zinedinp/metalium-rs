@@ -92,7 +92,7 @@ pub fn nearest_matrix(values: &[f32], cols: usize, format: BfpFormat) -> Vec<f32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tt_models::quant::{bfp_round_trip, Format};
+    use crate::quant::{bfp_round_trip, Format};
 
     pub const FORMATS: [(BfpFormat, Format); 3] = [
         (BfpFormat::Bfp8, Format::Bfp8),

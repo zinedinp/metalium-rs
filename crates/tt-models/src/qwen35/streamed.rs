@@ -86,7 +86,7 @@ impl<B: burn_tt::storage::StorageBackend> Qwen35<B> {
         )?;
         let mut model = model.map(&mut ToF32);
         model.norm.shift();
-        let mut model = crate::quant::apply(model, plan, &crate::quant::Native);
+        let mut model = crate::quant::apply(model, plan, &crate::quant::Nearest);
         let mut applied = top.applied;
 
         // Then each layer as a module of its own: its prefix is cut so its tensors reach the
@@ -149,7 +149,7 @@ impl<B: burn_tt::storage::StorageBackend> Qwen35<B> {
                 layer.prepare(&cfg);
                 // The plan sees the whole model's names (`layers.{i}.…`), as in `for_inference`.
                 let at = format!("layers.{i}");
-                let layer = crate::quant::apply_at(layer, &at, plan, &crate::quant::Native);
+                let layer = crate::quant::apply_at(layer, &at, plan, &crate::quant::Nearest);
                 model.layers.push(layer);
                 // The time since the last layer was done: with the overlap, what a layer costs.
                 crate::progress::report(crate::progress::Progress::Layer {
@@ -230,7 +230,7 @@ impl Qwen35<burn_tt::Tt> {
         let identity = crate::weight_cache::Identity {
             model: crate::weight_cache::model_identity(paths).map_err(LoadError::Store)?,
             plan: plan.cache_key(),
-            layout: architecture(config, options),
+            layout: architecture(config, options, plan),
         };
         use crate::progress::{report, CacheStage, Progress};
         let started = std::time::Instant::now();
@@ -517,10 +517,20 @@ impl ModuleMapper<burn_tt::Tt> for Fill {
 }
 
 /// The architecture a cache's tiles are of.
-fn architecture(config: &Qwen35Config, options: crate::quant::WeightOptions) -> String {
+fn architecture(
+    config: &Qwen35Config,
+    options: crate::quant::WeightOptions,
+    plan: &crate::quant::Plan,
+) -> String {
+    use crate::quant::Format;
+    let mut formats = plan.rules().iter().map(|(_, format)| *format);
+    let narrow = formats.any(|f| matches!(f, Format::Bfp4 | Format::Bfp2));
     format!(
-        "{config:?} host={} mlp4={}",
-        options.host_embedding, options.mlp_bfp4
+        "{config:?} host={} mlp4={}{}",
+        options.host_embedding,
+        options.mlp_bfp4,
+        // How a weight for BFP4 or BFP2 is rounded ([`crate::quant::Nearest`]).
+        if narrow { " nearest" } else { "" }
     )
 }
 
