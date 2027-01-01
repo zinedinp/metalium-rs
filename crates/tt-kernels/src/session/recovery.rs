@@ -42,13 +42,19 @@ pub fn reset_tile<T: Transport>(
         return Ok(());
     }
     let w = dev.alloc_window(WindowKind::TwoMib)?;
+    // The pulse passes a block by while its clock is stopped: each runs until the pulse is over.
+    let gaters = dev.read32(&w, tile, tensix::CLOCK_GATERS)?;
+    dev.write32(&w, tile, tensix::CLOCK_GATERS, 0)?;
     dev.write32(
         &w,
         tile,
         tensix::SOFT_RESET_0,
         ALL_BABIES_HELD | tensix::BACKEND_PULSE_MASK,
     )?;
-    dev.write32(&w, tile, tensix::SOFT_RESET_0, ALL_BABIES_HELD)
+    // Read back between the two stores, as `SoftReset.md` asks: held for more than a few cycles.
+    dev.read32(&w, tile, tensix::SOFT_RESET_0)?;
+    dev.write32(&w, tile, tensix::SOFT_RESET_0, ALL_BABIES_HELD)?;
+    dev.write32(&w, tile, tensix::CLOCK_GATERS, gaters)
 }
 
 /// Zero `Config` and all three threads' per-thread state on `tile`
