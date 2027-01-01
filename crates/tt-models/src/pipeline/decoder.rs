@@ -81,19 +81,22 @@ pub trait StagedDecoder<B: Backend>: FixedShapeDecoder<B> {
         unreachable!("{} has no pass of guesses", std::any::type_name::<Self>())
     }
 
-    /// [`Self::guesses`] tokens (`[1, 1]` each) after `chosen[last]`, and the new state. `chosen`
-    /// (`[1, held_rows]`) are the tokens after each row of the last pass (a round's rows; a chunk's
-    /// last token or a step's first), whose first row was at position `start`; those past `last` are
-    /// anything.
-    fn guess(
-        &self,
-        chosen: Tensor<B, 2, Int>,
-        start: Tensor<B, 1, Int>,
-        last: Tensor<B, 1, Int>,
-        len: usize,
-        cache: &Self::Cache,
-    ) -> (Vec<Tensor<B, 2, Int>>, Vec<Tensor<B, 4>>) {
-        let _ = (chosen, start, last, len, cache);
+    /// How many of its [`Self::guesses`] one [`Self::guess`] makes: all of them, or a decoder that makes
+    /// fewer is asked again, each time for the tokens after the last it made, from what it left.
+    fn guesses_at_once(&self) -> usize {
+        self.guesses()
+    }
+
+    /// Whether the guesses are made from the host's rows of the tokens after each
+    /// ([`FixedShapeDecoder::host_rows`]): [`Self::guess`] then takes them, and [`Self::chunk_before`] has
+    /// one row more than its tokens, of the token after the last.
+    fn guesses_from_rows(&self) -> bool {
+        false
+    }
+
+    /// [`Self::guesses_at_once`] tokens (`[1, 1]` each) after `chosen`'s last, and the new state.
+    fn guess(&self, chosen: Chosen<B>, len: usize, cache: &Self::Cache) -> Guessed<B> {
+        let _ = (chosen, len, cache);
         unreachable!("{} guesses nothing", std::any::type_name::<Self>())
     }
 }
@@ -115,11 +118,22 @@ pub struct Fed<B: Backend> {
 /// What a pass leaves on one shard: the logits or the streams, and the shard's new state.
 pub type Left<B> = (Tensor<B, 2>, Vec<Tensor<B, 4>>);
 
-/// What [`ShardedDecoder::guess_on`] takes on one shard: [`StagedDecoder::guess`]'s `chosen`, and its
-/// `start` and `last`.
-pub type Chosen<B> = (Tensor<B, 2, Int>, [Tensor<B, 1, Int>; 2]);
+/// What [`StagedDecoder::guess`] is made from, on one shard.
+#[derive(Clone, Debug)]
+pub struct Chosen<B: Backend> {
+    /// `[1, held_rows]`: the tokens after each row of the last pass (a round's rows; a chunk's last token
+    /// or a step's first), or after those of the guesser itself; past `last` they are anything.
+    pub tokens: Tensor<B, 2, Int>,
+    /// The first row's position, `[1]`.
+    pub start: Tensor<B, 1, Int>,
+    /// `[1]`: the row after whose token the guesses come.
+    pub last: Tensor<B, 1, Int>,
+    /// The host's rows of `tokens`, `[1, held_rows, width]`, where the guesser takes them
+    /// ([`StagedDecoder::guesses_from_rows`]).
+    pub rows: Option<Tensor<B, 3>>,
+}
 
-/// What [`ShardedDecoder::guess_on`] leaves on one shard: the guesses, and the shard's new state.
+/// What [`StagedDecoder::guess`] leaves on one shard: the guesses, and the shard's new state.
 pub type Guessed<B> = (Vec<Tensor<B, 2, Int>>, Vec<Tensor<B, 4>>);
 
 /// A stage in shards that run in lockstep, a card each: [`StagedDecoder`]'s passes, with what they take
@@ -191,6 +205,12 @@ pub trait ShardedDecoder<B: Backend>: Sync {
     }
     fn guesses(&self) -> usize {
         0
+    }
+    fn guesses_at_once(&self) -> usize {
+        self.guesses()
+    }
+    fn guesses_from_rows(&self) -> bool {
+        false
     }
     /// [`StagedDecoder::round_from`].
     fn round_on(&self, fed: Vec<Fed<B>>, len: usize, caches: &[Self::Cache]) -> Vec<Left<B>> {
@@ -285,6 +305,12 @@ impl<B: Backend, M: StagedDecoder<B>> ShardedDecoder<B> for M {
     fn guesses(&self) -> usize {
         StagedDecoder::guesses(self)
     }
+    fn guesses_at_once(&self) -> usize {
+        StagedDecoder::guesses_at_once(self)
+    }
+    fn guesses_from_rows(&self) -> bool {
+        StagedDecoder::guesses_from_rows(self)
+    }
     fn round_on(&self, fed: Vec<Fed<B>>, len: usize, caches: &[Self::Cache]) -> Vec<Left<B>> {
         let fed = only(fed);
         vec![self.round_from(fed.enter, fed.start, fed.last, fed.rows, len, &caches[0])]
@@ -302,7 +328,6 @@ impl<B: Backend, M: StagedDecoder<B>> ShardedDecoder<B> for M {
         len: usize,
         caches: &[Self::Cache],
     ) -> Vec<Guessed<B>> {
-        let (chosen, [start, last]) = only(chosen);
-        vec![self.guess(chosen, start, last, len, &caches[0])]
+        vec![self.guess(only(chosen), len, &caches[0])]
     }
 }

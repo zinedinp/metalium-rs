@@ -40,6 +40,10 @@ pub const MEASURE_WARMUPS: usize = 2;
 /// adds to one.
 pub const MEASURE_RUNS: usize = 5;
 
+/// A candidate that surely takes more than this many times the fastest's time is not timed further:
+/// it is no near tie ([`MEASURE_TIE`]), and its longer trace is two thirds of what it costs.
+pub const MEASURE_SLOWER: f64 = 1.25;
+
 /// How a measurement's line says a shortlist answered it ([`crate::shortlist`]).
 const SHORT_BY: &str = "from an earlier build's fastest, ";
 
@@ -52,6 +56,12 @@ pub(super) fn product_time(once: f64, twice: f64, copies: usize) -> Option<(f64,
     let d = twice - once;
     let believed = once - d <= REPLAY_MOST_US + 0.1 * once;
     (d.is_finite() && d > once * 1e-3).then(|| (d / copies.max(1) as f64, believed))
+}
+
+/// The least a product takes of which a trace of `copies` ran for `once`, us: [`product_time`] of any
+/// longer trace it believes is no less.
+pub(super) fn least_time(once: f64, copies: usize) -> f64 {
+    (0.9 * once - REPLAY_MOST_US).max(0.0) / copies.max(1) as f64
 }
 
 /// [`product_time`] of the first pair of traces that resolves and is believed, of three: `pair` takes
@@ -94,6 +104,8 @@ pub(super) enum Untimed {
     /// It did not capture (its programs or buffers do not fit, say), or its time did not resolve: a
     /// measurement skips it.
     Skipped(String),
+    /// Its products take longer than was asked for ([`least_time`]): about this long, us.
+    Slower(f64),
     /// The card or the session failed: the measurement stops.
     Failed(TensorError),
 }
@@ -217,24 +229,25 @@ impl<T: Transport> Session<T> {
         reuse: tensor::Reuse,
         copies: usize,
     ) -> Result<f64, TensorError> {
-        self.time_candidate(product, budget, block, reuse, copies)
-            .map_err(|e| match e {
-                Untimed::Skipped(cause) => {
-                    TensorError::Shape(format!("a measured candidate did not capture: {cause}"))
-                }
-                Untimed::Failed(e) => e,
-            })
+        match self.time_candidate(product, budget, block, reuse, (copies, f64::INFINITY)) {
+            Ok(us) | Err(Untimed::Slower(us)) => Ok(us),
+            Err(Untimed::Skipped(cause)) => Err(TensorError::Shape(format!(
+                "a measured candidate did not capture: {cause}"
+            ))),
+            Err(Untimed::Failed(e)) => Err(e),
+        }
     }
 
     /// [`Session::time_product`], with a candidate that does not capture told apart from a failure
-    /// of the card or the session ([`Untimed`]).
+    /// of the card or the session ([`Untimed`]), and one that takes more than `most` us from both, by
+    /// its shorter trace alone.
     fn time_candidate(
         &mut self,
         product: Product<'_>,
         budget: u64,
         block: tensor::BlockStream,
         reuse: tensor::Reuse,
-        copies: usize,
+        (copies, most): (usize, f64),
     ) -> Result<f64, Untimed> {
         let kept = (self.settings.block_stream, self.settings.reuse);
         self.settings.block_stream = block;
@@ -244,6 +257,9 @@ impl<T: Transport> Session<T> {
         let r = set.and_then(|()| {
             let mut pair = || {
                 let once = self.replay_time(product, budget, copies)?;
+                if !unused && least_time(once, copies) > most {
+                    return Err(Untimed::Slower(once / copies as f64));
+                }
                 Ok((once, self.replay_time(product, budget, 2 * copies)?))
             };
             match unused {
@@ -371,6 +387,7 @@ impl<T: Transport> Session<T> {
                 Err(Untimed::Skipped(cause)) => {
                     return Err(TensorError::Shape(format!("unshared: {cause}")));
                 }
+                Err(Untimed::Slower(us)) => copies_for(us),
                 Err(Untimed::Failed(e)) => return Err(e),
             };
             let time = |s: &mut Self, candidates: &[Option<tensor::ThinChoice>]| {
@@ -413,7 +430,8 @@ impl<T: Transport> Session<T> {
     }
 
     /// Each candidate's median of [`MEASURE_ROUNDS`] interleaved rounds, traces of `copies` products
-    /// each; one that does not capture is left out. A tile reset since the session counted
+    /// each, of the first round alone for one that is [`MEASURE_SLOWER`]; one that does not capture is
+    /// left out. A tile reset since the session counted
     /// `recoveries` ends the measurement.
     fn thin_medians(
         &mut self,
@@ -427,10 +445,16 @@ impl<T: Transport> Session<T> {
         let mut times: Vec<(Option<tensor::ThinChoice>, Vec<f64>)> =
             candidates.iter().map(|&c| (c, Vec::new())).collect();
         for _ in 0..MEASURE_ROUNDS {
+            let firsts = times.iter().filter_map(|(_, us)| us.first());
+            let most = MEASURE_SLOWER * firsts.copied().fold(f64::INFINITY, f64::min);
             for (c, us) in &mut times {
+                if us.first().is_some_and(|&us| us > most) {
+                    continue;
+                }
                 let (block, reuse) = thin_mode(*c);
-                let t = match self.time_candidate(product, budget, block, reuse, copies) {
-                    Ok(t) => Ok(t),
+                let of = (copies, f64::INFINITY);
+                let t = match self.time_candidate(product, budget, block, reuse, of) {
+                    Ok(t) | Err(Untimed::Slower(t)) => Ok(t),
                     Err(Untimed::Skipped(cause)) => Err(cause),
                     Err(Untimed::Failed(e)) => return Err(e),
                 };
@@ -552,6 +576,7 @@ impl<T: Transport> Session<T> {
                 .find(|t| t.choice == first)
                 .map_or(f64::NAN, |t| t.us);
             if !short && (s.settings.block_scores.is_none() || s.is_simulated()) {
+                search.finish_shortlist(s)?;
                 tensor::note_shortlist(&q, &candidates, &search.scores());
             }
             tensor::note_trials(
@@ -656,6 +681,8 @@ struct TimedBlock {
     /// What is compared, least first: `us`, or a gate's score of it ([`BlockScores`]).
     score: f64,
     us: f64,
+    /// `us` is its time, not only about it ([`Untimed::Slower`]).
+    exact: bool,
 }
 
 /// The search for a product's block ([`Session::measure_product`]): what it asks, and what it has
@@ -690,6 +717,9 @@ impl BlockSearch<'_> {
         timed: Result<f64, Untimed>,
     ) -> Result<f64, Untimed> {
         let e = match timed {
+            Err(Untimed::Slower(us)) if s.counters.recoveries != recoveries => {
+                TensorError::Shape(format!("a tile was reset ({us} us)"))
+            }
             Err(Untimed::Skipped(cause)) if s.counters.recoveries != recoveries => {
                 TensorError::Shape(format!("a tile was reset: {cause}"))
             }
@@ -721,28 +751,71 @@ impl BlockSearch<'_> {
         s.settings.block_stream = kept.0;
         s.set_operand_reuse(kept.1)?;
         match self.settled(s, first, recoveries, single) {
-            Ok(us) => self.copies = copies_for(us),
+            Ok(us) | Err(Untimed::Slower(us)) => self.copies = copies_for(us),
             Err(Untimed::Skipped(_)) => {}
             Err(Untimed::Failed(e)) => return Err(e),
         }
         Ok(())
     }
 
-    /// `c`, timed once.
+    /// `c`, timed once, or only found to take more than `most` us.
     fn once<T: Transport>(
         &self,
         s: &mut Session<T>,
         c: tensor::BlockChoice,
+        most: f64,
     ) -> Result<TimedBlock, Untimed> {
         let fixed = tensor::BlockStream::Fixed(c.block);
         let recoveries = s.counters.recoveries;
-        let us = s.time_candidate(self.product, self.budget, fixed, c.reuse, self.copies);
-        let us = self.settled(s, c, recoveries, us)?;
+        let of = (self.copies, most);
+        let us = s.time_candidate(self.product, self.budget, fixed, c.reuse, of);
+        let (us, exact) = match self.settled(s, c, recoveries, us) {
+            Err(Untimed::Slower(us)) => (us, false),
+            timed => (timed?, true),
+        };
         let score = (s.settings.block_scores).map_or(us, |f| f(c.block, c.reuse, us));
         Ok(TimedBlock {
             choice: c,
             score,
             us,
+            exact,
+        })
+    }
+
+    /// The time past which a candidate's own does not matter; none under a gate's scores.
+    fn most_us<T: Transport>(&self, s: &Session<T>) -> f64 {
+        let times = self.timed.iter().filter(|t| t.exact).map(|t| t.us);
+        match s.settings.block_scores {
+            None => MEASURE_SLOWER * times.fold(f64::INFINITY, f64::min),
+            Some(_) => f64::INFINITY,
+        }
+    }
+
+    /// Time exactly what the shortlist keeps, which the next build's times are held to.
+    fn finish_shortlist<T: Transport>(&mut self, s: &mut Session<T>) -> Result<(), TensorError> {
+        loop {
+            let kept = tensor::shortlist_of(&self.scores());
+            let about = |t: &TimedBlock| !t.exact && kept.iter().any(|k| k.0 == t.choice);
+            let Some(i) = self.timed.iter().position(about) else {
+                return Ok(());
+            };
+            let c = self.timed[i].choice;
+            self.timed[i] = self.again(s, c)?;
+        }
+    }
+
+    /// `c` once more: it captured before, and not again would be the session's fault.
+    fn again<T: Transport>(
+        &self,
+        s: &mut Session<T>,
+        c: tensor::BlockChoice,
+    ) -> Result<TimedBlock, TensorError> {
+        self.once(s, c, f64::INFINITY).map_err(|e| match e {
+            Untimed::Skipped(cause) => {
+                TensorError::Shape(format!("{:?} captured, then did not: {cause}", c.block))
+            }
+            Untimed::Slower(us) => unreachable!("{us} us is more than any"),
+            Untimed::Failed(e) => e,
         })
     }
 
@@ -758,9 +831,10 @@ impl BlockSearch<'_> {
         {
             return Ok(());
         }
-        match self.once(s, c) {
+        match self.once(s, c, self.most_us(s)) {
             Ok(t) => self.timed.push(t),
             Err(Untimed::Skipped(cause)) => self.refused.push((c, cause)),
+            Err(Untimed::Slower(us)) => unreachable!("{us} us, which `once` took"),
             Err(Untimed::Failed(e)) => return Err(e),
         }
         Ok(())
@@ -817,14 +891,7 @@ impl BlockSearch<'_> {
         if finalists.len() > 1 {
             for _ in 1..MEASURE_ROUNDS {
                 for (c, scored, us) in &mut finalists {
-                    // It captured once; not again would be the session's fault.
-                    let again = self.once(s, *c).map_err(|e| match e {
-                        Untimed::Skipped(cause) => TensorError::Shape(format!(
-                            "{:?} captured, then did not: {cause}",
-                            c.block
-                        )),
-                        Untimed::Failed(e) => e,
-                    })?;
+                    let again = self.again(s, *c)?;
                     scored.push(again.score);
                     us.push(again.us);
                 }

@@ -2,17 +2,21 @@
 //! ([`crate::weight_cache`]): for a model whose checkpoint does not fit the card, or the host, in F32.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use burn::module::{Module, ModuleMapper, ModuleVisitor, Param};
 use burn::tensor::{DType, Tensor, TensorData};
+use burn_tt::Tt;
 
 use super::config::Qwen35Config;
 use super::layer::Layer;
+use super::mtp::Mtp;
 use super::Qwen35;
 use crate::host_embed::HostEmbedding;
 use crate::load::{load_safetensors_shards, Layout, LoadError, Loaded};
 use crate::nn::ToF32;
-use crate::weight_cache::{Record, Writer};
+use crate::progress::{CacheStage, Progress};
+use crate::weight_cache::{Identity, Reader, Record, Writer};
 
 /// Whether a checkpoint name is the text model's embedding table.
 pub fn is_embed_table(name: &str) -> bool {
@@ -98,7 +102,6 @@ impl<B: burn_tt::storage::StorageBackend> Qwen35<B> {
             "self_attn.",
             "mlp.",
         ];
-        use std::time::Instant;
         // Each layer from the shards that hold it (one or two of a large checkpoint's), not all.
         let shards = crate::load::ShardNames::read(paths)?;
         let own = |i: usize, n: &str| {
@@ -199,7 +202,7 @@ impl<B: burn_tt::storage::StorageBackend> Qwen35<B> {
     }
 }
 
-impl Qwen35<burn_tt::Tt> {
+impl Qwen35<Tt> {
     /// [`Qwen35::streamed`] with a cache of its packed tiles at `cache`. A file whose checksum matches
     /// this checkpoint, plan and architecture is uploaded unchanged. Anything else is packed on
     /// the card and written there for the next start.
@@ -227,181 +230,256 @@ impl Qwen35<burn_tt::Tt> {
         cache: &std::path::Path,
         device: &burn_tt::TtDevice,
     ) -> Result<(Self, Loaded), LoadError> {
-        let identity = crate::weight_cache::Identity {
-            model: crate::weight_cache::model_identity(paths).map_err(LoadError::Store)?,
-            plan: plan.cache_key(),
-            layout: architecture(config, options, plan),
-        };
-        use crate::progress::{report, CacheStage, Progress};
-        let started = std::time::Instant::now();
-        let miss = |why: String| {
-            report(Progress::Cache {
-                stage: CacheStage::Miss(why),
-                done: 0,
-                total: 0,
-                records: 0,
-                secs: 0.0,
-            });
-        };
-        match crate::weight_cache::Reader::open(cache, &identity).map_err(LoadError::Store)? {
-            Some(reader) => {
-                match Self::from_cache(config, paths, numerics, options, plan, reader, device) {
-                    Ok(loaded) => {
-                        eprintln!(
-                            "weight cache: hit {} in {:.1} s",
-                            cache.display(),
-                            started.elapsed().as_secs_f64()
-                        );
-                        return Ok(loaded);
-                    }
-                    Err(CacheLoad::Corrupt(why)) => {
-                        eprintln!("weight cache: {why}; packing again");
-                        miss(why);
-                        let _ = std::fs::remove_file(cache);
-                    }
-                    Err(CacheLoad::Fail(e)) => return Err(e),
-                }
-            }
-            None if cache.exists() => {
-                miss("made for another checkpoint, plan or format version".into());
-            }
-            None => miss("no file yet".into()),
-        }
-        let (model, loaded) =
-            Self::streamed_with_plan(config, paths, numerics, options, plan, device)?;
-        let started = std::time::Instant::now();
-        let mut writer =
-            crate::weight_cache::Writer::create(cache, &identity).map_err(LoadError::Store)?;
-        let records = model.write_cache(&mut writer)?;
-        writer.finish().map_err(LoadError::Store)?;
-        let bytes = std::fs::metadata(cache).map_or(0, |m| m.len());
-        report(Progress::Cache {
-            stage: CacheStage::Done { wrote: true },
-            done: bytes,
-            total: bytes,
-            records,
-            secs: started.elapsed().as_secs_f64(),
-        });
-        eprintln!(
-            "weight cache: wrote {} ({:.1} GB) in {:.1} s",
-            cache.display(),
-            bytes as f64 / 1e9,
-            started.elapsed().as_secs_f64()
-        );
-        Ok((model, loaded))
-    }
-
-    fn from_cache(
-        config: &Qwen35Config,
-        paths: &[std::path::PathBuf],
-        numerics: burn_tt::Numerics,
-        options: crate::quant::WeightOptions,
-        plan: &crate::quant::Plan,
-        mut reader: crate::weight_cache::Reader,
-        device: &burn_tt::TtDevice,
-    ) -> Result<(Self, Loaded), CacheLoad> {
-        use crate::progress::{report, CacheStage, Progress};
-        let started = std::time::Instant::now();
-        let mut kept = HashMap::<String, Cached>::new();
-        let mut n = 0;
-        // A reader thread reads and hashes record i+1 while record i is uploaded. Two records
-        // in flight bound the memory to the two largest matrices plus the one being uploaded.
-        std::thread::scope(|scope| -> Result<(), CacheLoad> {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(Record, u64, u64), String>>(2);
-            scope.spawn(move || loop {
-                let next = reader.next_record();
-                let (done, total) = reader.progress();
-                let item = match next {
-                    Ok(Some(r)) => Ok((r, done, total)),
-                    Ok(None) => break,
-                    Err(e) => Err(e),
-                };
-                let failed = item.is_err();
-                if tx.send(item).is_err() || failed {
-                    break;
-                }
-            });
-            for item in rx {
-                let (record, done, total) = item.map_err(CacheLoad::Corrupt)?;
-                n += 1;
-                let name = record.name().to_string();
-                kept.insert(name, Cached::of(record, device)?);
-                report(Progress::Cache {
-                    stage: CacheStage::Read,
-                    done,
-                    total,
-                    records: n,
-                    secs: started.elapsed().as_secs_f64(),
-                });
-            }
-            Ok(())
-        })?;
-        report(Progress::Cache {
-            stage: CacheStage::Done { wrote: false },
-            done: 0,
-            total: 0,
-            records: n,
-            secs: started.elapsed().as_secs_f64(),
-        });
-        // The prepared model with no matrix made, each parameter then the cache's of its name.
-        let mut model = Self::without_layers(config, device);
-        model.layers = (0..config.layers)
-            .map(|i| Layer::prepared_shell(config, i, device))
-            .collect();
-        model.norm.shift();
-        if options.host_embedding {
-            let table = HostEmbedding::from_shards(paths, &is_embed_table);
-            model = table
-                .and_then(|table| model.with_host_embedding(table))
-                .map_err(CacheLoad::Fail)?;
-        }
-        let mut fill = Fill {
-            kept,
-            path: Vec::new(),
-            problems: Vec::new(),
-        };
-        let mut model = model.map(&mut fill);
-        let mut problems = fill.problems;
-        problems.extend(fill.kept.into_keys().map(|n| format!("{n}: unused")));
-        if !problems.is_empty() {
-            return Err(CacheLoad::Corrupt(format!(
-                "made for another build of the model: {}",
-                problems.join(", ")
-            )));
-        }
+        let (mut model, loaded) = through_cache(
+            (cache, &identity(config, paths, options, plan)?),
+            device,
+            &crate::progress::report,
+            || Self::shell(config, paths, options, device),
+            || Self::streamed_with_plan(config, paths, numerics, options, plan, device),
+        )?;
         model.numerics = Some(numerics);
         model.stream = Some(DType::F32);
         model.set_kv(numerics, options);
         model.set_operand(numerics, options);
         model.identify(paths, plan);
-        let ignored = Vec::new();
-        Ok((
-            model,
-            Loaded {
-                applied: n,
-                ignored,
-            },
-        ))
+        Ok((model, loaded))
     }
 
-    /// Every parameter into `writer`; the number of records.
-    fn write_cache(&self, writer: &mut Writer) -> Result<usize, LoadError> {
-        let mut visitor = CacheWriter {
-            writer,
-            error: None,
-            path: Vec::new(),
-            records: 0,
-            started: std::time::Instant::now(),
+    /// Have the checkpoint's multi-token-prediction layer ([`Mtp`], `mtp.*` of `paths`) guess `guesses`
+    /// tokens a round for this model, its weights in `plan`'s formats (names under `mtp.`) and, with
+    /// `cache`, through a file of its packed tiles beside the model's ([`guesser_cache`]).
+    pub fn guess_with(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        options: crate::quant::WeightOptions,
+        plan: &crate::quant::Plan,
+        cache: Option<&std::path::Path>,
+        guesses: usize,
+    ) -> Result<Loaded, LoadError> {
+        let (cfg, device) = (self.config, self.device());
+        let pack = || {
+            let (mtp, loaded) = Mtp::from_shards(&cfg, paths, &device)?;
+            let mtp = crate::quant::apply_at(mtp, "mtp", plan, &crate::quant::Nearest);
+            Ok((mtp, loaded))
         };
-        self.visit(&mut visitor);
-        let records = visitor.records;
-        visitor.error.map_or(Ok(records), Err)
+        let (mtp, loaded) = match cache {
+            None => pack()?,
+            Some(cache) => {
+                let mut of = identity(&cfg, paths, options, plan)?;
+                of.layout = format!("mtp {}", of.layout);
+                through_cache(
+                    (&guesser_cache(cache), &of),
+                    &device,
+                    &|_| {},
+                    || Ok(Mtp::prepared_shell(&cfg, &device)),
+                    pack,
+                )?
+            }
+        };
+        self.set_guesser(mtp, guesses);
+        Ok(loaded)
     }
+
+    /// The prepared model with no matrix made: what the cache fills.
+    fn shell(
+        config: &Qwen35Config,
+        paths: &[std::path::PathBuf],
+        options: crate::quant::WeightOptions,
+        device: &burn_tt::TtDevice,
+    ) -> Result<Self, LoadError> {
+        let mut model = Self::without_layers(config, device);
+        model.layers = (0..config.layers)
+            .map(|i| Layer::prepared_shell(config, i, device))
+            .collect();
+        model.norm.shift();
+        match options.host_embedding {
+            true => model.with_host_embedding(HostEmbedding::from_shards(paths, &is_embed_table)?),
+            false => Ok(model),
+        }
+    }
+}
+
+/// The file of the guesser's packed tiles beside the model's at `cache` ([`Qwen35::guess_with`]).
+pub fn guesser_cache(cache: &std::path::Path) -> std::path::PathBuf {
+    cache.with_extension("mtp")
+}
+
+/// What a cache of a model's tiles is of.
+fn identity(
+    config: &Qwen35Config,
+    paths: &[std::path::PathBuf],
+    options: crate::quant::WeightOptions,
+    plan: &crate::quant::Plan,
+) -> Result<Identity, LoadError> {
+    Ok(Identity {
+        model: crate::weight_cache::model_identity(paths).map_err(LoadError::Store)?,
+        plan: plan.cache_key(),
+        layout: architecture(config, options, plan),
+    })
+}
+
+/// A module from the file of its packed tiles at `cache`, if that is `identity`'s: `shell`'s parameters,
+/// each then the file's of its name. Anything else is made by `pack` and written there for the next start.
+/// `tell` hears how far it is.
+fn through_cache<M: Module<Tt>>(
+    (cache, identity): (&std::path::Path, &Identity),
+    device: &burn_tt::TtDevice,
+    tell: &dyn Fn(Progress),
+    shell: impl FnOnce() -> Result<M, LoadError>,
+    pack: impl FnOnce() -> Result<(M, Loaded), LoadError>,
+) -> Result<(M, Loaded), LoadError> {
+    let started = Instant::now();
+    let secs = |since: Instant| since.elapsed().as_secs_f64();
+    let miss = |why: String| {
+        tell(Progress::Cache {
+            stage: CacheStage::Miss(why),
+            done: 0,
+            total: 0,
+            records: 0,
+            secs: 0.0,
+        });
+    };
+    match Reader::open(cache, identity).map_err(LoadError::Store)? {
+        Some(reader) => {
+            let read = records(reader, device, tell);
+            match read.and_then(|kept| filled(shell().map_err(CacheLoad::Fail)?, kept)) {
+                Ok((module, applied)) => {
+                    let (at, secs) = (cache.display(), secs(started));
+                    eprintln!("weight cache: hit {at} in {secs:.1} s");
+                    let ignored = Vec::new();
+                    return Ok((module, Loaded { applied, ignored }));
+                }
+                Err(CacheLoad::Corrupt(why)) => {
+                    eprintln!("weight cache: {why}; packing again");
+                    miss(why);
+                    let _ = std::fs::remove_file(cache);
+                }
+                Err(CacheLoad::Fail(e)) => return Err(e),
+            }
+        }
+        None if cache.exists() => {
+            miss("made for another checkpoint, plan or format version".into());
+        }
+        None => miss("no file yet".into()),
+    }
+    let (module, loaded) = pack()?;
+    let started = Instant::now();
+    let mut writer = Writer::create(cache, identity).map_err(LoadError::Store)?;
+    let records = write_cache(&module, &mut writer, tell)?;
+    writer.finish().map_err(LoadError::Store)?;
+    let bytes = std::fs::metadata(cache).map_or(0, |m| m.len());
+    tell(Progress::Cache {
+        stage: CacheStage::Done { wrote: true },
+        done: bytes,
+        total: bytes,
+        records,
+        secs: secs(started),
+    });
+    eprintln!(
+        "weight cache: wrote {} ({:.1} GB) in {:.1} s",
+        cache.display(),
+        bytes as f64 / 1e9,
+        secs(started)
+    );
+    Ok((module, loaded))
+}
+
+/// Every record of `reader` by its name, the matrices on the card.
+fn records(
+    mut reader: Reader,
+    device: &burn_tt::TtDevice,
+    tell: &dyn Fn(Progress),
+) -> Result<HashMap<String, Cached>, CacheLoad> {
+    let started = Instant::now();
+    let mut kept = HashMap::<String, Cached>::new();
+    let mut n = 0;
+    // A reader thread reads and hashes record i+1 while record i is uploaded. Two records
+    // in flight bound the memory to the two largest matrices plus the one being uploaded.
+    std::thread::scope(|scope| -> Result<(), CacheLoad> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(Record, u64, u64), String>>(2);
+        scope.spawn(move || loop {
+            let next = reader.next_record();
+            let (done, total) = reader.progress();
+            let item = match next {
+                Ok(Some(r)) => Ok((r, done, total)),
+                Ok(None) => break,
+                Err(e) => Err(e),
+            };
+            let failed = item.is_err();
+            if tx.send(item).is_err() || failed {
+                break;
+            }
+        });
+        for item in rx {
+            let (record, done, total) = item.map_err(CacheLoad::Corrupt)?;
+            n += 1;
+            let name = record.name().to_string();
+            kept.insert(name, Cached::of(record, device)?);
+            tell(Progress::Cache {
+                stage: CacheStage::Read,
+                done,
+                total,
+                records: n,
+                secs: started.elapsed().as_secs_f64(),
+            });
+        }
+        Ok(())
+    })?;
+    tell(Progress::Cache {
+        stage: CacheStage::Done { wrote: false },
+        done: 0,
+        total: 0,
+        records: n,
+        secs: started.elapsed().as_secs_f64(),
+    });
+    Ok(kept)
+}
+
+/// `module` with each parameter `kept`'s of its name, and how many they are.
+fn filled<M: Module<Tt>>(
+    module: M,
+    kept: HashMap<String, Cached>,
+) -> Result<(M, usize), CacheLoad> {
+    let n = kept.len();
+    let mut fill = Fill {
+        kept,
+        path: Vec::new(),
+        problems: Vec::new(),
+    };
+    let module = module.map(&mut fill);
+    let mut problems = fill.problems;
+    problems.extend(fill.kept.into_keys().map(|n| format!("{n}: unused")));
+    match problems.is_empty() {
+        true => Ok((module, n)),
+        false => Err(CacheLoad::Corrupt(format!(
+            "made for another build of the model: {}",
+            problems.join(", ")
+        ))),
+    }
+}
+
+/// Every parameter of `module` into `writer`; the number of records.
+fn write_cache<M: Module<Tt>>(
+    module: &M,
+    writer: &mut Writer,
+    tell: &dyn Fn(Progress),
+) -> Result<usize, LoadError> {
+    let mut visitor = CacheWriter {
+        writer,
+        tell,
+        error: None,
+        path: Vec::new(),
+        records: 0,
+        started: Instant::now(),
+    };
+    module.visit(&mut visitor);
+    let records = visitor.records;
+    visitor.error.map_or(Ok(records), Err)
 }
 
 /// A record as the model takes it: a matrix on the card already, or a parameter's values.
 enum Cached {
-    Matrix(Tensor<burn_tt::Tt, 2>),
+    Matrix(Tensor<Tt, 2>),
     Values {
         dtype: DType,
         dims: Vec<usize>,
@@ -444,7 +522,7 @@ struct Fill {
     problems: Vec<String>,
 }
 
-impl ModuleMapper<burn_tt::Tt> for Fill {
+impl ModuleMapper<Tt> for Fill {
     fn enter_module(&mut self, name: &str, _container: &str) {
         self.path.push(name.to_string());
     }
@@ -453,17 +531,14 @@ impl ModuleMapper<burn_tt::Tt> for Fill {
         self.path.pop();
     }
 
-    fn map_float<const D: usize>(
-        &mut self,
-        param: Param<Tensor<burn_tt::Tt, D>>,
-    ) -> Param<Tensor<burn_tt::Tt, D>> {
+    fn map_float<const D: usize>(&mut self, param: Param<Tensor<Tt, D>>) -> Param<Tensor<Tt, D>> {
         let name = self.path.join(".");
         // The parameter's device without making it: a matrix not made yet stays so.
         let device = param.lazy_device();
         let tensor = match self.kept.remove(&name) {
             Some(Cached::Matrix(t)) => {
                 let any: Box<dyn std::any::Any> = Box::new(t);
-                any.downcast::<Tensor<burn_tt::Tt, D>>().ok().map(|t| *t)
+                any.downcast::<Tensor<Tt, D>>().ok().map(|t| *t)
             }
             Some(Cached::Values {
                 dtype,
@@ -514,20 +589,21 @@ enum CacheLoad {
 
 struct CacheWriter<'a> {
     writer: &'a mut Writer,
+    tell: &'a dyn Fn(Progress),
     error: Option<LoadError>,
     path: Vec<String>,
     records: usize,
-    started: std::time::Instant,
+    started: Instant,
 }
 
-impl ModuleVisitor<burn_tt::Tt> for CacheWriter<'_> {
+impl ModuleVisitor<Tt> for CacheWriter<'_> {
     fn enter_module(&mut self, name: &str, _container: &str) {
         self.path.push(name.to_string());
     }
     fn exit_module(&mut self, _name: &str, _container: &str) {
         self.path.pop();
     }
-    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<burn_tt::Tt, D>>) {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<Tt, D>>) {
         if self.error.is_some() {
             return;
         }
@@ -570,8 +646,8 @@ impl ModuleVisitor<burn_tt::Tt> for CacheWriter<'_> {
             return;
         }
         self.records += 1;
-        crate::progress::report(crate::progress::Progress::Cache {
-            stage: crate::progress::CacheStage::Write,
+        (self.tell)(Progress::Cache {
+            stage: CacheStage::Write,
             done: self.writer.written(),
             total: 0,
             records: self.records,

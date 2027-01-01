@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tensix_isa::dm::{op, record, words};
 
+use crate::parallel::{par_map, threads_for, ENTRIES_A_THREAD};
 use crate::trace::Capture;
 
 use super::access::{accesses, local, step_accesses, Access, Placed, Space};
@@ -151,40 +152,69 @@ pub(crate) fn landing(entries: &[[u32; 8]]) -> Option<std::ops::Range<u64>> {
     (ok && lo < hi).then_some(lo..hi)
 }
 
-/// Whether a unit other than `u` touches `u`'s L1 within `ring` in op `k` of capture `c` (whose
-/// units are at `coords`), or moves what the host cannot place. Until op `k`'s barrier releases,
-/// its other units may still be running it, so a list `u` runs after its own share of `k` and
-/// before its arrival may write `ring` of `u`'s L1 only if this is false
-/// (`Session::set_read_ahead_early`).
-pub(crate) fn others_touch_l1(
-    c: &Capture,
-    k: usize,
-    u: usize,
-    ring: std::ops::Range<u64>,
-    coords: &[(u8, u8)],
-) -> bool {
-    let rec = &c.ops[k];
-    let mut out = Vec::new();
-    for (p, (uc, range)) in c.units.iter().zip(&rec.entries).enumerate() {
-        if p != u && !range.is_empty() {
-            range_accesses(uc, range.clone(), coords, &mut out);
+/// Who touches whose L1 in one op, for [`L1Touches::by_others`]: read once for all the units that ask.
+pub(crate) struct L1Touches {
+    /// By unit whose L1 it is: the unit that touches it, and the bytes.
+    of: Vec<Vec<(usize, std::ops::Range<u64>)>>,
+    /// The units that make a move the host cannot place.
+    unplaced: Vec<usize>,
+}
+
+impl L1Touches {
+    /// Op `k` of capture `c`, whose units are at `coords`.
+    pub(crate) fn in_op(c: &Capture, k: usize, coords: &[(u8, u8)]) -> Self {
+        let rec = &c.ops[k];
+        let units: Vec<usize> = (0..c.units.len()).collect();
+        let entries = rec.entries.iter().map(ExactSizeIterator::len).sum();
+        let found = par_map(&units, threads_for(entries, ENTRIES_A_THREAD), |&p| {
+            let (uc, mut out) = (&c.units[p], Vec::new());
+            if let Some(range) = rec.entries.get(p).filter(|r| !r.is_empty()) {
+                range_accesses(uc, range.clone(), coords, &mut out);
+            }
+            for (_, r) in rec.ahead.iter().filter(|(of, _)| *of == p) {
+                accesses(&uc.stream[r.clone()], coords, &mut out);
+            }
+            out.retain(|a| match a {
+                Access::Range { space, .. } => matches!(space, Space::L1(_)),
+                Access::Unknown => true,
+            });
+            out
+        });
+        let mut touches = L1Touches {
+            of: vec![Vec::new(); c.units.len()],
+            unplaced: Vec::new(),
+        };
+        for (p, accs) in found.into_iter().enumerate() {
+            for a in accs {
+                match a {
+                    Access::Range {
+                        space: Space::L1(v),
+                        lo,
+                        hi,
+                        ..
+                    } => {
+                        if let Some(of) = touches.of.get_mut(usize::from(v)) {
+                            of.push((p, lo..hi));
+                        }
+                    }
+                    Access::Range { .. } => {}
+                    Access::Unknown => touches.unplaced.push(p),
+                }
+            }
         }
+        touches
     }
-    for (p, r) in &rec.ahead {
-        if *p != u {
-            accesses(&c.units[*p].stream[r.clone()], coords, &mut out);
-        }
+
+    /// Whether a unit other than `u` touches `u`'s L1 within `ring` in the op, or moves what the host
+    /// cannot place. Until the op's barrier releases, its other units may still be running it, so a list
+    /// `u` runs after its own share of it and before its arrival may write `ring` of `u`'s L1 only if
+    /// this is false (`Session::set_read_ahead_early`).
+    pub(crate) fn by_others(&self, u: usize, ring: &std::ops::Range<u64>) -> bool {
+        let touches = self.of.get(u).into_iter().flatten();
+        let mut touches = touches.filter(|(p, _)| *p != u);
+        self.unplaced.iter().any(|&p| p != u)
+            || touches.any(|(_, r)| r.start < ring.end && ring.start < r.end)
     }
-    out.iter().any(|a| match *a {
-        Access::Range {
-            space: Space::L1(v),
-            lo,
-            hi,
-            ..
-        } => usize::from(v) == u && lo < ring.end && ring.start < hi,
-        Access::Range { .. } => false,
-        Access::Unknown => true,
-    })
 }
 
 /// A joined op's parts held to its moves (`docs/guide/mixture-of-experts.md`,
@@ -219,7 +249,7 @@ pub(crate) fn check_parts(c: &Capture, coords: &[(u8, u8)]) -> Vec<String> {
     let mut out = Vec::new();
     for k in joined {
         let rec = &c.ops[k];
-        let (per, _, unknown, _) = footprint(c, rec, &pairs, coords, false, &none);
+        let (per, _, unknown, _) = footprint(c, rec, &pairs, coords, (false, &none), 1);
         let why = match (unknown, cross_unit_conflict(&per)) {
             (0, None) => continue,
             (n, None) => format!("{n} moves the check cannot place"),

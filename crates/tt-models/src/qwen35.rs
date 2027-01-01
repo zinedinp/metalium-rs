@@ -29,8 +29,8 @@
 //! computes a prompt in chunks of 64 (the WY form, `torch_chunk_gated_delta_rule`), which is the
 //! same function summed in another order.
 //!
-//! Text only: the checkpoint's vision tower (`model.visual.*`) and its multi-token-prediction head
-//! (`mtp.*`) are left in the file, by name ([`Qwen35::pretrained`]).
+//! Text only: the checkpoint's vision tower (`model.visual.*`) is left in the file, by name
+//! ([`Qwen35::pretrained`]), and its multi-token-prediction head (`mtp.*`) is loaded apart ([`mtp`]).
 
 mod attention;
 mod config;
@@ -41,6 +41,7 @@ mod hybrid_cache;
 mod kv_store;
 mod layer;
 mod loader;
+pub mod mtp;
 mod norm;
 mod projection;
 mod streamed;
@@ -73,7 +74,7 @@ use layer::Fast;
 pub(crate) use layer::FixedAt;
 pub use layer::Layer;
 pub use norm::GatedNorm;
-pub use streamed::is_embed_table;
+pub use streamed::{guesser_cache, is_embed_table};
 
 /// What one layer keeps between steps.
 #[derive(Clone, Debug)]
@@ -148,6 +149,13 @@ pub struct Qwen35<B: Backend> {
     operand: Option<DType>,
     /// The fewest chunk rows attended as the online attention. Not a parameter.
     online_rows: Option<usize>,
+    /// The tokens a round of guesses takes ([`Qwen35::set_guesser`]); 0: there are none.
+    #[module(skip)]
+    held_rows: usize,
+    /// What guesses the tokens after one: an [`Mtp`](mtp::Mtp) of this backend, its type erased because
+    /// the derive skips no field that names `B`.
+    #[module(skip)]
+    guesser: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl<B: Backend> Qwen35<B> {
@@ -176,6 +184,8 @@ impl<B: Backend> Qwen35<B> {
             kv_store: None,
             operand: None,
             online_rows: None,
+            held_rows: 0,
+            guesser: None,
             stream: None,
             kv: None,
         }
@@ -426,3 +436,6 @@ mod tests;
 
 #[cfg(test)]
 mod chunkwise_tests;
+
+#[cfg(test)]
+mod mtp_tests;

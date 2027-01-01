@@ -19,6 +19,10 @@ pub(crate) fn cores() -> usize {
 /// The fewest of a capture's ops that a thread of its own is worth.
 pub(crate) const OPS_A_THREAD: usize = 64;
 
+/// The fewest entries of a capture's streams that a thread of its own is worth, where its ops are few and
+/// long (a measured product's trace): reading them takes several times what the thread costs.
+pub(crate) const ENTRIES_A_THREAD: usize = 2048;
+
 /// The threads to share `items` over so that each has `least` of them or more: up to the host's
 /// cores, and at least one. A thread costs ~20 us to spawn.
 pub(crate) fn threads_for(items: usize, least: usize) -> usize {

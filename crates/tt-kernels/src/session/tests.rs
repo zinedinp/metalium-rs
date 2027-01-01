@@ -52,6 +52,23 @@ fn a_product_time_that_does_not_resolve_is_none() {
     assert_eq!(product_time(f64::NAN, 10.0, 1), None);
 }
 
+/// What the shorter trace alone says a product takes at least is never more than the time the pair gives,
+/// so a candidate given up for it is not one that the longer trace would have made the fastest.
+#[test]
+fn the_least_time_is_below_every_time_believed() {
+    use super::measure::{least_time, product_time};
+    for once in [300.0, 600.0, 2500.0, 40_000.0] {
+        for twice in [1.01, 1.3, 1.8, 2.0, 2.4].map(|x| x * once) {
+            if let Some((us, true)) = product_time(once, twice, 4) {
+                let least = least_time(once, 4);
+                assert!(least <= us, "{once} and {twice}: {least} of {us}");
+            }
+        }
+    }
+    assert_eq!(least_time(2500.0, 2), 875.0);
+    assert_eq!(least_time(100.0, 1), 0.0);
+}
+
 /// Three pairs of traces at most: the first believed time is taken, of three doubted the longest, and
 /// a pair that never resolves or does not capture is a reason to skip the candidate, not a time.
 #[test]
@@ -66,6 +83,7 @@ fn a_product_is_timed_again_until_its_time_resolves() {
         });
         let time = time.map_err(|e| match e {
             Untimed::Skipped(cause) => cause,
+            Untimed::Slower(us) => panic!("no pair was too slow: {us}"),
             Untimed::Failed(e) => panic!("no pair failed: {e}"),
         });
         (time, left.len())

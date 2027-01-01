@@ -8,7 +8,7 @@ use super::eager::host_ids;
 use super::Qwen4;
 use crate::fp8::bf16;
 use crate::generate::{FixedShapeCache, FixedShapeDecoder};
-use crate::pipeline::{Enter, StagedDecoder};
+use crate::pipeline::{Chosen, Enter, Guessed, StagedDecoder};
 use crate::qwen35::At;
 
 impl<B: Backend> StagedDecoder<B> for Qwen4<B> {
@@ -85,15 +85,14 @@ impl<B: Backend> StagedDecoder<B> for Qwen4<B> {
         self.held_pass(enter, start, rows, len, &settled).outputs()
     }
 
-    fn guess(
-        &self,
-        chosen: Tensor<B, 2, Int>,
-        start: Tensor<B, 1, Int>,
-        last: Tensor<B, 1, Int>,
-        len: usize,
-        cache: &Qwen4Cache<B>,
-    ) -> (Vec<Tensor<B, 2, Int>>, Vec<Tensor<B, 4>>) {
-        self.guesses_after(chosen, start, last, len, cache)
+    fn guess(&self, chosen: Chosen<B>, len: usize, cache: &Qwen4Cache<B>) -> Guessed<B> {
+        let Chosen {
+            tokens,
+            start,
+            last,
+            ..
+        } = chosen;
+        self.guesses_after(tokens, start, last, len, cache)
     }
 }
 

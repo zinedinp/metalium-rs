@@ -393,14 +393,18 @@ pub(crate) fn note_shortlist(
     candidates: &[BlockChoice],
     timed: &[(BlockChoice, f64)],
 ) {
-    let best = crate::shortlist::best(timed, |c| std::mem::discriminant(&c.reuse));
     crate::shortlist::keep(
         format!("B {q:?}"),
         among_blocks(candidates),
-        best.iter()
+        (shortlist_of(timed).iter())
             .map(|&(c, us)| (encode_choice(Some(c)), us))
             .collect(),
     );
+}
+
+/// What [`note_shortlist`] keeps of `timed`.
+pub(crate) fn shortlist_of(timed: &[(BlockChoice, f64)]) -> Vec<(BlockChoice, f64)> {
+    crate::shortlist::best(timed, |c| std::mem::discriminant(&c.reuse))
 }
 
 fn among_blocks(candidates: &[BlockChoice]) -> u64 {

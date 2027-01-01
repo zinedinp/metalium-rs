@@ -5,7 +5,7 @@ use crate::generate::{FixedShapeCache, FixedShapeDecoder};
 
 /// Every part at a few dimensions: two DeltaNets with grouped key heads and two full-attention
 /// layers with grouped key/value heads and half of each head rotated.
-const TINY: Qwen35Config = Qwen35Config {
+pub(super) const TINY: Qwen35Config = Qwen35Config {
     hidden: 32,
     heads: 4,
     kv_heads: 2,

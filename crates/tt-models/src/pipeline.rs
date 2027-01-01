@@ -210,6 +210,12 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
             ));
         }
         let guesses = models[n - 1].guesses();
+        if n > 1 && models[n - 1].guesses_from_rows() {
+            return Err(GenerateError::Refused(
+                "a pipeline whose last stage guesses from the host's rows, which only the first takes"
+                    .into(),
+            ));
+        }
         let rows: Vec<usize> = models.iter().map(|m| m.held_rows()).collect();
         if guesses > 0 && rows.iter().any(|&r| r != guesses + 1) {
             return Err(GenerateError::Refused(format!(

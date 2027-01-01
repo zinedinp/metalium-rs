@@ -1,11 +1,14 @@
 //! A product's weights read ahead of it in a capture: which of its lists go back in their units' streams, and how
 //! far.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
+
 use tensix_isa::dm::record::{Gather, GatherOp};
 use tensix_isa::dm::words::Barrier;
 
 use super::probes::PROBE_BUSY_TOPS;
+use crate::barriers::L1Touches;
 use crate::trace;
 
 /// What is read ahead for the product being queued in a capture; empty between two of them.
@@ -93,12 +96,18 @@ impl ReadAhead {
         let Some(busy) = &self.busy else {
             return;
         };
+        // What each op the lists end up before touches of other units' L1. A list moved into one moves
+        // GDDR into its own unit's alone, so what was read of it before holds for the units after.
+        let mut touches = BTreeMap::new();
         for (u, block) in std::mem::take(&mut self.moves) {
             let len = block.len();
             let mut to = busy_start(capture, u, &block, busy.own[u], busy.last[u]);
             if let Some(coords) = early {
                 let list = &capture.units[u].stream[block.clone()];
-                to = early_start(capture, u, list, to, coords);
+                to = early_start(capture, u, list, to, |k| {
+                    let of = touches.entry(k);
+                    of.or_insert_with(|| L1Touches::in_op(capture, k, coords))
+                });
             }
             capture.move_block(u, block, to);
             let op = capture.ops.last_mut().expect("the op just recorded");
@@ -153,13 +162,13 @@ fn busy_start(
 /// Where unit `u`'s list read ahead, `list` (its entries), bound for `to` in its stream, goes under
 /// [`Session::set_read_ahead_early`](super::Session::set_read_ahead_early): to just before the unit's arrival at the
 /// barrier of the op that ends at `to`, if that is the entry before `to` and no other unit of that op touches the L1
-/// the list's reads land in (`barriers::landing`, `barriers::others_touch_l1`); otherwise `to`.
-fn early_start(
+/// the list's reads land in (`barriers::landing`, `touches` of the op); otherwise `to`.
+fn early_start<'t>(
     capture: &trace::Capture,
     u: usize,
     list: &[[u32; 8]],
     to: usize,
-    coords: &[(u8, u8)],
+    touches: impl FnOnce(usize) -> &'t mut L1Touches,
 ) -> usize {
     let stream = &capture.units[u].stream;
     // An arrival, not a wait for a barrier the unit sat out.
@@ -177,7 +186,7 @@ fn early_start(
     let Some(ring) = crate::barriers::landing(list) else {
         return to;
     };
-    if crate::barriers::others_touch_l1(capture, k, u, ring, coords) {
+    if touches(k).by_others(u, &ring) {
         return to;
     }
     at

@@ -4,6 +4,7 @@ use burn::tensor::backend::Backend;
 use burn::tensor::{Bool, DType, Int, Tensor};
 
 use super::config::Qwen35Config;
+use super::delta_net::GatedDeltaNet;
 use super::fixed::At;
 use super::layer::{FixedAt, Padding};
 use crate::generate::FixedShapeCache;
@@ -29,6 +30,40 @@ pub struct HybridCache<B: Backend> {
     /// `0..max_len`: a chunk's rows, compared with its last.
     positions: Tensor<B, 1, Int>,
     pub(super) max_len: usize,
+    /// With a guesser ([`Qwen35::set_guesser`](super::Qwen35::set_guesser)).
+    pub(super) guessing: Option<Guessing<B>>,
+}
+
+/// What rounds of guesses keep between passes.
+#[derive(Clone, Debug)]
+pub(super) struct Guessing<B: Backend> {
+    /// The last held pass's updates, which the recurrent states do not have yet: a DeltaNet's each,
+    /// `[1, 1, held_rows, GatedDeltaNet::held_width]`, F32.
+    pub(super) held: Vec<Tensor<B, 4>>,
+    /// The guesser's own keys and values, a row a position.
+    pub(super) kv: FixedCache<B>,
+    /// The normed states a guess is made from (`[1, 1, held_rows, hidden]`, F32): the rows of a held
+    /// pass, or in each row a chunk's last token's, a step's one or the guesser's own last.
+    pub(super) seen: Tensor<B, 4>,
+}
+
+impl<B: Backend> Guessing<B> {
+    fn state(&self) -> Vec<Tensor<B, 4>> {
+        let mut state = self.held.clone();
+        state.extend(self.kv.state());
+        state.push(self.seen.clone());
+        state
+    }
+
+    fn set_state(&mut self, mut state: Vec<Tensor<B, 4>>) {
+        let seen = state.pop().expect("the states a guess is made from");
+        let kv = state.split_off(self.held.len());
+        for (new, old) in state.iter().zip(&self.held).chain([(&seen, &self.seen)]) {
+            assert_eq!(new.dims(), old.dims(), "a round's state's shape");
+        }
+        self.kv.set_state(kv);
+        (self.held, self.seen) = (state, seen);
+    }
 }
 
 /// How a [`HybridCache`] keeps what it is made with.
@@ -50,7 +85,11 @@ pub(crate) struct Kept {
 impl<B: Backend> HybridCache<B> {
     /// The keys and values through `f` (a cache stored in another format: the same shapes).
     pub(super) fn map_kv(mut self, f: impl Fn(Tensor<B, 4>) -> Tensor<B, 4>) -> Self {
-        self.kv = self.kv.map(|kv| kv.map_state(f));
+        self.kv = self.kv.map(|kv| kv.map_state(&f));
+        self.guessing = self.guessing.map(|g| Guessing {
+            kv: g.kv.map_state(&f),
+            ..g
+        });
         self
     }
 
@@ -98,7 +137,41 @@ impl<B: Backend> HybridCache<B> {
             rope: cfg.rope(0, max_len, table, device),
             positions: Tensor::arange(0..max_len as i64, device),
             max_len,
+            guessing: None,
         }
+    }
+
+    /// The cache with room for rounds of `rows` tokens of a model shaped as `cfg` and the keys and values
+    /// of its guesser, in `kv`, as [`Self::new`] laid its own.
+    pub(super) fn with_rounds(
+        mut self,
+        cfg: &Qwen35Config,
+        rows: usize,
+        (kv, whole): (DType, bool),
+    ) -> Self {
+        let device = self.positions.device();
+        let layout = CacheLayout::for_heads(cfg.kv_heads, cfg.head_dim);
+        let zeros = |w: usize| Tensor::zeros([1, 1, rows, w], (&device, DType::F32));
+        let held = |_| zeros(GatedDeltaNet::<B>::held_width(cfg));
+        self.guessing = Some(Guessing {
+            held: (0..self.recurrent.len() / 2).map(held).collect(),
+            kv: match whole {
+                true => FixedCache::zeros_whole_in(1, layout, self.max_len, kv, &device),
+                false => FixedCache::zeros_in(1, layout, self.max_len, kv, &device),
+            },
+            seen: zeros(cfg.hidden),
+        });
+        self
+    }
+
+    /// The model's own state, a guesser's apart.
+    pub(super) fn own_state(&self) -> Vec<Tensor<B, 4>> {
+        let mut state = self
+            .kv
+            .as_ref()
+            .map_or_else(Vec::new, super::super::kv_cache::FixedCache::state);
+        state.extend(self.recurrent.iter().cloned());
+        state
     }
 
     /// What every layer of a fixed-shape pass of `t` rows at `at`, attending to the first `len`
@@ -216,17 +289,19 @@ impl<B: Backend> FixedShapeCache<B> for HybridCache<B> {
     }
 
     /// The keys and values, `[k0, v0, ...]` of the attention layers, then
-    /// [`HybridCache::recurrent`].
+    /// [`HybridCache::recurrent`], then what rounds of guesses keep.
     fn state(&self) -> Vec<Tensor<B, 4>> {
-        let mut state = self
-            .kv
-            .as_ref()
-            .map_or_else(Vec::new, super::super::kv_cache::FixedCache::state);
-        state.extend(self.recurrent.iter().cloned());
+        let mut state = self.own_state();
+        state.extend(self.guessing.iter().flat_map(Guessing::state));
         state
     }
 
     fn set_state(&mut self, mut state: Vec<Tensor<B, 4>>) {
+        if let Some(g) = &mut self.guessing {
+            g.set_state(state.split_off(
+                self.kv.as_ref().map_or(0, |kv| 2 * kv.layers()) + self.recurrent.len(),
+            ));
+        }
         let recurrent = state.split_off(self.kv_tensors());
         assert_eq!(
             recurrent.len(),
@@ -246,5 +321,15 @@ impl<B: Backend> FixedShapeCache<B> for HybridCache<B> {
     fn running(&self) -> Vec<usize> {
         let at = self.kv_tensors();
         (at..at + self.recurrent.len()).collect()
+    }
+
+    /// A round's updates and the states a guess is made from.
+    fn passing(&self) -> Vec<usize> {
+        let Some(g) = &self.guessing else {
+            return Vec::new();
+        };
+        let held = self.kv_tensors() + self.recurrent.len();
+        let seen = held + g.held.len() + 2 * g.kv.layers();
+        (held..held + g.held.len()).chain([seen]).collect()
     }
 }

@@ -446,7 +446,7 @@ fn a_guesser_kept_up_by_passes_guesses_as_from_the_whole_sequence() {
             let mut chosen = fed[start + 1..start + 1 + T].to_vec();
             chosen[last + 1..].fill(7);
             let last = at(last.saturating_sub(off));
-            let (got, state) = model.guess(ids(&chosen), at(start), last, len, cache);
+            let (got, state) = model.guesses_after(ids(&chosen), at(start), last, len, cache);
             cache.set_state(state);
             let got: Vec<i32> = got.iter().map(&one).collect();
             (right, all) = (right + usize::from(got == whole(n)), all + 1);

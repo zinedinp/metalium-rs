@@ -104,26 +104,38 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
             Some(last) if last < rows && position + t <= self.shapes.max_len => last,
             _ => return Ok(None),
         };
-        let t0 = Instant::now();
-        let mut chosen: Vec<u32> = {
-            let before = sequence.history.before(position)?;
-            before[start + 1..].iter().map(|&x| x as u32).collect()
-        };
-        chosen.push(fed as u32);
-        chosen.resize(t, 0);
-        let inputs = vec![
-            Some(InputPayload::Bits(chosen)),
-            Some(one(start)),
-            Some(one(last)),
-        ];
-        let which: Vec<usize> = (0..t - 1).collect();
+        let mut t0 = Instant::now();
+        let model = self.last().model;
+        let before = sequence.history.before(position)?;
+        let which: Vec<usize> = (0..model.guesses_at_once()).collect();
         let key = Key::Guess(self.shapes.step_len(position + t - 1));
-        let mut passes = self.idle();
-        passes[self.stages.len() - 1] = Some((lane, key, inputs, true));
-        let out = self.slot(passes, &which, t0)?;
+        // The token after each row the last stage guesses from, the first row's position and the last row.
+        let (mut chosen, mut start, mut last) = (before[start + 1..].to_vec(), start, last);
+        chosen.push(fed);
         let mut tokens = vec![fed];
-        for guess in out.expect("the guesses") {
-            tokens.push(token(vec![guess])?);
+        while tokens.len() < t {
+            chosen.resize(t, 0);
+            let ids = chosen.iter().map(|&x| x as u32).collect();
+            let mut inputs = vec![
+                Some(InputPayload::Bits(ids)),
+                Some(one(start)),
+                Some(one(last)),
+            ];
+            if model.guesses_from_rows() {
+                let rows = model.host_input(&before, &chosen, t);
+                inputs.push(Some(InputPayload::F32(rows.expect("the host's rows"))));
+            }
+            let mut passes = self.idle();
+            passes[self.stages.len() - 1] = Some((lane, key, inputs, true));
+            let out = self.slot(passes, &which, t0)?.expect("the guesses");
+            t0 = Instant::now();
+            let made = out.len();
+            for guess in out {
+                tokens.push(token(vec![guess])?);
+            }
+            // The next ones come after the last of these, from the one row the guesser left.
+            (start, last) = (start + last + made, 0);
+            chosen = vec![tokens[tokens.len() - 1]];
         }
         Ok(Some(tokens))
     }

@@ -124,12 +124,7 @@ impl<B: Backend> Layer<B> {
             }
             _ => unreachable!("a layer's state is of its mixer's kind"),
         };
-        let x = x + mixed;
-        let h = self
-            .post_attention_layernorm
-            .forward_as(x.clone(), self.operand);
-        let stream = x.dtype();
-        x + self.feed_forward(h, stream)
+        self.mixed(x, mixed)
     }
 
     /// [`Self::forward`] over a [`HybridCache`](super::HybridCache): the layer's state tensors in (`state`, its two:
@@ -159,12 +154,34 @@ impl<B: Backend> Layer<B> {
             }
             _ => unreachable!("a layer has one mixer"),
         };
+        (self.mixed(x, mixed), state)
+    }
+
+    /// [`Self::forward_fixed`] of tokens that may yet be refused, for a DeltaNet's layer: the output, and
+    /// what the tokens would do to its `state`, which stays ([`GatedDeltaNet::forward_held`]).
+    pub(super) fn forward_held(
+        &self,
+        cfg: &Qwen35Config,
+        x: Tensor<B, 3>,
+        [conv, s]: [&Tensor<B, 4>; 2],
+        fast: Fast,
+    ) -> (Tensor<B, 3>, Tensor<B, 4>) {
+        let net = self.linear_attn.as_ref().expect("a DeltaNet");
+        let h = self.input_layernorm.forward_as(x.clone(), self.operand);
+        let [_, _, past, c] = conv.dims();
+        let conv = conv.clone().reshape([1, past, c]);
+        let (mixed, held) = net.forward_held(cfg, h, &conv, s, fast.blocks);
+        (self.mixed(x, mixed), held.unsqueeze_dim::<4>(1))
+    }
+
+    /// The stream after the layer: `x` and its mixer's output `mixed`, then the feed-forward of them.
+    fn mixed(&self, x: Tensor<B, 3>, mixed: Tensor<B, 3>) -> Tensor<B, 3> {
         let x = x + mixed;
         let h = self
             .post_attention_layernorm
             .forward_as(x.clone(), self.operand);
         let stream = x.dtype();
-        (x + self.feed_forward(h, stream), state)
+        x + self.feed_forward(h, stream)
     }
 }
 

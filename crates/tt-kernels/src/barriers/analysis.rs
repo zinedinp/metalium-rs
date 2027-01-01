@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::parallel::{par_map, par_queue, par_shares, threads_for, OPS_A_THREAD};
+use crate::parallel::{
+    par_map, par_queue, par_shares, threads_for, ENTRIES_A_THREAD, OPS_A_THREAD,
+};
 use crate::trace::Capture;
 
 use super::access::Access;
@@ -295,11 +297,19 @@ pub(crate) fn analyse(
     let check_declared = !IGNORE_DECLARED.on();
     use crate::startup::{span, Stage};
     let stage = span(Stage::Footprints);
-    // Each (op, unit)'s footprint: each op's read-only over the capture, so in parallel.
+    // Each (op, unit)'s footprint: read-only over the capture, so in parallel, the ops shared out or,
+    // where they are too few for that, each one's units.
     let pairs: Vec<crate::trace::CallIndex> =
         c.units.iter().map(crate::trace::CallIndex::of).collect();
-    let found = par_map(&c.ops, threads_for(c.ops.len(), OPS_A_THREAD), |rec| {
-        footprint(c, rec, &pairs, coords, check_declared, in_l1)
+    let threads = threads_for(c.ops.len(), OPS_A_THREAD);
+    let declared = (check_declared, in_l1);
+    let found = par_map(&c.ops, threads, |rec| {
+        let entries = || rec.entries.iter().map(ExactSizeIterator::len).sum();
+        let of_units = match threads {
+            1 => threads_for(entries(), ENTRIES_A_THREAD),
+            _ => 1,
+        };
+        footprint(c, rec, &pairs, coords, declared, of_units)
     });
     let mut feet: Vec<BTreeMap<u16, Vec<Access>>> = Vec::with_capacity(c.ops.len());
     let mut ops = Vec::with_capacity(c.ops.len());

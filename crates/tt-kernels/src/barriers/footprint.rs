@@ -134,45 +134,45 @@ fn unseen_tensors(
 }
 
 /// Op `rec`'s footprint in capture `c`, per unit (its lists read ahead included), its units, its
-/// moves that could not be placed, and what it declares that none of them reaches.
+/// moves that could not be placed, and what it declares that none of them reaches. Its units are shared
+/// over `threads`.
 pub(super) fn footprint(
     c: &Capture,
     rec: &crate::trace::OpRecord,
     pairs: &[crate::trace::CallIndex],
     coords: &[(u8, u8)],
-    check_declared: bool,
-    in_l1: &BTreeSet<crate::graph::TensorId>,
+    (check_declared, in_l1): (bool, &BTreeSet<crate::graph::TensorId>),
+    threads: usize,
 ) -> (
     BTreeMap<u16, Vec<Access>>,
     Vec<u16>,
     u64,
     Vec<crate::graph::TensorId>,
 ) {
-    let mut per: BTreeMap<u16, Vec<Access>> = BTreeMap::new();
-    let mut units = Vec::new();
-    for (u, (uc, range)) in c.units.iter().zip(&rec.entries).enumerate() {
-        if range.is_empty() {
-            continue;
+    let ran = |u: &usize| rec.entries.get(*u).is_some_and(|range| !range.is_empty());
+    let units: Vec<u16> = (0..c.units.len()).filter(ran).map(|u| u as u16).collect();
+    let ahead = (rec.ahead.iter()).filter(|(u, r)| !rec.entries[*u].contains(&r.start));
+    let ahead: Vec<_> = ahead.collect();
+    let mut moving: BTreeSet<u16> = units.iter().copied().collect();
+    moving.extend(ahead.iter().map(|(u, _)| *u as u16));
+    let moving: Vec<u16> = moving.into_iter().collect();
+    let found = par_map(&moving, threads, |&unit| {
+        let u = usize::from(unit);
+        let (uc, mut accs) = (&c.units[u], Vec::new());
+        let range = rec.entries[u].clone();
+        range_accesses_indexed(uc, Some(&pairs[u]), range, coords, &mut accs);
+        for (_, r) in ahead.iter().filter(|(of, _)| *of == u) {
+            accesses(&uc.stream[r.clone()], coords, &mut accs);
         }
-        units.push(u as u16);
-        let out = per.entry(u as u16).or_default();
-        range_accesses_indexed(uc, Some(&pairs[u]), range.clone(), coords, out);
-    }
-    for (u, r) in &rec.ahead {
-        if !rec.entries[*u].contains(&r.start) {
-            let out = per.entry(*u as u16).or_default();
-            accesses(&c.units[*u].stream[r.clone()], coords, out);
-        }
-    }
-    let unknown = per
-        .values()
-        .flatten()
-        .filter(|a| !matches!(a, Access::Range { .. }))
-        .count() as u64;
-    for (&u, accs) in &mut per {
-        route_multicasts(accs, coords[usize::from(u)]);
-        coalesce(accs);
-    }
+        let placed = |a: &&Access| matches!(a, Access::Range { .. });
+        let unknown = accs.len() - accs.iter().filter(placed).count();
+        route_multicasts(&mut accs, coords[u]);
+        coalesce(&mut accs);
+        (unit, accs, unknown as u64)
+    });
+    let unknown = found.iter().map(|f| f.2).sum();
+    let mut per: BTreeMap<u16, Vec<Access>> =
+        found.into_iter().map(|(u, accs, _)| (u, accs)).collect();
     // A tensor it declares that none of its moves reaches: something the streams do not show
     // moves it, so the op orders against every unit, both ways.
     let mut missed = Vec::new();

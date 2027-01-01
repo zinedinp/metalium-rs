@@ -399,7 +399,7 @@ impl<T: Transport> Session<T> {
     /// not when its slowest unit is (on by default; `TT_READ_AHEAD_EARLY=0` turns it off;
     /// `docs/learnings/dataflow-compiler.md`, H4). B pumps the list's reads while it waits at the barrier. Its own share has
     /// landed by then (each pair ends with NC done), so it moves only where no other unit of the
-    /// product touches the L1 the list's reads land in (`barriers::others_touch_l1`).
+    /// product touches the L1 the list's reads land in (`barriers::L1Touches`).
     pub fn set_read_ahead_early(&mut self, on: bool) {
         self.settings.read_ahead_early = on;
     }

@@ -122,7 +122,7 @@ pub use matmul_dram::grouped::{Grouped, RowsWrite};
 pub(crate) use matmul_dram::k_blocks::{packed_a_slots, stream_chunks};
 pub(crate) use matmul_dram::measured::{
     ask, note_measured, note_measurement, note_shortlist, note_thin_measured, note_thin_shortlist,
-    note_trials, note_unanswered, shortlisted, thin_shortlisted,
+    note_trials, note_unanswered, shortlist_of, shortlisted, thin_shortlisted,
 };
 pub use matmul_dram::measured::{
     forget_measured, measured, measured_choice, measured_trials, thin_measured,

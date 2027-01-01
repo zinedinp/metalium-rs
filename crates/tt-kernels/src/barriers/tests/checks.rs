@@ -204,26 +204,28 @@ fn a_list_may_read_ahead_before_an_arrival_only_where_no_peer_touches_its_l1() {
             Some(vec![read(0)]),
         ]],
     );
-    let at = coords(3);
+    let others_touch_l1 = |c: &Capture, u: usize, ring: std::ops::Range<u64>| {
+        L1Touches::in_op(c, 0, &coords(c.units.len())).by_others(u, &ring)
+    };
     let r = |lo: u32, hi: u32| u64::from(lo)..u64::from(hi);
     assert!(
-        !others_touch_l1(&c, 0, 0, r(ring, ring + 0x8000), &at),
+        !others_touch_l1(&c, 0, r(ring, ring + 0x8000)),
         "above the read"
     );
     assert!(
-        others_touch_l1(&c, 0, 0, r(ring - 0x1000, ring), &at),
+        others_touch_l1(&c, 0, r(ring - 0x1000, ring)),
         "over the read"
     );
     assert!(
-        !others_touch_l1(&c, 0, 2, r(ring - 0x8000, ring), &at),
+        !others_touch_l1(&c, 2, r(ring - 0x8000, ring)),
         "below the write"
     );
     assert!(
-        others_touch_l1(&c, 0, 2, r(ring, ring + 64), &at),
+        others_touch_l1(&c, 2, r(ring, ring + 64)),
         "over the write"
     );
     assert!(
-        !others_touch_l1(&c, 0, 1, 0..u64::MAX, &at),
+        !others_touch_l1(&c, 1, 0..u64::MAX),
         "its own moves are not a peer's"
     );
     // A move the host cannot place keeps every list after the arrival.
@@ -234,7 +236,7 @@ fn a_list_may_read_ahead_before_an_arrival_only_where_no_peer_touches_its_l1() {
             Some(vec![[0x7F, 0, 0, 0, 0, 0, 0, 0]]),
         ]],
     );
-    assert!(others_touch_l1(&c, 0, 0, 0..1, &coords(2)));
+    assert!(others_touch_l1(&c, 0, 0..1));
     // Where a list's reads land: a `READ` and a `READ_L1`, and a list that does more.
     let list = [
         words::Move {

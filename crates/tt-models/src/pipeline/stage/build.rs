@@ -204,6 +204,8 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> Build<'m, '_, M, B> {
         let entered = self.entered.get(&rows_of(key, self.held));
         let rows = rows_of(key, self.held).unwrap_or(1);
         let follows = self.guesses() && matches!(key, Key::Chunk { .. });
+        // Of a chunk whose guesser reads the host's rows, the token after the last too.
+        let ahead = usize::from(follows && self.model.guesses_from_rows());
         let on = |(r, d): (usize, &TtDevice)| Fed {
             enter: match entered {
                 Some(x) => Enter::Streams(x[r].clone()),
@@ -212,12 +214,16 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> Build<'m, '_, M, B> {
             start: index(0, d),
             last: index(0, d),
             next: follows.then(|| ids(&vec![0; rows], d)),
-            rows: self.model.host_input(&[], &[0], rows).map(|v| {
-                let of = [1, rows, self.model.host_rows()];
-                Tensor::from_data(TensorData::new(v, of), d)
-            }),
+            rows: self.host_rows(rows + ahead, d),
         };
         self.devices.iter().enumerate().map(on).collect()
+    }
+
+    /// The host's rows of `t` tokens, where the stage takes any.
+    fn host_rows(&self, t: usize, d: &TtDevice) -> Option<Tensor<B, 3>> {
+        let rows = self.model.host_input(&[], &[0], t)?;
+        let of = [1, t, self.model.host_rows()];
+        Some(Tensor::from_data(TensorData::new(rows, of), d))
     }
 
     fn pass(&self, key: Key, fed: Vec<Fed<B>>, caches: &[M::Cache]) -> Vec<Left<B>> {
@@ -239,9 +245,15 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> Build<'m, '_, M, B> {
         self.devices.iter().map(|d| index(0, d)).collect()
     }
 
-    /// The tokens after each row, and the first row's position and the last row.
+    /// What the guesses are made from.
     fn after(&self) -> Vec<Chosen<B>> {
-        let on = |d| (ids(&vec![0; self.held], d), [index(0, d), index(0, d)]);
+        let from_rows = self.model.guesses_from_rows();
+        let on = |d| Chosen {
+            tokens: ids(&vec![0; self.held], d),
+            start: index(0, d),
+            last: index(0, d),
+            rows: self.host_rows(self.held, d).filter(|_| from_rows),
+        };
         self.devices.iter().map(on).collect()
     }
 
@@ -389,9 +401,12 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> Build<'m, '_, M, B> {
 
     fn capture_guesses(&self, lane: &mut Lane<M::Cache>, len: usize) -> Result<(), GenerateError> {
         let chosen = self.after();
-        let of = chosen.iter();
-        let inputs = of.map(|(t, [start, last])| vec![input(t), input(start), input(last)]);
-        let inputs: Vec<_> = inputs.collect();
+        let held = |of: &Chosen<B>| {
+            let mut held = vec![input(&of.tokens), input(&of.start), input(&of.last)];
+            held.extend(of.rows.as_ref().map(float_input));
+            held
+        };
+        let inputs: Vec<_> = chosen.iter().map(held).collect();
         let key = Key::Guess(len);
         noted(format!("stage {}, capture {key:?}", self.s), || {
             lane.set.capture(key, &inputs, || {

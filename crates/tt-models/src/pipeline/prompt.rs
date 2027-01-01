@@ -165,12 +165,15 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
         let plan = plan.unwrap_or_else(|| Schedule::new(&cards, chunks.len()));
         self.times.borrow_mut().clear();
         let model = self.stages[0].model;
-        // The chunk that enters the first stage in slot `i`, and the host's rows of it.
+        // The chunk that enters the first stage in slot `i`, and the host's rows of it, with the token's
+        // after it where the guesser reads them.
         let enters = |i: usize| plan.slots.get(i)?.iter().flatten().find(|v| v.stage == 0);
+        let ahead = usize::from(guesses && model.guesses_from_rows());
         let rows = |v: &Visit| {
             let chunk = chunks[v.chunk];
-            let fed = &prompt[chunk.start..chunk.start + chunk.n];
-            model.host_input(&prompt[..chunk.start], fed, chunk.c)
+            let end = (chunk.start + chunk.n + ahead).min(prompt.len());
+            let fed = &prompt[chunk.start..end];
+            model.host_input(&prompt[..chunk.start], fed, chunk.c + ahead)
         };
         // The chunks that are read: all, or those begun when nobody wanted the rest.
         let mut read = chunks.len();
