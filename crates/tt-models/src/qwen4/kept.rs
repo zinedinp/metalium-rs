@@ -67,8 +67,13 @@ impl KeptExperts {
         (format, zeros): (Format, Zeros),
         device: &TtDevice,
     ) -> Result<Self, LoadError> {
+        // By the files themselves: a link to the checkpoint's folder, or another working folder, is the same one.
+        let paths: Vec<PathBuf> = paths
+            .iter()
+            .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+            .collect();
         let identity = Identity {
-            model: model_identity(paths).map_err(store)?,
+            model: model_identity(&paths).map_err(store)?,
             plan: format!("plan experts-{}\nexperts {format:?} nearest", tag(format)),
             layout: format!("{config:?} {zeros:?}"),
         };
