@@ -180,6 +180,7 @@ impl<B: burn_tt::storage::StorageBackend> Qwen35<B> {
         model.numerics = Some(numerics);
         model.stream = Some(DType::F32);
         model.set_kv(numerics, options);
+        model.set_operand(numerics, options);
         model.identify(paths, plan);
         // The first pass lists the layers it skipped; those the layer passes loaded are not ignored.
         let loaded_later = |name: &str| {
@@ -372,6 +373,7 @@ impl Qwen35<burn_tt::Tt> {
         model.numerics = Some(numerics);
         model.stream = Some(DType::F32);
         model.set_kv(numerics, options);
+        model.set_operand(numerics, options);
         model.identify(paths, plan);
         let ignored = Vec::new();
         Ok((

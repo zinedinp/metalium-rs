@@ -144,6 +144,24 @@ impl<B: burn_tt::storage::StorageBackend> Qwen35<B> {
         }
     }
 
+    /// Under the performance contract the products read BF16 activations, as `Llama`'s: each norm's
+    /// output, the gated norms' and the MLP's `silu(gate) * up` rounded once where they are made
+    /// ([`crate::quant::WeightOptions::f32_activations`] opts out); what a product gives and the stream
+    /// stay F32.
+    pub(super) fn set_operand(
+        &mut self,
+        numerics: burn_tt::Numerics,
+        options: crate::quant::WeightOptions,
+    ) {
+        let narrow = numerics == burn_tt::Numerics::Performance
+            && !options.f32_activations
+            && self.stream_dtype() == DType::F32;
+        self.operand = narrow.then_some(DType::BF16);
+        for layer in &mut self.layers {
+            layer.set_operand(self.operand);
+        }
+    }
+
     /// The block-float format the KV cache is stored in, if any.
     pub fn kv_block_float(&self) -> Option<burn_tt::storage::BfpFormat> {
         self.kv_store.as_ref().map(|s| s.format)
@@ -174,6 +192,7 @@ impl<B: burn_tt::storage::StorageBackend> Qwen35<B> {
         // The performance contract's KV cache is BF16, as `Llama`'s
         // ([`crate::quant::WeightOptions::f32_kv_cache`] opts out), or block-float.
         model.set_kv(numerics, options);
+        model.set_operand(numerics, options);
         model
     }
 

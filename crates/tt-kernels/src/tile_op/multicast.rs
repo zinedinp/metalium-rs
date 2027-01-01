@@ -108,6 +108,18 @@ pub(crate) fn transfer(action: Action) -> Entry {
     Channel::local(0, Stream::Transfer, 2).credit(action)
 }
 
+/// Whether `jobs` hold a sender's multicasts ([`push`]): their op writes its other units' slots, which a
+/// session's movers admit for that op alone (`Session::writing_arena`).
+pub(crate) fn sends(jobs: &[Job]) -> bool {
+    let lists = jobs.iter().flatten().filter_map(|s| match s {
+        Step::List { entries, .. } => Some(entries),
+        _ => None,
+    });
+    lists
+        .flatten()
+        .any(|e| words::L1Multicast::of(e).is_some_and(|m| m.len > 16))
+}
+
 /// Whether `e` is the transfer stream's pop: where a sender's writer prefix ends
 /// (`session::segments::streaming_segments`).
 pub fn is_transfer_pop(e: &Entry) -> bool {

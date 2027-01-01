@@ -160,12 +160,13 @@ impl<B: Backend> FixedShapeDecoder<B> for Qwen35<B> {
     fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
         (!self.files.is_empty()).then(|| burn_tt::snapshot::Identity {
             model: format!(
-                "Qwen35 {:?} {:?} {:?} {:?} {:?} {:?} {}",
+                "Qwen35 {:?} {:?} {:?} {:?} {:?} {:?} {:?} {}",
                 self.config,
                 self.numerics,
                 self.stream,
                 self.kv,
                 self.kv_store,
+                self.operand,
                 self.fast(),
                 self.setup
             ),

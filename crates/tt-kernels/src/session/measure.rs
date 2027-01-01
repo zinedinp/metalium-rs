@@ -160,6 +160,30 @@ impl<T: Transport> Session<T> {
         self.block_question(product, units)
     }
 
+    /// How the candidates a product on `units` units is measured with share their reads here: `A`
+    /// pulled and, where the choice of how to share is the measurement's ([`tensor::Reuse::Auto`]), `B`
+    /// multicast over the grid those units make.
+    pub fn measured_sharing(&self, units: usize) -> tensor::Sharing {
+        match self.settings.reuse {
+            tensor::Reuse::Off => tensor::Sharing::default(),
+            tensor::Reuse::Auto => {
+                let tiles = self.reuse_tiles(units);
+                let (width, height) = crate::tile_op::distribute::grid_of(&tiles, units);
+                tensor::Sharing {
+                    pull: Some(tensor::Reuse::Pull {
+                        holders: crate::tile_op::reuse::AUTO_HOLDERS,
+                        b_holders: None,
+                    }),
+                    grid: Some([width, height]),
+                }
+            }
+            reuse => tensor::Sharing {
+                pull: Some(reuse),
+                grid: None,
+            },
+        }
+    }
+
     fn block_question(
         &self,
         product: Product<'_>,
@@ -503,7 +527,7 @@ impl<T: Transport> Session<T> {
 
     /// Under [`tensor::BlockStream::Measured`], time the candidates of `op(A) @ op(B)`'s question
     /// on `units` units the first time it is planned ([`tensor::block_stream_candidates`], `A`
-    /// pulled from [`tile_op::reuse::AUTO_HOLDERS`] under [`tensor::Reuse::Auto`]), climb from
+    /// pulled from [`tile_op::reuse::AUTO_HOLDERS`] or `B` multicast under [`tensor::Reuse::Auto`]), climb from
     /// each of the [`MEASURE_STARTS`] fastest one step at a time while a step gains
     /// [`MEASURE_GAIN`] ([`tensor::block_stream_neighbours`]), at most [`MEASURE_MOST`] timed,
     /// time the near ties again ([`MEASURE_TIE`], [`MEASURE_FINALISTS`], [`MEASURE_ROUNDS`]), and
@@ -528,15 +552,8 @@ impl<T: Transport> Session<T> {
             return;
         }
         let _span = crate::startup::span(crate::startup::Stage::Measure);
-        let pull = match self.settings.reuse {
-            tensor::Reuse::Off => None,
-            tensor::Reuse::Auto => Some(tensor::Reuse::Pull {
-                holders: crate::tile_op::reuse::AUTO_HOLDERS,
-                b_holders: None,
-            }),
-            r => Some(r),
-        };
-        let candidates = tensor::block_stream_candidates(&q, pull);
+        let share = self.measured_sharing(units);
+        let candidates = tensor::block_stream_candidates(&q, share);
         let Some(&first) = candidates.first() else {
             tensor::note_measured(q, None, None);
             return;
@@ -650,7 +667,7 @@ impl<T: Transport> Session<T> {
             let starts: Vec<_> = ranked(&timed).into_iter().take(climbs).collect();
             for mut at in starts {
                 loop {
-                    let near = tensor::block_stream_neighbours(&q, at.0, pull);
+                    let near = tensor::block_stream_neighbours(&q, at.0, share);
                     for &n in &near {
                         time(s, &mut timed, n)?;
                     }

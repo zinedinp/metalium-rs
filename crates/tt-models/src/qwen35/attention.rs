@@ -6,13 +6,13 @@ use burn::tensor::activation::sigmoid;
 use burn::tensor::backend::Backend;
 use burn::tensor::module::attention;
 use burn::tensor::ops::AttentionModuleOptions;
-use burn::tensor::{Bool, Int, Tensor};
+use burn::tensor::{Bool, DType, Int, Tensor};
 
 use super::config::Qwen35Config;
 use super::layer::FixedAt;
 use super::projection::{concat, split_columns};
 use crate::chosen_keys::{ChosenKeys, BY_ROW};
-use crate::nn::{linear, project, read_to, repeat_kv, write_at, CenteredNorm, KeyValues};
+use crate::nn::{linear, project_into, read_to, repeat_kv, write_at, CenteredNorm, KeyValues};
 use crate::rope::Rope;
 
 /// Full attention with q/k norms, partial rotary embeddings and a sigmoid output gate.
@@ -27,6 +27,10 @@ pub struct GatedAttention<B: Backend> {
     o_proj: Linear<B>,
     q_norm: CenteredNorm<B>,
     k_norm: CenteredNorm<B>,
+    /// The dtype its products read their activations in, rounded once where they are made;
+    /// `None`: the stream's. [`Qwen35::set_operand`](super::Qwen35::set_operand). Not a parameter.
+    #[module(skip)]
+    pub(super) operand: Option<DType>,
 }
 
 impl<B: Backend> GatedAttention<B> {
@@ -42,6 +46,7 @@ impl<B: Backend> GatedAttention<B> {
             v_proj: Some(linear(h, kv, device)),
             qkv: None,
             o_proj: linear(q, h, device),
+            operand: None,
             q_norm: CenteredNorm::new(cfg.head_dim, cfg.eps, device),
             k_norm: CenteredNorm::new(cfg.head_dim, cfg.eps, device),
         }
@@ -54,16 +59,37 @@ impl<B: Backend> GatedAttention<B> {
         self.qkv = Some(linear(cfg.hidden, 2 * q + 2 * kv, device));
     }
 
+    /// What everything but the products' operands is in, for an input `x`.
+    fn stream(&self, x: &Tensor<B, 3>) -> DType {
+        match self.operand {
+            Some(_) => DType::F32,
+            None => x.dtype(),
+        }
+    }
+
+    /// The gated context projected, rounded for the product where it is made.
+    fn project_out(&self, context: Tensor<B, 3>) -> Tensor<B, 3> {
+        let stream = context.dtype();
+        let context = match self.operand {
+            Some(dtype) if dtype != stream => context.cast(dtype),
+            _ => context,
+        };
+        project_into(context, &self.o_proj, stream)
+    }
+
     /// The queries with their gates, the keys and the values of `x`.
     fn project_in(&self, cfg: &Qwen35Config, x: Tensor<B, 3>) -> [Tensor<B, 3>; 3] {
+        let stream = self.stream(&x);
         match (&self.qkv, &self.q_proj, &self.k_proj, &self.v_proj) {
             (Some(w), ..) => {
                 let (q, kv) = (2 * cfg.heads * cfg.head_dim, cfg.kv_heads * cfg.head_dim);
-                split_columns(project(x, w), [0, q, q + kv])
+                split_columns(project_into(x, w, stream), [0, q, q + kv])
             }
-            (None, Some(q), Some(k), Some(v)) => {
-                [project(x.clone(), q), project(x.clone(), k), project(x, v)]
-            }
+            (None, Some(q), Some(k), Some(v)) => [
+                project_into(x.clone(), q, stream),
+                project_into(x.clone(), k, stream),
+                project_into(x, v, stream),
+            ],
             _ => unreachable!("the attention's products, fused or apart"),
         }
     }
@@ -158,7 +184,7 @@ impl<B: Backend> GatedAttention<B> {
             },
         );
         let context = out.swap_dims(1, 2).reshape([n, t, heads * d]);
-        project(context * sigmoid(gate), &self.o_proj)
+        self.project_out(context * sigmoid(gate))
     }
 
     /// The layer's new keys and values with the projections `k` and `v` (`[n, t, kv_heads d]`)
@@ -229,7 +255,7 @@ impl<B: Backend> GatedAttention<B> {
                 .reshape([n, heads, t, d])
                 .swap_dims(1, 2)
                 .reshape([n, t, heads * d]);
-            project(context * sigmoid(gate), &self.o_proj)
+            self.project_out(context * sigmoid(gate))
         };
         let one;
         let (keys, values, mask) = match &reads {

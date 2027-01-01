@@ -186,7 +186,7 @@ fn block_sweep() {
                     .block_question_of(&a, bt, fidelity)
                     .unwrap()
                     .expect("a blocked product");
-                let candidates: Vec<[usize; 3]> = tensor::block_stream_candidates(&q, None)
+                let candidates: Vec<[usize; 3]> = tensor::block_stream_candidates(&q, tensor::Sharing::default())
                     .into_iter()
                     .map(|c| c.block)
                     .collect();
@@ -345,7 +345,7 @@ fn block_confirm() {
                 .block_question_of(&a, &bt, Fidelity::HiFi4)
                 .unwrap()
                 .expect("a blocked product");
-            let Some(auto) = tensor::block_stream_candidates(&q, None)
+            let Some(auto) = tensor::block_stream_candidates(&q, tensor::Sharing::default())
                 .first()
                 .map(|c| c.block)
             else {
@@ -456,7 +456,7 @@ fn block_measured() {
                     .block_question_of(&a, &bt, Fidelity::HiFi4)
                     .unwrap()
                     .expect("a blocked product");
-                let Some(auto) = tensor::block_stream_candidates(&q, None).first().map(|c| c.block)
+                let Some(auto) = tensor::block_stream_candidates(&q, tensor::Sharing::default()).first().map(|c| c.block)
                 else {
                     println!("MEASURED {shape} B {format}: Auto does not block it");
                     continue;

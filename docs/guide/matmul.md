@@ -70,8 +70,9 @@ silicon times them:
 
 1. The product's **question** is its shape in tiles, whether it is transposed, its units, formats and fidelity
    (`tensor::BlockQuestion`). Every product with the same question gets the same answer.
-2. Candidates are Auto's block and a fixed list, with more small ones for up to 8 tile rows. Three climbs then step
-   one side at a time while a step gains 1%, up to 64 timings.
+2. Candidates are Auto's block and a fixed list, with more small ones for up to 8 tile rows, and blocks that fill the
+   grid with `B` multicast ([below](#sharing-reads-between-units)). Three climbs then step one side at a time while a
+   step gains 1%, up to 64 timings.
 3. Each candidate is captured as a trace of `n` copies and one of `2n`, and timed as the difference, so a replay's
    fixed cost cancels. A product timed alone favours blocks that leave units out, and a model's step does not pay what
    that saves.
@@ -110,9 +111,13 @@ A stale or different choice costs speed, never bits: every schedule keeps the sa
   from a holder's L1. Credit words order the copies: a holder posts "ready", readers post "freed", and a holder does
   not reuse a slot before its readers have freed it. Under `auto` the candidates include blocks with `A` pulled from 4
   holders a group. `B` is not pulled: the holders' outgoing traffic then binds.
-- **Multicast** (`mcast[:a|b|ab]`, opt-in). Senders read a strip and multicast it, `A` along grid rows and `B` down
-  columns, over a full rectangle of units. It wins on some large shapes and loses on others, so the default does not
-  use it.
+- **Multicast** (`mcast[:a|b|ab]`). Senders read a strip and multicast it, `A` along grid rows and `B` down columns,
+  over a full rectangle of units. As a mode for every product it wins on some large shapes and loses on others, so it is
+  not the default. Under `auto` the measurement also times it for `B`, in blocks that fill the grid
+  (`tensor::Sharing::grid`): as many block rows as grid rows, and a whole number of rounds of its width. A chunk of
+  8 tile rows gives the listed blocks, 4-8 rows high, work for about half the units; in one-row blocks it runs on all of
+  them, and `B`, which each block row would read again, crosses GDDR once. A 27B's `down` at 256 rows
+  (`[8, 544, 160]` tiles, BF16 x BFP4): 990 us on 46 units, 394 as `[1, 16, 14]` on 96.
 - A linked product's programs are placed on every unit before any mover list is queued (`Session::place_linked`). A
   unit that waited for a credit from a unit whose program did not fit would wait for ever.
 

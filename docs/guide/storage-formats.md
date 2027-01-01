@@ -155,7 +155,7 @@ An ordinary tensor is **interleaved**: tile `t` on channel `t % n`. A stored wei
 (`tensor::Layout::ByColumn`): a column's tiles follow each other in one channel. A decode step's product reads whole
 columns, so it reads them in large pieces. Blocks of a prompt chunk read the same weight a tile at a time, as before.
 
-- There is one copy. A layout that would take more than 1/256 extra GDDR stays interleaved (`Layout::for_weight`),
+- There is one copy. A layout that would take more than 1/64 extra GDDR stays interleaved (`Layout::for_weight`),
   except that a weight with fewer columns than channels puts one column a channel.
 - `Session::store_bf16`, `store_bfp` and their uploads do this. `TT_WEIGHT_COLUMNS=0` turns it off for weights stored
   from then on.

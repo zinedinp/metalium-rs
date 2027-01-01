@@ -539,7 +539,12 @@ impl<T: Transport> Session<T> {
         let anchors = dealt.map_or(Vec::new(), |_| ahead.anchors);
         self.read_ahead.begin(anchors, ahead.busy_anchors);
         let spread = dealt.unwrap_or(units);
-        let made = self.execute_on(work, spread, budget);
+        // A choice measured under `Reuse::Auto` may multicast, which that mode does not admit otherwise.
+        let chosen = self.settings.reuse == tensor::Reuse::Auto && self.measures_blocks();
+        let made = match chosen && crate::tile_op::multicast::sends(&work.jobs) {
+            true => self.writing_arena(|s| s.execute_on(work, spread, budget)),
+            false => self.execute_on(work, spread, budget),
+        };
         self.read_ahead.end();
         let c = made?;
         if let Some((d, target, writers, jobs)) = dense {

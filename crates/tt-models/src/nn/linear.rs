@@ -2,7 +2,7 @@
 
 use burn::nn::{Linear, LinearConfig};
 use burn::tensor::backend::Backend;
-use burn::tensor::Tensor;
+use burn::tensor::{DType, Tensor};
 
 /// A projection of `inp` columns to `out` with no bias, with its initialiser's weights.
 pub(crate) fn linear<B: Backend>(inp: usize, out: usize, device: &B::Device) -> Linear<B> {
@@ -28,5 +28,28 @@ pub(crate) fn project<B: Backend>(x: Tensor<B, 3>, linear: &Linear<B>) -> Tensor
         linear.forward(x)
     } else {
         linear.forward(x.cast(weight)).cast(stream)
+    }
+}
+
+/// [`project`] with its result in `stream` where `x` is in another dtype (a BF16 operand of an F32
+/// stream, `Llama::operand`): `x`'s values multiplied in the weight's dtype and the result cast
+/// to `stream`, bit for bit; on the card one product reading `x` as it lies
+/// (`burn_tt::matmul_as`).
+pub(crate) fn project_into<B: Backend>(
+    x: Tensor<B, 3>,
+    linear: &Linear<B>,
+    stream: DType,
+) -> Tensor<B, 3> {
+    if x.dtype() == stream {
+        return project(x, linear);
+    }
+    let weight = linear.weight.val();
+    let y = burn_tt::matmul_as(&x, &weight, stream).unwrap_or_else(|| {
+        let dtype = weight.dtype();
+        Tensor::matmul(x.cast(dtype), weight.unsqueeze()).cast(stream)
+    });
+    match &linear.bias {
+        Some(b) => y + b.val().cast(stream).unsqueeze(),
+        None => y,
     }
 }

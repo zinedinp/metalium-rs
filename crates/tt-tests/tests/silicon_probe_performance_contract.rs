@@ -757,10 +757,10 @@ fn prefill_products() {
 /// corner no climb reaches.
 fn blocks_to_time(
     q: &tt_kernels::tensor::BlockQuestion,
-    pull: Option<tt_kernels::tensor::Reuse>,
+    share: tt_kernels::tensor::Sharing,
 ) -> Vec<tt_kernels::tensor::BlockChoice> {
     use tt_kernels::tensor::{self, BlockChoice, Reuse};
-    let mut reach = tensor::block_stream_candidates(q, pull);
+    let mut reach = tensor::block_stream_candidates(q, share);
     if let Ok(v) = std::env::var("TT_CONTRACT_MAP_GRID") {
         let side = |l: &str| l.split(',').map(|x| x.trim().parse().unwrap()).collect();
         let sides: Vec<Vec<usize>> = v.split(';').map(side).collect();
@@ -768,7 +768,7 @@ fn blocks_to_time(
             for &kq in &sides[1] {
                 for &nb in &sides[2] {
                     let block = [mb, kq, nb];
-                    for reuse in std::iter::once(Reuse::Off).chain(pull) {
+                    for reuse in std::iter::once(Reuse::Off).chain(share.pull) {
                         let c = BlockChoice { block, reuse };
                         if tensor::block_stream_fits(q, block) && !reach.contains(&c) {
                             reach.push(c);
@@ -781,7 +781,7 @@ fn blocks_to_time(
     }
     let mut i = 0;
     while i < reach.len() {
-        for c in tensor::block_stream_neighbours(q, reach[i], pull) {
+        for c in tensor::block_stream_neighbours(q, reach[i], share) {
             if !reach.contains(&c) {
                 reach.push(c);
             }
@@ -804,13 +804,9 @@ fn blocks_to_time(
 #[ignore = "a probe: cargo xtask bench --filter silicon_probe_performance_contract::prefill_blocks_capture"]
 fn prefill_blocks_capture() {
     use tt_kernels::session::{MEASURE_COPIES_MOST, MEASURE_SPAN_US};
-    use tt_kernels::tensor::{self, BlockStream, Reuse};
+    use tt_kernels::tensor::{self, BlockStream};
     fork_scope(|| {
         let mut s = open();
-        let pull = Some(Reuse::Pull {
-            holders: tt_kernels::tile_op::reuse::AUTO_HOLDERS,
-            b_holders: None,
-        });
         for [m, k, n] in prefill_shapes() {
             let (av, bv) = (integers(m * k, 1), integers(k * n, 3));
             for &(fa, fb, fidelity) in &prefill_configs() {
@@ -826,7 +822,8 @@ fn prefill_blocks_capture() {
                     println!("MEASURE capture {what}: not a blocked product");
                     continue;
                 };
-                let reach = blocks_to_time(&q, pull);
+                let share = s.measured_sharing(q.units);
+                let reach = blocks_to_time(&q, share);
                 let time = |s: &mut Card, c: tensor::BlockChoice, copies: usize| {
                     s.time_product(
                         Product::new(&a, &b, (SrcRoute::Tf32FromFp32, fidelity)),
@@ -957,10 +954,6 @@ fn prefill_map() {
     };
     fork_scope(|| {
         let mut s = open();
-        let pull = Some(Reuse::Pull {
-            holders: tt_kernels::tile_op::reuse::AUTO_HOLDERS,
-            b_holders: None,
-        });
         for [m, k, n] in prefill_shapes() {
             let (av, bv) = (integers(m * k, 1), integers(k * n, 3));
             for &(fa, fb, fidelity) in &configs {
@@ -998,7 +991,8 @@ fn prefill_map() {
                         copies,
                     )
                 };
-                let reach = blocks_to_time(&q, pull);
+                let share = s.measured_sharing(q.units);
+                let reach = blocks_to_time(&q, share);
                 let copies = time(&mut s, reach[0], 1).map_or(1, |us| {
                     ((MEASURE_SPAN_US / us).ceil() as usize).clamp(1, MEASURE_COPIES_MOST)
                 });

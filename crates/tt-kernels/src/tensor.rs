@@ -108,7 +108,7 @@ pub use matmul_dram::block_model::{
 };
 pub use matmul_dram::block_stream::{
     block_stream_candidates, block_stream_choice, block_stream_fits, block_stream_neighbours,
-    product_question, MEASURED_BLOCKS, SHORT_MEASURED_BLOCKS, SHORT_ROWS,
+    product_question, Sharing, MEASURED_BLOCKS, SHORT_MEASURED_BLOCKS, SHORT_ROWS,
 };
 pub use matmul_dram::choices_file::{block_cache, use_block_cache, BlockCache};
 pub(crate) use matmul_dram::grouped::{

@@ -39,7 +39,6 @@ use std::sync::Mutex;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, MEASURE_MOST, MEASURE_ROUNDS, MEASURE_STARTS};
 use tt_kernels::tensor::{self, BlockChoice, BlockSource, BlockStream, DramTensor, Reuse};
-use tt_kernels::tile_op::reuse::AUTO_HOLDERS;
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
 
@@ -118,13 +117,6 @@ static SCORED: Mutex<Vec<BlockChoice>> = Mutex::new(Vec::new());
 /// The candidates of the question being measured: the gate's order, the last fastest.
 static LISTED: Mutex<Vec<BlockChoice>> = Mutex::new(Vec::new());
 
-fn pulled() -> Reuse {
-    Reuse::Pull {
-        holders: AUTO_HOLDERS,
-        b_holders: None,
-    }
-}
-
 /// The gate's order, least first: the listed candidates last first, anything else after them.
 fn score(block: [usize; 3], reuse: Reuse, _us: f64) -> f64 {
     let c = BlockChoice { block, reuse };
@@ -183,7 +175,7 @@ fn measuring<T: tt_device::Transport>(
     s.set_operand_reuse(Reuse::Auto).unwrap();
     s.probe_block_scores(Some(score));
     let q = s.block_question_of(a, b, Fidelity::HiFi4).unwrap()?;
-    let listed = tensor::block_stream_candidates(&q, Some(pulled()));
+    let listed = tensor::block_stream_candidates(&q, s.measured_sharing(q.units));
     (*LISTED.lock().unwrap()).clone_from(&listed);
     Some((q, listed))
 }
@@ -318,8 +310,9 @@ fn a_measured_product_runs_its_chosen_candidate_bit_for_bit_and_times_once() {
                 // `MEASURE_STARTS` listed, last first; nothing off the list gains, so each climb
                 // is one round of its start's neighbours, and no two scores tie.
                 let mut want_timed = listed.clone();
+                let share = s.measured_sharing(q.units);
                 for &start in listed.iter().rev().take(MEASURE_STARTS) {
-                    for n in tensor::block_stream_neighbours(&q, start, Some(pulled())) {
+                    for n in tensor::block_stream_neighbours(&q, start, share) {
                         if !want_timed.contains(&n) {
                             want_timed.push(n);
                         }
@@ -402,7 +395,7 @@ fn a_measured_choice_climbs_from_more_than_the_fastest_listed() {
             modelled(s);
             let want = product(s, &a, &b);
             let (q, listed) = measuring(s, &a, &b).expect("a blocked product");
-            let p = Some(pulled());
+            let p = s.measured_sharing(q.units);
             let [.., second, last] = listed[..] else {
                 panic!("{what}: two candidates wanted: {listed:?}");
             };

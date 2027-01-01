@@ -1,7 +1,7 @@
 //! [`HybridCache`]: the fixed-shape state of a model whose layers are attention and DeltaNets.
 
 use burn::tensor::backend::Backend;
-use burn::tensor::{DType, Int, Tensor};
+use burn::tensor::{Bool, DType, Int, Tensor};
 
 use super::config::Qwen35Config;
 use super::fixed::At;
@@ -148,9 +148,19 @@ impl<B: Backend> HybridCache<B> {
             At::Chunk { start, last, mask } => {
                 // A prompt's first chunk starts from zeros, whatever the state held.
                 let fresh = start.clone().equal_elem(0).reshape([1, 1, 1, 1]);
+                // Repeated over a state once a shape, not once a state: a 27B's 96 states have two. The
+                // `or` makes the repeated flag a tensor of its own; a view of it would be made again by
+                // every fill that reads it.
+                let mut masks: Vec<Tensor<B, 4, Bool>> = Vec::new();
                 for s in &mut recurrent {
                     let shape = s.dims();
-                    *s = s.clone().mask_fill(fresh.clone().expand(shape), 0.0);
+                    let made = masks.iter().find(|m| m.dims() == shape).cloned();
+                    let mask = made.unwrap_or_else(|| {
+                        let repeated = fresh.clone().expand(shape);
+                        masks.push(repeated.clone().bool_or(repeated));
+                        masks[masks.len() - 1].clone()
+                    });
+                    *s = s.clone().mask_fill(mask, 0.0);
                 }
                 mask.then(|| self.padding_after(cfg, last, t))
             }

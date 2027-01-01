@@ -161,12 +161,69 @@ pub(in crate::tensor) fn choice(
     }
 }
 
+/// How a measured product's units may share their reads: what its candidates are made with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sharing {
+    /// How a pulled candidate's `A` is pulled; `None`: none is.
+    pub pull: Option<Reuse>,
+    /// The columns and whole rows of the grid the units make
+    /// ([`crate::tile_op::distribute::grid_of`]), whose blocks ([`grid_blocks`]) are timed with `B`
+    /// multicast; `None`: nothing is.
+    pub grid: Option<[usize; 2]>,
+}
+
+/// `B` read once a grid column and multicast down it, each unit reading its own `A`.
+const B_DOWN: Reuse = Reuse::Multicast { a: false, b: true };
+
+/// The `K` chunks of a [`grid_blocks`] candidate, at most: the longer pays fewer reloads of its few rows.
+const GRID_KQS: [usize; 2] = [16, 8];
+
+/// The widths of a `K` chunk's [`grid_blocks`], the widest that fit.
+const GRID_WIDTHS: usize = 2;
+
+/// The width of a block of `nt` columns that a grid row of `width` units takes in `rounds` blocks a unit.
+fn grid_width(nt: usize, width: usize, rounds: usize) -> usize {
+    nt.div_ceil(width * rounds)
+}
+
+/// The blocks of `q`'s product that fill a grid of units ([`Sharing::grid`]): block rows as many as grid
+/// rows and columns a whole number of rounds of its width, so that with `B` multicast ([`B_DOWN`])
+/// every unit runs. A block of a few rows reads much of `B` for each, which is why
+/// [`MEASURED_BLOCKS`] are 4-8 rows high and a chunk of 8 tile rows then has work for half the units:
+/// a 27B's 256-row `down` (`[8, 544, 160]` tiles, BF16 x BFP4) took 990 us on 46 of 116 and 394 as
+/// `[1, 16, 14]` on 96, its `B` read once.
+fn grid_blocks(q: &BlockQuestion, [width, height]: [usize; 2]) -> Vec<BlockChoice> {
+    let [mt, kt, nt] = q.tiles;
+    if width < 2 || height < 2 {
+        return Vec::new();
+    }
+    let mb = mt.div_ceil(height);
+    let mut out = Vec::new();
+    for kq in GRID_KQS.into_iter().filter_map(|kq| even_chunks(kt, kq)) {
+        let mut widths: Vec<usize> = (1..=nt.div_ceil(width))
+            .map(|rounds| grid_width(nt, width, rounds))
+            .collect();
+        widths.dedup();
+        let fit = widths
+            .into_iter()
+            .map(|nb| BlockChoice {
+                block: [mb, kq, nb],
+                reuse: B_DOWN,
+            })
+            .filter(|c| block_stream_fits(q, c.block) && !out.contains(c))
+            .take(GRID_WIDTHS);
+        out.extend(fit.collect::<Vec<_>>());
+    }
+    out
+}
+
 /// What [`BlockStream::Measured`] times first for `q`: [`BlockStream::Auto`]'s block, unpulled
 /// and pulled, then [`MEASURED_BLOCKS`] (and [`SHORT_MEASURED_BLOCKS`] for a short chunk's),
-/// each `kq` the longest at most its own whose chunks a job are even here, those that fit ([`block_stream_fits`]). A pulled one runs with `pull`
-/// (`None`: the session shares nothing, and none is pulled). Empty where `Auto` blocks nothing:
-/// the other paths run, measured or not.
-pub fn block_stream_candidates(q: &BlockQuestion, pull: Option<Reuse>) -> Vec<BlockChoice> {
+/// each `kq` the longest at most its own whose chunks a job are even here, those that fit
+/// ([`block_stream_fits`]), then those that fill the grid ([`grid_blocks`]). A pulled one runs with
+/// `share.pull` (`None`: the session shares nothing, and none is pulled). Empty where `Auto` blocks
+/// nothing: the other paths run, measured or not.
+pub fn block_stream_candidates(q: &BlockQuestion, share: Sharing) -> Vec<BlockChoice> {
     let Some((first, _)) = block_stream_plan(
         BlockStream::Auto,
         q.tiles,
@@ -196,22 +253,56 @@ pub fn block_stream_candidates(q: &BlockQuestion, pull: Option<Reuse>) -> Vec<Bl
         .into_iter()
         .chain(listed)
     {
-        if let Some(c) = choice(block, pulled, pull) {
+        if let Some(c) = choice(block, pulled, share.pull) {
             if !out.contains(&c) && block_stream_fits(q, block) {
                 out.push(c);
             }
         }
     }
+    out.extend(
+        share
+            .grid
+            .map_or_else(Vec::new, |grid| grid_blocks(q, grid)),
+    );
     out
 }
 
+/// The blocks one step from `c`, which fills the grid `[width, _]` with `B` multicast, that do too and
+/// fit `q`: a round of the width more or fewer, the next `K` chunk below and above, and `c` with `A`
+/// multicast along the grid's rows or not.
+fn grid_neighbours(q: &BlockQuestion, c: BlockChoice, [width, _]: [usize; 2]) -> Vec<BlockChoice> {
+    let ([mb, kq, nb], nt) = (c.block, q.tiles[2]);
+    let rounds = nt.div_ceil(width * nb);
+    let a = matches!(c.reuse, Reuse::Multicast { a: true, .. });
+    let other = BlockChoice {
+        reuse: Reuse::Multicast { a: !a, b: true },
+        ..c
+    };
+    let kqs = [
+        MEASURE_KQS.iter().rev().find(|&&k| k < kq),
+        MEASURE_KQS.iter().find(|&&k| k > kq),
+    ];
+    let widths = [rounds.checked_sub(1).filter(|&r| r > 0), Some(rounds + 1)];
+    let stepped = (kqs.into_iter().flatten().map(|&k| [mb, k, nb]))
+        .chain((widths.into_iter().flatten()).map(|r| [mb, kq, grid_width(nt, width, r)]))
+        .map(|block| BlockChoice { block, ..c });
+    std::iter::once(other)
+        .chain(stepped)
+        .filter(|n| *n != c && block_stream_fits(q, n.block))
+        .collect()
+}
+
 /// The blocks one step from `c` that fit `q`: the next side or chunk below and above each of
-/// `mb`, `kq` and `nb` ([`MEASURE_SIDES`], [`MEASURE_KQS`]), and `c` with `A` pulled or not.
+/// `mb`, `kq` and `nb` ([`MEASURE_SIDES`], [`MEASURE_KQS`]), and `c` with `A` pulled or not. Of a block
+/// with an operand multicast, those that fill the grid too ([`grid_blocks`]).
 pub fn block_stream_neighbours(
     q: &BlockQuestion,
     c: BlockChoice,
-    pull: Option<Reuse>,
+    share: Sharing,
 ) -> Vec<BlockChoice> {
+    if let (Reuse::Multicast { .. }, Some(grid)) = (c.reuse, share.grid) {
+        return grid_neighbours(q, c, grid);
+    }
     let steps = |v: usize, grid: &[usize]| {
         [
             grid.iter().rev().find(|&&g| g < v).copied(),
@@ -232,7 +323,7 @@ pub fn block_stream_neighbours(
     }
     blocks
         .into_iter()
-        .filter_map(|(block, pulled)| choice(block, pulled, pull))
+        .filter_map(|(block, pulled)| choice(block, pulled, share.pull))
         .filter(|n| block_stream_fits(q, n.block))
         .collect()
 }
@@ -403,4 +494,76 @@ pub fn block_stream_choice(
 ) -> Option<BlockStreamShape> {
     crate::l1::unnoted(|| block_stream_plan(mode, tiles, units, other_us, route, fidelity))
         .map(|(s, _)| s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tensix_isa::format::TileFormat;
+
+    /// A 256-row chunk's products in a 27B, `K` and `N` in tiles, and the block that gate cards found
+    /// far ahead of the listed ones, on their grid of 12 columns and 9 whole rows.
+    const GRID: [usize; 2] = [12, 9];
+
+    fn question([kt, nt]: [usize; 2], b: TileFormat) -> BlockQuestion {
+        let route = SrcRoute::edges(TileFormat::BF16, b).unwrap();
+        let dims = [8, kt, nt].map(|t| t * 32);
+        product_question(dims, [false; 2], route, Fidelity::HiFi4, 116, true)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Whether `block` gives the units of `GRID` whole rounds: as many block rows as fit its rows, and no
+    /// round of its width short by more than the last block column's rounding.
+    fn fills(q: &BlockQuestion, [mb, _, nb]: [usize; 3]) -> bool {
+        let [mt, _, nt] = q.tiles;
+        let rounds = nt.div_ceil(nb * GRID[0]);
+        mt.div_ceil(mb) <= GRID[1] && nb == nt.div_ceil(GRID[0] * rounds)
+    }
+
+    #[test]
+    fn the_blocks_of_a_grid_fill_it_and_multicast_b() {
+        for (dims, b, best) in [
+            ([544, 160], TileFormat::BFP4, [1, 16, 14]),
+            ([160, 1088], TileFormat::BFP4, [1, 8, 23]),
+            ([192, 160], TileFormat::BFP8, [1, 16, 14]),
+        ] {
+            let q = question(dims, b);
+            let grid = grid_blocks(&q, GRID);
+            for c in &grid {
+                assert_eq!(c.reuse, B_DOWN);
+                assert!(fills(&q, c.block), "{dims:?}: {c:?}");
+            }
+            // Listed only where the session shares over a grid, after what was listed before.
+            let share = Sharing {
+                pull: None,
+                grid: Some(GRID),
+            };
+            let alone = block_stream_candidates(&q, Sharing::default());
+            let listed = block_stream_candidates(&q, share);
+            assert_eq!(listed, [alone, grid.clone()].concat());
+            // The best is listed or one step away.
+            let near = grid
+                .iter()
+                .flat_map(|&c| block_stream_neighbours(&q, c, share));
+            let mut reach = grid.iter().copied().chain(near);
+            assert!(reach.any(|c| c.block == best), "{dims:?}: {grid:?}");
+            // A climb from one stays on the grid, and also tries `A` along its rows.
+            for &c in &grid {
+                let near = block_stream_neighbours(&q, c, share);
+                assert!(near.iter().all(|n| fills(&q, n.block)), "{c:?}: {near:?}");
+                assert!(near.iter().any(
+                    |n| n.block == c.block && n.reuse == Reuse::Multicast { a: true, b: true }
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn a_grid_of_one_row_or_column_shares_nothing() {
+        let q = question([544, 160], TileFormat::BFP4);
+        for grid in [[116, 1], [1, 116], [0, 0]] {
+            assert_eq!(grid_blocks(&q, grid), []);
+        }
+    }
 }

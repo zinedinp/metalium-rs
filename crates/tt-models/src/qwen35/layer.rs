@@ -4,7 +4,7 @@ use burn::module::Module;
 use burn::nn::Linear;
 use burn::tensor::activation::silu;
 use burn::tensor::backend::Backend;
-use burn::tensor::{Bool, Tensor};
+use burn::tensor::{Bool, DType, Tensor};
 
 use super::attention::{GatedAttention, Reads};
 use super::config::Qwen35Config;
@@ -12,7 +12,7 @@ use super::delta_net::GatedDeltaNet;
 use super::projection::{concat, split_columns};
 use super::LayerState;
 use crate::kv_cache::FixedWrite;
-use crate::nn::{linear, project, CenteredNorm};
+use crate::nn::{linear, project_into, CenteredNorm};
 use crate::rope::Rope;
 
 #[derive(Module, Debug)]
@@ -22,6 +22,10 @@ pub struct Mlp<B: Backend> {
     down_proj: Linear<B>,
     /// `gate|up` as one `[hidden, 2 ff]` matrix, the two then `None` ([`Qwen35::prepared`]).
     pub(super) gate_up: Option<Linear<B>>,
+    /// The dtype its products read their activations in, rounded once where they are made;
+    /// `None`: the stream's. [`Qwen35::set_operand`](super::Qwen35::set_operand). Not a parameter.
+    #[module(skip)]
+    pub(super) operand: Option<DType>,
 }
 
 /// One decoder layer: exactly one of `linear_attn` and `self_attn` is present
@@ -33,6 +37,10 @@ pub struct Layer<B: Backend> {
     pub(super) self_attn: Option<GatedAttention<B>>,
     pub(super) post_attention_layernorm: CenteredNorm<B>,
     pub(super) mlp: Mlp<B>,
+    /// The dtype its products read their activations in, rounded once where they are made;
+    /// `None`: the stream's. [`Qwen35::set_operand`](super::Qwen35::set_operand). Not a parameter.
+    #[module(skip)]
+    pub(super) operand: Option<DType>,
 }
 
 impl<B: Backend> Mlp<B> {
@@ -43,21 +51,32 @@ impl<B: Backend> Mlp<B> {
             up_proj: Some(linear(hidden, ff, device)),
             down_proj: linear(ff, hidden, device),
             gate_up: None,
+            operand: None,
         }
     }
 
-    pub(crate) fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+    /// The output in `stream`, whatever `x` is in.
+    pub(crate) fn forward(&self, x: Tensor<B, 3>, stream: DType) -> Tensor<B, 3> {
         let (gate, up) = match (&self.gate_up, &self.gate_proj, &self.up_proj) {
             (Some(gate_up), _, _) => {
-                let y = project(x, gate_up);
+                let y = project_into(x, gate_up, stream);
                 let ff = y.dims()[2] / 2;
                 let [gate, up] = split_columns(y, [0, ff]);
                 (gate, up)
             }
-            (None, Some(gate), Some(up)) => (project(x.clone(), gate), project(x, up)),
+            (None, Some(gate), Some(up)) => (
+                project_into(x.clone(), gate, stream),
+                project_into(x, up, stream),
+            ),
             _ => unreachable!("the MLP's products, fused or apart"),
         };
-        project(silu(gate) * up, &self.down_proj)
+        let hidden = match self.operand {
+            // Rounded once where it is made (`burn_tt::silu_mul_as`).
+            Some(dtype) if dtype != stream => burn_tt::silu_mul_as(&gate, &up, dtype)
+                .unwrap_or_else(|| (silu(gate) * up).cast(dtype)),
+            _ => silu(gate) * up,
+        };
+        project_into(hidden, &self.down_proj, stream)
     }
 
     /// `gate|up` as one product.
@@ -109,6 +128,19 @@ impl<B: Backend> Layer<B> {
             self_attn: full.then(|| GatedAttention::new(cfg, device)),
             post_attention_layernorm: CenteredNorm::new(cfg.hidden, cfg.eps, device),
             mlp: Mlp::new(cfg.hidden, cfg.ff, device),
+            operand: None,
+        }
+    }
+
+    /// Every product's activations read in `operand` ([`Qwen35::set_operand`](super::Qwen35::set_operand)).
+    pub(super) fn set_operand(&mut self, operand: Option<DType>) {
+        self.operand = operand;
+        self.mlp.operand = operand;
+        if let Some(net) = &mut self.linear_attn {
+            net.operand = operand;
+        }
+        if let Some(attn) = &mut self.self_attn {
+            attn.operand = operand;
         }
     }
 
@@ -120,7 +152,7 @@ impl<B: Backend> Layer<B> {
         start: usize,
         state: &mut LayerState<B>,
     ) -> Tensor<B, 3> {
-        let h = self.input_layernorm.forward(x.clone());
+        let h = self.input_layernorm.forward_as(x.clone(), self.operand);
         let mixed = match (state, &self.linear_attn, &self.self_attn) {
             (LayerState::Recurrent { conv, s }, Some(net), None) => {
                 net.forward(cfg, h, conv, s, None, false)
@@ -131,8 +163,11 @@ impl<B: Backend> Layer<B> {
             _ => unreachable!("a layer's state is of its mixer's kind"),
         };
         let x = x + mixed;
-        let h = self.post_attention_layernorm.forward(x.clone());
-        x + self.mlp.forward(h)
+        let h = self
+            .post_attention_layernorm
+            .forward_as(x.clone(), self.operand);
+        let stream = x.dtype();
+        x + self.mlp.forward(h, stream)
     }
 
     /// [`Self::forward`] over a [`HybridCache`]: the layer's state tensors in (`state`, its two:
@@ -146,7 +181,7 @@ impl<B: Backend> Layer<B> {
         at: &FixedAt<B>,
         fast: Fast,
     ) -> (Tensor<B, 3>, [Tensor<B, 4>; 2]) {
-        let h = self.input_layernorm.forward(x.clone());
+        let h = self.input_layernorm.forward_as(x.clone(), self.operand);
         let [a, b] = state;
         let (mixed, state) = match (&self.linear_attn, &self.self_attn) {
             (Some(net), None) => {
@@ -163,8 +198,11 @@ impl<B: Backend> Layer<B> {
             _ => unreachable!("a layer has one mixer"),
         };
         let x = x + mixed;
-        let h = self.post_attention_layernorm.forward(x.clone());
-        (x + self.mlp.forward(h), state)
+        let h = self
+            .post_attention_layernorm
+            .forward_as(x.clone(), self.operand);
+        let stream = x.dtype();
+        (x + self.mlp.forward(h, stream), state)
     }
 }
 

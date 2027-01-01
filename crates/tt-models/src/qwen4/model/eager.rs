@@ -147,7 +147,10 @@ impl<B: Backend> Qwen4<B> {
             (None, chunks) => dense_experts(self.layout(), chunks, flat, &routing, &swiglu),
         };
         let _shared = section::<B>(&dev, "shared");
-        let shared = moe.shared_expert.forward(x.clone()).cast(DType::F32);
+        let shared = moe
+            .shared_expert
+            .forward(x.clone(), x.dtype())
+            .cast(DType::F32);
         let gate = sigmoid(project(x, &moe.shared_expert_gate).cast(DType::F32));
         routed.reshape([n, t, h]) + gate * shared
     }

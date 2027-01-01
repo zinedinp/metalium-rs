@@ -13,7 +13,7 @@ use super::delta_rule::{
 use super::layer::{Padding, Rows};
 use super::norm::GatedNorm;
 use super::projection::{concat, split_columns};
-use crate::nn::{linear, project};
+use crate::nn::{linear, project_into};
 use crate::short_conv::After;
 
 /// A Gated DeltaNet: linear attention with a recurrent state per value head.
@@ -50,6 +50,10 @@ pub struct GatedDeltaNet<B: Backend> {
     k_scale_heads: Option<Param<Tensor<B, 1>>>,
     norm: GatedNorm<B>,
     out_proj: Linear<B>,
+    /// The dtype its products read their activations in, rounded once where they are made;
+    /// `None`: the stream's. [`Qwen35::set_operand`](super::Qwen35::set_operand). Not a parameter.
+    #[module(skip)]
+    pub(super) operand: Option<DType>,
 }
 
 /// `softplus(x) = log(1 + exp(x))`, and `x` itself above 20, as `torch.nn.functional.softplus`
@@ -98,6 +102,7 @@ impl<B: Backend> GatedDeltaNet<B> {
             dt_bias: Param::from_tensor(Tensor::ones([vh], device)),
             norm: GatedNorm::new(cfg.linear_v_dim, cfg.eps, cfg.output_gate, device),
             out_proj: linear(cfg.value_dim(), h, device),
+            operand: None,
         }
     }
 
@@ -128,7 +133,7 @@ impl<B: Backend> GatedDeltaNet<B> {
 
     /// The products of `x` (`[1, t, hidden]`): the convolution's inputs, the output gate, the
     /// write strength's and the decay's logits.
-    fn project_in(&self, cfg: &Qwen35Config, x: Tensor<B, 3>) -> [Tensor<B, 3>; 4] {
+    fn project_in(&self, cfg: &Qwen35Config, x: Tensor<B, 3>, stream: DType) -> [Tensor<B, 3>; 4] {
         fn part<B: Backend>(p: Option<&Linear<B>>) -> &Linear<B> {
             p.expect("the in-projections, fused or apart")
         }
@@ -136,13 +141,13 @@ impl<B: Backend> GatedDeltaNet<B> {
             Some(w) => {
                 let (c, v) = (cfg.conv_dim(), cfg.value_dim());
                 let vh = cfg.linear_v_heads;
-                split_columns(project(x, w), [0, c, c + v, c + v + vh])
+                split_columns(project_into(x, w, stream), [0, c, c + v, c + v + vh])
             }
             None => [
-                project(x.clone(), part(self.in_proj_qkv.as_ref())),
-                project(x.clone(), part(self.in_proj_z.as_ref())),
-                project(x.clone(), part(self.in_proj_b.as_ref())),
-                project(x, part(self.in_proj_a.as_ref())),
+                project_into(x.clone(), part(self.in_proj_qkv.as_ref()), stream),
+                project_into(x.clone(), part(self.in_proj_z.as_ref()), stream),
+                project_into(x.clone(), part(self.in_proj_b.as_ref()), stream),
+                project_into(x, part(self.in_proj_a.as_ref()), stream),
             ],
         }
     }
@@ -359,12 +364,16 @@ impl<B: Backend> GatedDeltaNet<B> {
         rows: Rows<'_, B>,
         blocks: bool,
     ) -> (Tensor<B, 3>, Option<Tensor<B, 3>>) {
-        let stream = x.dtype();
+        // An operand rounded for the products is read in F32 by everything after them.
+        let stream = match self.operand {
+            Some(_) => DType::F32,
+            None => x.dtype(),
+        };
         // The model's sections (`burn_tt::profile::section`, `TT_SECTIONS=1`; nothing otherwise).
         let dev = x.device();
         let section = |name| burn_tt::profile::section::<B>(&dev, name);
         let in_section = section("deltanet.in");
-        let [qkv, z, b, a] = self.project_in(cfg, x);
+        let [qkv, z, b, a] = self.project_in(cfg, x, stream);
         drop(in_section);
         let conv_section = section("deltanet.conv");
         let after = match rows {
@@ -389,7 +398,7 @@ impl<B: Backend> GatedDeltaNet<B> {
             let _out = section("deltanet.out");
             let out = out.cast(stream);
             let out = self.norm.forward_grouped(out, z, cfg.linear_v_heads);
-            return (project(out, &self.out_proj), held);
+            return (self.project_out(out, stream), held);
         }
         let [n, t, _] = mixed.dims();
         let keys = |x: Tensor<B, 3>| x.reshape([n, t, cfg.linear_k_heads, cfg.linear_k_dim]);
@@ -507,7 +516,16 @@ impl<B: Backend> GatedDeltaNet<B> {
             let y = self.norm.forward(out.cast(stream), z);
             y.reshape([n, t, value_dim])
         };
-        project(normed, &self.out_proj)
+        self.project_out(normed, stream)
+    }
+
+    /// The gated norm's output projected, rounded for the product where it is made.
+    fn project_out(&self, normed: Tensor<B, 3>, stream: DType) -> Tensor<B, 3> {
+        let normed = match self.operand {
+            Some(dtype) if dtype != normed.dtype() => normed.cast(dtype),
+            _ => normed,
+        };
+        project_into(normed, &self.out_proj, stream)
     }
 }
 

@@ -10,7 +10,7 @@ use burn::tensor::{DType, Tensor};
 
 use super::cache::Write;
 use super::config::LlamaConfig;
-use crate::nn::{linear, project, read_to, repeat_kv, write_at};
+use crate::nn::{linear, project_into, read_to, repeat_kv, write_at};
 use crate::rope::Rope;
 
 pub(super) fn rms_norm<B: Backend>(cfg: &LlamaConfig, device: &B::Device) -> RmsNorm<B> {
@@ -136,29 +136,6 @@ pub struct Layer<B: Backend> {
 /// (`"layers.3.attn_in"`, `attn_ctx`, `mlp_in` and `mlp_hidden`), so a precision plan can hold an
 /// activation in another format ([`crate::quant`]) and a quantizer can see it (`tt-quant`).
 pub type ActFn<B> = std::sync::Arc<dyn Fn(&str, Tensor<B, 3>) -> Tensor<B, 3> + Send + Sync>;
-
-/// [`project`] with its result in `stream` where `x` is in another dtype (a BF16 operand of an F32
-/// stream, [`Llama::operand`]): `x`'s values multiplied in the weight's dtype and the result cast
-/// to `stream`, bit for bit; on the card one product reading `x` as it lies
-/// (`burn_tt::matmul_as`).
-pub(crate) fn project_into<B: Backend>(
-    x: Tensor<B, 3>,
-    linear: &Linear<B>,
-    stream: DType,
-) -> Tensor<B, 3> {
-    if x.dtype() == stream {
-        return project(x, linear);
-    }
-    let weight = linear.weight.val();
-    let y = burn_tt::matmul_as(&x, &weight, stream).unwrap_or_else(|| {
-        let dtype = weight.dtype();
-        Tensor::matmul(x.cast(dtype), weight.unsqueeze()).cast(stream)
-    });
-    match &linear.bias {
-        Some(b) => y + b.val().cast(stream).unsqueeze(),
-        None => y,
-    }
-}
 
 /// What every layer of a pass reads.
 pub(super) struct Pass<'a, B: Backend> {

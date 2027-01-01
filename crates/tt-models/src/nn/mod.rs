@@ -13,7 +13,7 @@ mod norm;
 pub(crate) use copy::{FilledIn, Values};
 pub(crate) use kv::{read_to, write_at};
 pub use kv::{repeat_kv, KeyValues};
-pub(crate) use linear::{linear, linear_with_bias, project};
+pub(crate) use linear::{linear, linear_with_bias, project, project_into};
 pub(crate) use mapper::{ToF32, ToF32OnHost};
 pub use mlp::Mlp;
 pub(crate) use norm::rms;

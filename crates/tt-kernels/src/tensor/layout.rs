@@ -27,7 +27,7 @@ pub enum Layout {
 
 /// A weight laid by column may take one part in this many more than interleaved
 /// ([`Layout::for_weight`]).
-const COLUMN_SLACK: usize = 256;
+const COLUMN_SLACK: usize = 64;
 
 impl Layout {
     /// How a weight of `[rows, cols]` tiles over `n` channels is laid when `wanted`: by column
@@ -36,7 +36,7 @@ impl Layout {
     /// of `n` leaves up to a column a channel empty (a weight's bytes held once, plus that, which
     /// grows with the model: the 135M's 18-column weights took 38 MB more); such a weight stays
     /// interleaved, but for one of so many columns that the empty ones are nothing beside it (half a
-    /// vocabulary of 202,048: 3,157 columns, 0.1% more).
+    /// vocabulary of 202,048: 3,157 columns, 0.1% more; a 27B's joined DeltaNet input: 515 columns, 1%).
     ///
     /// A weight of fewer columns than channels is laid by column too: on one channel a column
     /// ([`DramAlloc::alloc_laid`]), `rows` slots on each of `cols` channels, its bytes once. A

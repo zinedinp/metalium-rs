@@ -113,4 +113,20 @@ impl<B: Backend> CenteredNorm<B> {
         }
         (rms(x, self.eps) * scale.unsqueeze::<D>()).cast(dtype)
     }
+
+    /// [`Self::forward`], rounded once to `operand` where it is given (the dtype the products after it
+    /// read their activations in): bit for bit the norm cast, on the card one op (`burn_tt::rms_norm_as`).
+    pub(crate) fn forward_as<const D: usize>(
+        &self,
+        x: Tensor<B, D>,
+        operand: Option<DType>,
+    ) -> Tensor<B, D> {
+        match operand {
+            Some(dtype) if dtype != x.dtype() => {
+                burn_tt::rms_norm_as(&x, &self.scale(), self.eps, dtype)
+                    .unwrap_or_else(|| self.forward(x).cast(dtype))
+            }
+            _ => self.forward(x),
+        }
+    }
 }

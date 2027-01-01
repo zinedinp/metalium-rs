@@ -52,30 +52,32 @@ fn a_placement_allocated_after_a_snapshot_was_free_then() {
 /// at most one column a channel. A row view names the same slots; its reference carries the
 /// layout; a grid laid by column is refused a reference under another width.
 /// A weight is laid by column only where that takes no more slots a channel than
-/// interleaved, or a part in 256 more: the 1.7B's and Qwen3.5-4B's weights (columns a multiple of 8), not the 135M's
+/// interleaved, or a part in 64 more: the 1.7B's and Qwen3.5-4B's weights (columns a multiple of 8), not the 135M's
 /// 18 columns, nor any column count on a 7-channel chip that leaves a channel's region short.
 #[test]
 fn a_weight_is_laid_by_column_only_where_it_takes_hardly_more_gddr() {
     let (by, flat) = (Layout::ByColumn, Layout::Interleaved);
     for (grid, n, want) in [
-        ([64, 192], 8, by),     // the 1.7B's `qkv`
-        ([256, 64], 8, by),     // its `down`
-        ([80, 288], 8, by),     // Qwen3.5-4B's
-        ([18, 18], 8, flat),    // the 135M's `q`: 3 columns a channel, 2 on six of them
-        ([18, 48], 8, by),      // its `gate`
-        ([64, 64], 7, flat),    // 10 columns a channel against 586 slots
-        ([64, 70], 7, by),      // whole columns on every channel
-        ([1, 5], 8, by),        // one row: as many slots as interleaved
-        ([144, 2], 8, by),      // Inkling's message gates' `D`: a channel a column
-        ([72, 4], 8, by),       // its router
-        ([96, 5], 8, by),       // fewer columns than channels
-        ([96, 9], 8, flat),     // more: 2 columns a channel on one, 1 on seven
-        ([208, 3157], 8, by),   // half a head of 202,048 columns: 395 a channel for 394.6
-        ([208, 1020], 8, flat), // 128 for 127.5: over a part in 256
-        ([64, 6], 7, by),       // a 7-channel chip's narrow weight
-        ([0, 8], 8, flat),      // nothing to hold (`alloc_laid` refuses it by column)
-        ([0, 2], 8, flat),      // nothing to hold, narrow
-        ([4, 8], 0, flat),      // no channels
+        ([64, 192], 8, by),    // the 1.7B's `qkv`
+        ([256, 64], 8, by),    // its `down`
+        ([80, 288], 8, by),    // Qwen3.5-4B's
+        ([18, 18], 8, flat),   // the 135M's `q`: 3 columns a channel, 2 on six of them
+        ([18, 48], 8, by),     // its `gate`
+        ([64, 64], 7, flat),   // 10 columns a channel against 586 slots
+        ([64, 70], 7, by),     // whole columns on every channel
+        ([1, 5], 8, by),       // one row: as many slots as interleaved
+        ([144, 2], 8, by),     // Inkling's message gates' `D`: a channel a column
+        ([72, 4], 8, by),      // its router
+        ([96, 5], 8, by),      // fewer columns than channels
+        ([96, 9], 8, flat),    // more: 2 columns a channel on one, 1 on seven
+        ([208, 3157], 8, by),  // half a head of 202,048 columns: 395 a channel for 394.6
+        ([160, 515], 8, by),   // a 27B's joined DeltaNet input: 65 for 64.4, a part in 103
+        ([208, 500], 8, by),   // 63 for 62.5
+        ([208, 330], 8, flat), // 42 for 41.25: over a part in 64
+        ([64, 6], 7, by),      // a 7-channel chip's narrow weight
+        ([0, 8], 8, flat),     // nothing to hold (`alloc_laid` refuses it by column)
+        ([0, 2], 8, flat),     // nothing to hold, narrow
+        ([4, 8], 0, flat),     // no channels
         ([usize::MAX, 9], 8, flat),
     ] {
         assert_eq!(Layout::for_weight(by, grid, n), want, "{grid:?} over {n}");
@@ -86,7 +88,7 @@ fn a_weight_is_laid_by_column_only_where_it_takes_hardly_more_gddr() {
         );
         if want == by && n > 0 {
             // Each channel's region: whole columns, `cols.div_ceil(n)` of them, or a narrow
-            // weight's one on each of `cols` channels: a part in 256 more slots than
+            // weight's one on each of `cols` channels: a part in 64 more slots than
             // interleaved's at most.
             let [rows, cols] = grid;
             let (k, per) = match cols < n {
@@ -94,7 +96,7 @@ fn a_weight_is_laid_by_column_only_where_it_takes_hardly_more_gddr() {
                 false => (n, cols.div_ceil(n) * rows),
             };
             let flat = (rows * cols).div_ceil(n) * n;
-            assert!(k * per <= flat + flat / 256, "{grid:?} over {n}");
+            assert!(k * per <= flat + flat / 64, "{grid:?} over {n}");
         }
     }
 }

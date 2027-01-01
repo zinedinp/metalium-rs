@@ -143,6 +143,9 @@ pub struct Qwen35<B: Backend> {
     /// The KV cache stored block-float ([`crate::quant::WeightOptions::kv_block_float`]): what
     /// [`FixedShapeDecoder::new_cache`] does to a new cache's keys and values. Not a parameter.
     kv_store: Option<kv_store::KvStore>,
+    /// The dtype every product reads its activations in ([`Self::set_operand`]). Not a parameter.
+    #[module(skip)]
+    operand: Option<DType>,
     /// The fewest chunk rows attended as the online attention. Not a parameter.
     online_rows: Option<usize>,
 }
@@ -171,6 +174,7 @@ impl<B: Backend> Qwen35<B> {
             setup: String::new(),
             host: None,
             kv_store: None,
+            operand: None,
             online_rows: None,
             stream: None,
             kv: None,
