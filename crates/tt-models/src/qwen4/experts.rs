@@ -1,8 +1,13 @@
-//! Qwen4's routed experts as the FP8 checkpoint stores them: one tensor per expert and projection,
-//! `layers.{l}.mlp.experts.{e}.{gate,up,down}_proj.weight` (F8_E4M3, `[out, in]`), each with F32
-//! `weight_scale_inv` blocks of `[128, 128]`. They stay in the memory-mapped shards, and an expert
-//! is dequantised (`e4m3 * scale`, one F32 rounding: [`crate::fp8::dequantize_blocks`]) only when a
-//! token is routed to it. 256 experts a layer, 40 layers: 31 GB as FP8, 129 GB as F32.
+//! Qwen4's routed experts as a checkpoint stores them, read in place from the memory-mapped shards
+//! and made F32 only when a token is routed to one. 256 experts a layer, 40 layers: 31 GB as FP8, 64 GB
+//! as BF16, 129 GB as F32. Two forms, told apart by their tensors' names:
+//!
+//! - **FP8**, a tensor an expert and projection: `layers.{l}.mlp.experts.{e}.{gate,up,down}_proj.weight`
+//!   (F8_E4M3, `[out, in]`), each with F32 `weight_scale_inv` blocks of `[128, 128]` (`e4m3 * scale`,
+//!   one F32 rounding: [`BlockScaled`]);
+//! - **BF16**, two tensors a layer: `layers.{l}.mlp.experts.gate_up_proj` (`[experts, 2 ff, hidden]`, an
+//!   expert's gate and then its up) and `.down_proj` (`[experts, hidden, ff]`), as `transformers` keeps
+//!   them and a fine-tune of it writes them.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -10,7 +15,7 @@ use std::path::PathBuf;
 
 use super::Qwen4Config;
 use crate::expert_bank::{ExpertMatrix, PackedExperts};
-use crate::fp8::BlockScaled;
+use crate::fp8::{bf16, BlockScaled};
 use crate::load::{LoadError, MappedFile};
 
 /// FP8 weights' block of rows and columns per scale.
@@ -19,14 +24,15 @@ const BLOCK: [usize; 2] = [128, 128];
 /// The routed experts of every layer, or of a run of them, each dequantised when asked for.
 pub type ExpertBank = crate::expert_bank::ExpertBank<CheckpointExperts>;
 
-/// Where one projection lies: its values' file and offset, and its scales.
+/// Where one projection, `[rows, cols]` in the file, lies: its values' file and offset, and the scales of
+/// one in FP8; `None`: BF16.
 #[derive(Clone, Debug)]
 struct Packed {
     file: usize,
     offset: usize,
     rows: usize,
     cols: usize,
-    scales: Vec<f32>,
+    scales: Option<Vec<f32>>,
 }
 
 /// The routed experts packed in the memory-mapped checkpoint.
@@ -41,14 +47,38 @@ pub struct CheckpointExperts {
 }
 
 impl CheckpointExperts {
-    /// The matrix as the file has it, `[out, in]`.
-    fn matrix(&self, matrix: ExpertMatrix) -> BlockScaled<'_> {
-        let p = &self.experts[matrix.layer - self.first][matrix.expert][matrix.proj as usize];
+    /// The matrix as an FP8 file has it, `[out, in]`.
+    fn scaled<'a>(&'a self, p: &'a Packed, scales: &'a [f32]) -> BlockScaled<'a> {
         BlockScaled {
             values: &self.maps[p.file][p.offset..][..p.rows * p.cols],
             size: [p.rows, p.cols],
-            scales: &p.scales,
+            scales,
             block: BLOCK,
+        }
+    }
+}
+
+/// The block of a BF16 matrix's transpose that is its columns `cs` by its rows `rs`, written as
+/// [`BlockScaled::dequantize_transposed`] writes one. `bytes` are the matrix's, `cols` values a row.
+fn transposed_bf16(
+    bytes: &[u8],
+    cols: usize,
+    [cs, rs]: [Range<usize>; 2],
+    out: &mut [f32],
+    stride: usize,
+) {
+    /// A square at a time, so that neither side strides over a page a value.
+    const SQUARE: usize = 32;
+    for r0 in rs.clone().step_by(SQUARE) {
+        for c0 in cs.clone().step_by(SQUARE) {
+            let (r1, c1) = ((r0 + SQUARE).min(rs.end), (c0 + SQUARE).min(cs.end));
+            for r in r0..r1 {
+                let line = &bytes[(r * cols + c0) * 2..(r * cols + c1) * 2];
+                for (c, v) in (c0..).zip(line.chunks_exact(2)) {
+                    let v = bf16(u16::from_le_bytes([v[0], v[1]]));
+                    out[(c - cs.start) * stride + r - rs.start] = v;
+                }
+            }
         }
     }
 }
@@ -75,8 +105,14 @@ impl PackedExperts for CheckpointExperts {
         stride: usize,
     ) {
         // The file's `[out, in]` transposed: its columns are the block's rows.
-        self.matrix(matrix)
-            .dequantize_transposed(rows, cols, out, stride);
+        let p = &self.experts[matrix.layer - self.first][matrix.expert][matrix.proj as usize];
+        if let Some(scales) = &p.scales {
+            return self
+                .scaled(p, scales)
+                .dequantize_transposed(rows, cols, out, stride);
+        }
+        let bytes = &self.maps[p.file][p.offset..][..p.rows * p.cols * 2];
+        transposed_bf16(bytes, p.cols, [rows, cols], out, stride);
     }
 }
 
@@ -110,7 +146,7 @@ impl ExpertBank {
                 if let Some(stem) = name.strip_suffix("_scale_inv") {
                     let v = t
                         .data()
-                        .chunks(4)
+                        .chunks_exact(4)
                         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                         .collect();
                     if t.dtype() == safetensors::Dtype::F32 {
@@ -129,7 +165,56 @@ impl ExpertBank {
         }
         let mut problems = Vec::new();
         let mut experts = Vec::with_capacity(stems.len());
+        // A layer's two BF16 tensors, where the checkpoint has them so: each expert's three matrices.
+        let joined = |stem: &str, problems: &mut Vec<String>| -> Option<Vec<[Packed; 3]>> {
+            let parts = [("gate_up_proj", 2 * ff, h), ("down_proj", h, ff)];
+            let named = parts.map(|(proj, ..)| format!("{stem}mlp.experts.{proj}"));
+            if !named.iter().any(|name| values.contains_key(name)) {
+                return None;
+            }
+            let found =
+                named
+                    .iter()
+                    .zip(parts)
+                    .map(|(name, (_, rows, cols))| match values.get(name) {
+                        Some(&(file, offset, ref shape, safetensors::Dtype::BF16))
+                            if shape == &[e, rows, cols] =>
+                        {
+                            Some((file, offset))
+                        }
+                        v => {
+                            let v = v.map(|v| (&v.2, v.3));
+                            problems
+                                .push(format!("'{name}': {v:?}, not BF16 [{e}, {rows}, {cols}]"));
+                            None
+                        }
+                    });
+            let found: Vec<Option<(usize, usize)>> = found.collect();
+            let [Some(gate_up), Some(down)] = found[..] else {
+                return Some(Vec::new());
+            };
+            // Matrix `n` of `[rows, cols]` in a tensor of such, one after another.
+            let at = |(file, offset): (usize, usize), n: usize, rows: usize, cols: usize| Packed {
+                file,
+                offset: offset + n * rows * cols * 2,
+                rows,
+                cols,
+                scales: None,
+            };
+            let expert = |x| {
+                [
+                    at(gate_up, 2 * x, ff, h),
+                    at(gate_up, 2 * x + 1, ff, h),
+                    at(down, x, h, ff),
+                ]
+            };
+            Some((0..e).map(expert).collect())
+        };
         for stem in &stems {
+            if let Some(row) = joined(stem, &mut problems) {
+                experts.push(row);
+                continue;
+            }
             let mut row = Vec::with_capacity(e);
             for x in 0..e {
                 let mut find = |proj: &str, rows: usize, cols: usize| {
@@ -146,7 +231,7 @@ impl ExpertBank {
                                 offset: *offset,
                                 rows,
                                 cols,
-                                scales: s.clone(),
+                                scales: Some(s.clone()),
                             })
                         }
                         (v, s) => {
@@ -263,6 +348,22 @@ mod tests {
         )
     }
 
+    /// Scales of another type, whose bytes are no whole number of F32s, are named as wrong.
+    #[test]
+    fn a_checkpoint_with_scales_of_another_type_is_refused() {
+        let name = "model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_inv";
+        let bytes = [1; 3];
+        let scales = safetensors::tensor::TensorView::new(safetensors::Dtype::U8, vec![3], &bytes);
+        let path = std::env::temp_dir().join(format!(
+            "qwen4-experts-test-{}-u8-scales.safetensors",
+            std::process::id()
+        ));
+        safetensors::serialize_to_file([(name, scales.unwrap())], None, &path).unwrap();
+        let opened = ExpertBank::open(std::slice::from_ref(&path), &super::super::QWEN4_TOY);
+        let _ = std::fs::remove_file(path);
+        assert!(matches!(opened.err(), Some(LoadError::Mismatch(_))));
+    }
+
     /// A bank that rounds gives a layer's dense matrices of the experts it gives one at a time.
     #[test]
     fn a_rounding_banks_dense_layer_is_its_rounded_experts() {
@@ -293,7 +394,9 @@ mod tests {
         let (bank, path) = bank(300, 96, 4, 2, false);
         // Each expert dequantised whole, then transposed.
         let by_expert = |matrix: ExpertMatrix| {
-            let packed = bank.packed().matrix(matrix);
+            let held = bank.packed();
+            let p = &held.experts[matrix.layer][matrix.expert][matrix.proj as usize];
+            let packed = held.scaled(p, p.scales.as_deref().expect("an FP8 expert"));
             let (w, [rows, cols]) = (packed.dequantized(), packed.size);
             (0..w.len())
                 .map(|i| w[i % rows * cols + i / rows])
@@ -305,6 +408,79 @@ mod tests {
             }
         }
         drop(bank);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// A BF16 checkpoint's two tensors a layer give each expert's own slice of them, transposed: an
+    /// expert's gate the first half of its rows in `gate_up_proj`, its up the second. Of another shape
+    /// they are refused by name.
+    #[test]
+    fn a_bf16_checkpoints_joined_tensors_are_its_experts() {
+        let (h, ff, e, layers) = (300, 96, 4, 2);
+        let mut cfg = super::super::QWEN4_TOY;
+        (
+            cfg.mixer.hidden,
+            cfg.expert_ff,
+            cfg.experts,
+            cfg.mixer.layers,
+        ) = (h, ff, e, layers);
+        let value = |layer: usize, down: bool, i: usize| {
+            let k = (i as u32).wrapping_mul(2_654_435) ^ (layer as u32 * 77 + u32::from(down) * 31);
+            // Any finite BF16: not every exponent bit set.
+            (k >> 7) as u16 & 0xbfff
+        };
+        let written = |ff: usize, name: &str| {
+            let tensors: Vec<(String, Vec<usize>, Vec<u8>)> = (0..layers)
+                .flat_map(|l| [(l, false), (l, true)])
+                .map(|(l, down)| {
+                    let (proj, shape) = match down {
+                        true => ("down_proj", vec![e, h, ff]),
+                        false => ("gate_up_proj", vec![e, 2 * ff, h]),
+                    };
+                    let n = shape.iter().product();
+                    let bytes = (0..n).flat_map(|i| value(l, down, i).to_le_bytes());
+                    let name = format!("model.language_model.layers.{l}.mlp.experts.{proj}");
+                    (name, shape, bytes.collect())
+                })
+                .collect();
+            let views = tensors.iter().map(|(n, s, b)| {
+                let bf16 = safetensors::Dtype::BF16;
+                let view = safetensors::tensor::TensorView::new(bf16, s.clone(), b);
+                (n.clone(), view.unwrap())
+            });
+            let path =
+                std::env::temp_dir().join(format!("qwen4-experts-{}-{name}", std::process::id()));
+            safetensors::serialize_to_file(views, None, &path).unwrap();
+            path
+        };
+        let path = written(ff, "bf16.safetensors");
+        let bank = ExpertBank::open(std::slice::from_ref(&path), &cfg).unwrap();
+        let by_expert = |m: ExpertMatrix| {
+            let down = m.proj == crate::expert_bank::ExpertProj::Down;
+            let (rows, cols) = if down { (h, ff) } else { (ff, h) };
+            let first = match down {
+                true => m.expert * rows * cols,
+                false => (2 * m.expert + m.proj as usize) * rows * cols,
+            };
+            let at = |i: usize| bf16(value(m.layer, down, first + i));
+            (0..rows * cols)
+                .map(|i| at(i % rows * cols + i / rows))
+                .collect()
+        };
+        for layer in 0..layers {
+            for range in [0..e, 1..3] {
+                assert_reads(&bank, layer, range, &by_expert);
+            }
+        }
+        drop(bank);
+        let _ = std::fs::remove_file(path);
+        let path = written(ff + 2, "bf16-wrong.safetensors");
+        let Some(LoadError::Mismatch(why)) =
+            ExpertBank::open(std::slice::from_ref(&path), &cfg).err()
+        else {
+            panic!("tensors of another shape taken")
+        };
+        assert!(why[0].contains("gate_up_proj"), "{why:?}");
         let _ = std::fs::remove_file(path);
     }
 }

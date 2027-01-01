@@ -9,28 +9,7 @@ use crate::emit;
 use tensix_isa::backend::ConfigWords;
 use tensix_isa::cfg::generated::thcon;
 use tensix_isa::isa::Instruction;
-use tensix_isa::tile::{L1Format, TileDescriptor};
-
-// ---- unpacker input modes: tileize and transpose (M3, D5) --------------------
-//
-// `tensix_isa::unpacker` has the checked field staging; these are the program
-// builders `step113_unpacker_modes` gates. Both are UNVERIFIED on Blackhole
-// silicon. ttsim models both (tileize with Blackhole's 32-datum input rows;
-// transpose on unpacker 0 into `SrcA`) and refuses transpose with
-// `UnpackToDst` by name.
-
-/// Unpacker 0 for FP32 into `Dst` reading `datums` datums of a row-major
-/// matrix: 32 datums from each input row, the rows `row_stride_bytes` apart
-/// (`Tileize_mode`). [`unpack_config`] with the mode staged over it.
-pub fn unpack_tileize_config(
-    words: &mut ConfigWords,
-    descriptor: TileDescriptor,
-    l1_base: u64,
-    row_stride_bytes: u32,
-) -> Result<(), tensix_isa::unpacker::UnpackModeError> {
-    unpack_config(words, descriptor, l1_base);
-    tensix_isa::unpacker::stage_tileize(words, row_stride_bytes, 32)
-}
+use tensix_isa::tile::L1Format;
 
 // ---- tileize blocks: tiles from row-major rows on the core (row layout, Phase 0) ----
 //
@@ -51,10 +30,10 @@ pub const TILEIZE_BLOCK_DATUMS: u32 = 1024;
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum TileizeInto {
     /// `UnpackToDst`: FP32 into `Dst32b`, BF16 into `Dst16b` (`DstEncodeBF16`;
-    /// ttsim refuses it, divergence row 31). The thread takes [`thread_config`].
+    /// ttsim refuses it, divergence row 31). The thread takes [`thread_config`](super::thread_config).
     Dst,
     /// `SrcA` rows 0..64 of the unpacker's bank: FP32 as TF32, BF16 as BF16. The
-    /// thread takes [`src_thread_config`].
+    /// thread takes [`src_thread_config`](super::src_thread_config).
     SrcA,
 }
 

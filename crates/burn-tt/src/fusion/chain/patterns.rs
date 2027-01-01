@@ -106,12 +106,12 @@ pub(crate) struct Pattern {
     /// `(steps matched, what the match is)`, shortest first.
     pub ends: &'static [(usize, ChainKind)],
     /// Steps whose results may be read after the match: registered with its result
-    /// ([`ChainMatch::kept`]). Every other tensor it makes must die inside it.
+    /// ([`ChainMatch::kept`](super::ChainMatch::kept)). Every other tensor it makes must die inside it.
     pub keep: &'static [usize],
     /// Whether the pattern is looked for at all (a temporary knob's): `None`, always. Off, its
     /// fuser closes on a block's first operation, so the stream is fused as without it.
     pub gate: Option<fn() -> bool>,
-    /// A block's first operation the chain may also pass over ([`MAX_LEAD`]), besides those that
+    /// A block's first operation the chain may also pass over ([`MAX_LEAD`](super::MAX_LEAD)), besides those that
     /// open another fuser: one that no fuser takes alone, whose block would otherwise run as its
     /// operations with the chain inside it.
     pub passes: Option<fn(&OperationIr) -> bool>,
@@ -217,7 +217,7 @@ pub(crate) const SOFTMAX: Pattern = Pattern {
     ],
     ends: &[(5, ChainKind::Softmax)],
     keep: &[],
-    gate: Some(crate::ops::softmax_short),
+    gate: Some(crate::switches::softmax_short),
     passes: Some(scales),
 };
 
@@ -238,7 +238,7 @@ pub(crate) const SCALED_SOFTMAX: Pattern = Pattern {
     ],
     ends: &[(6, ChainKind::Softmax)],
     keep: &[],
-    gate: Some(crate::ops::softmax_short),
+    gate: Some(crate::switches::softmax_short),
     passes: None,
 };
 
@@ -257,7 +257,7 @@ pub(crate) const PICK_NORMALIZE: Pattern = Pattern {
     ],
     ends: &[(4, ChainKind::PickNormalize), (5, ChainKind::PickNormalize)],
     keep: &[],
-    gate: Some(crate::ops::pick_normalize),
+    gate: Some(crate::switches::pick_normalize),
     passes: None,
 };
 
@@ -271,7 +271,7 @@ pub(crate) const PICK_RENORMALIZE: Pattern = Pattern {
     ],
     ends: &[(3, ChainKind::PickNormalize)],
     keep: &[],
-    gate: Some(crate::ops::pick_normalize),
+    gate: Some(crate::switches::pick_normalize),
     passes: None,
 };
 
@@ -284,7 +284,7 @@ pub(crate) const SUM_PRODUCTS: Pattern = Pattern {
     steps: &[Step::Mul(Arg::Input(0), Arg::Input(1)), Step::SumRows],
     ends: &[(2, ChainKind::SumProducts)],
     keep: &[],
-    gate: Some(crate::ops::route_joined),
+    gate: Some(crate::switches::route_joined),
     passes: None,
 };
 

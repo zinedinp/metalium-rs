@@ -111,9 +111,13 @@ static TRACES: (
     std::sync::atomic::AtomicUsize::new(0),
 );
 
-/// A step of a generator's build, by its note (`warm-up <key>` or `capture <key>`): begun (`took`
-/// `None`) or done.
+/// A step of a generator's build, by its note (`warm-up <key>` or `capture <key>`, a pipeline's with
+/// `stage <s>, ` before it): begun (`took` `None`) or done.
 pub(crate) fn build(note: &str, took: Option<std::time::Duration>) {
+    let note = match note.split_once(", ") {
+        Some((stage, of)) if stage.starts_with("stage ") => of,
+        _ => note,
+    };
     let (stage, key) = match note.split_once(' ') {
         Some(("warm-up", key)) => (Stage::WarmUp, key),
         Some(("capture", key)) => (Stage::Capture(1), key),
@@ -157,8 +161,14 @@ mod tests {
         set_hook(Some(Box::new(move |p| s.lock().unwrap().push(p.clone()))));
         let prefill = |done| Progress::Prefill { done, total: 2 };
         report(prefill(1));
+        build("stage 0, capture Step(64)", None);
         set_hook(None);
         report(prefill(2));
-        assert_eq!(*seen.lock().unwrap(), [prefill(1)]);
+        let began = Progress::TraceStage {
+            key: "Step(64)".into(),
+            stage: Stage::Capture(1),
+            secs: None,
+        };
+        assert_eq!(*seen.lock().unwrap(), [prefill(1), began]);
     }
 }

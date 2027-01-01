@@ -10,17 +10,14 @@ use crate::trace::{op_name, Capture, OpRecord};
 use super::{Analysis, Class, PRUNE_ALL, UNORDERED};
 
 /// The barriers [`analyse`] found unneeded, as `keep` (one per op: is the barrier after it kept?
-/// the last op's always is). With [`probe_prune_every_barrier`] on (a negative control), every
+/// the last op's always is). With `probe_prune_every_barrier` on (a negative control), every
 /// barrier but the last is dropped, needed or not.
 ///
 /// [`analyse`]: super::analyse
-/// [`probe_prune_every_barrier`]: super::probe_prune_every_barrier
+/// `probe_prune_every_barrier`: super::probe_prune_every_barrier
 pub(crate) fn keep_from(a: &Analysis) -> Vec<bool> {
-    let all = PRUNE_ALL.load(std::sync::atomic::Ordering::Relaxed);
-    let unordered = UNORDERED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+    let all = PRUNE_ALL.on();
+    let unordered = UNORDERED.get().unwrap_or_default();
     let free = |k: usize| a.ops.get(k).is_some_and(|op| unordered.contains(&op.0));
     let n = a.ops.len();
     (0..n)
@@ -61,7 +58,7 @@ fn op_arrivals(c: &Capture) -> Result<Vec<Vec<usize>>, String> {
     Ok(arrivals)
 }
 
-/// A barrier its unit arrives at, not one it only waits for (word 4, [`op::BARRIER`]).
+/// A barrier its unit arrives at, not one it only waits for (word 4, [`op::BARRIER`](tensix_isa::dm::op::BARRIER)).
 fn is_arrival(e: &[u32; 8]) -> bool {
     words::Barrier::of(e).is_some_and(tensix_isa::dm::words::Barrier::arrives)
 }

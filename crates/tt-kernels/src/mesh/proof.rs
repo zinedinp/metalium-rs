@@ -5,6 +5,7 @@ use tt_device::Transport;
 use super::error::{MeshError, Result};
 use super::Mesh;
 use crate::link::{Dest, LinkError, Mover, Source};
+use crate::probe::Probe;
 
 /// How long [`Mesh::new`] waits for every link's round trip on silicon: a
 /// healthy one takes microseconds; TT-link resends a lost packet after its
@@ -26,7 +27,7 @@ pub struct LinkProof {
 }
 
 /// A forged failure of the bring-up proof, for the simulator's negative
-/// controls ([`probe_link_proof`]): ttsim models neither link resets nor
+/// controls (`probe_link_proof`): ttsim models neither link resets nor
 /// TT-link sequence numbers (divergence rows 56, 62), so a lost direction is
 /// forged on the E1s instead. Never for real work.
 #[doc(hidden)]
@@ -45,35 +46,17 @@ pub enum ProofFault {
     /// Before link `n`'s proof is posted, a whole record out of sequence
     /// (one number ahead of the next) TT-link-written from its sending tile
     /// into the receiver's inbox, as an earlier session's would land: the
-    /// receiving E1 stops (`mover::error::RECORD_SEQ`), and the proof names it.
+    /// receiving E1 stops (`mover::EthMoverError::RECORD_SEQ`), and the proof names it.
     Anomaly(usize),
 }
 
-static PROBE_PROOF_FAULT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PROBE_PROOF_FAULT: Probe<ProofFault> = Probe::unset();
 
 /// Forge `fault` in every later [`Mesh::new`] of this process (`None`: none).
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_link_proof(fault: Option<ProofFault>) {
-    let v = match fault {
-        None => 0,
-        Some(ProofFault::LoseData(n)) => 0x100 | n as u32,
-        Some(ProofFault::LoseAck(n)) => 0x200 | n as u32,
-        Some(ProofFault::Stale(n)) => 0x300 | n as u32,
-        Some(ProofFault::Anomaly(n)) => 0x400 | n as u32,
-    };
-    PROBE_PROOF_FAULT.store(v, std::sync::atomic::Ordering::Relaxed);
-}
-
-fn proof_fault() -> Option<ProofFault> {
-    let v = PROBE_PROOF_FAULT.load(std::sync::atomic::Ordering::Relaxed);
-    let n = (v & 0xFF) as usize;
-    match v >> 8 {
-        1 => Some(ProofFault::LoseData(n)),
-        2 => Some(ProofFault::LoseAck(n)),
-        3 => Some(ProofFault::Stale(n)),
-        4 => Some(ProofFault::Anomaly(n)),
-        _ => None,
-    }
+    PROBE_PROOF_FAULT.set(fault);
 }
 
 /// A payload no earlier proof carried, on any card, in any process: the
@@ -140,14 +123,14 @@ impl<T: Transport> Mesh<T> {
     /// failed and every end's TT-link receive state
     /// ([`MeshError::LinkProof`]). The exchanges' queues number their sends on
     /// from the proof's (`Mover::load_entries`); their doorbell counts
-    /// (`queue::ISSUED`, [`Card::rung`]) are untouched.
+    /// (`queue::ISSUED`, [`Lane::rung`](super::lane::Lane::rung)) are untouched.
     ///
     /// What it catches (silicon, 2026-12-20): after one card's reset apart
     /// from the other, a link's two ends disagree on TT-link sequence numbers;
     /// one drops everything the other sends as a duplicate yet acknowledges
     /// it, so nothing is resent and the first exchange would wait forever.
     pub(super) fn prove_links(&mut self) -> Result<()> {
-        let fault = proof_fault();
+        let fault = PROBE_PROOF_FAULT.get();
         let begun = std::time::Instant::now();
         let n = self.lanes.len();
         let nonces: Vec<_> = (0..n).map(fresh_nonce).collect();
@@ -179,12 +162,64 @@ impl<T: Transport> Mesh<T> {
             )?);
         }
         let simulated = self.cards[0].session.device().transport().is_simulated();
+        // When the host first saw each link's round trip done.
+        let mut passed: Vec<Option<std::time::Duration>> = vec![None; n];
+        let reads = self.await_proofs(&want, fault, begun, &mut passed)?;
+        let bound = if simulated {
+            format!("{LINK_PROOF_TICKS} simulated cycles")
+        } else {
+            format!("{} ms", LINK_PROOF_BOUND.as_millis())
+        };
+        let mut failed = Vec::new();
+        for (s, r) in reads.into_iter().enumerate() {
+            failed.extend(self.proof_failure(s, r, &nonces[s], &bound, fault)?);
+        }
+        if !failed.is_empty() {
+            let ends = self.ends_seq();
+            let e = MeshError::LinkProof { failed, ends };
+            eprintln!("mesh bring-up: {e}");
+            return Err(e);
+        }
+        let proofs = nonces.into_iter().map(|nonce| LinkProof { nonce });
+        self.proofs = proofs.collect();
+        // From here an E1 that takes a record or acknowledgement out of sequence cancels its
+        // card's exchange waits, at the unit that faces its neighbour (`mover::ABORT_TILE`),
+        // rather than stop unseen.
+        for lane in &self.lanes {
+            for (card, unit) in [(lane.from, lane.bell), (lane.to, lane.arrived)] {
+                let (c, end) = (&mut self.cards[card], lane.end_on(card));
+                Mover::set_abort_tile(c.session.device(), &c.window, end, Some(unit))?;
+            }
+        }
+        // The proof's cost, one line a mesh (host clock: staging and posting every send, then
+        // polling until every round trip is seen done).
+        let ms = |d: &Option<std::time::Duration>| d.unwrap_or_default().as_secs_f64() * 1e3;
+        let each = passed.iter().enumerate();
+        let each: Vec<_> = each
+            .map(|(l, d)| format!("link {l} {:.2} ms", ms(d)))
+            .collect();
+        eprintln!(
+            "mesh: link proof passed in {:.2} ms ({})",
+            begun.elapsed().as_secs_f64() * 1e3,
+            each.join(", ")
+        );
+        Ok(())
+    }
+
+    /// Every lane's words once each round trip, of the sends `want`, is done, an E1 has given up or
+    /// [`LINK_PROOF_BOUND`] is over; `passed` takes when each was first seen done, since `begun`.
+    fn await_proofs(
+        &mut self,
+        want: &[u32],
+        fault: Option<ProofFault>,
+        begun: std::time::Instant,
+        passed: &mut [Option<std::time::Duration>],
+    ) -> Result<Vec<ProofRead>> {
+        let simulated = self.cards[0].session.device().transport().is_simulated();
         let started = std::time::Instant::now();
         let mut ticks = 0u64;
         let mut ack_lost = false;
-        // When the host first saw each link's round trip done.
-        let mut passed: Vec<Option<std::time::Duration>> = vec![None; n];
-        let reads = loop {
+        loop {
             let reads = want.iter().enumerate();
             let reads = reads.map(|(l, &want)| self.proof_read(l, want));
             let reads: Vec<_> = reads.collect::<Result<_>>()?;
@@ -219,7 +254,7 @@ impl<T: Transport> Mesh<T> {
                 .iter()
                 .any(|r| r.sender_error != 0 || r.receiver_error != 0);
             if reads.iter().all(ProofRead::done) || failed {
-                break reads;
+                return Ok(reads);
             }
             let expired = if simulated {
                 ticks > LINK_PROOF_TICKS
@@ -227,97 +262,71 @@ impl<T: Transport> Mesh<T> {
                 started.elapsed() > LINK_PROOF_BOUND
             };
             if expired {
-                break reads;
+                return Ok(reads);
             }
             let d = self.cards[0].session.device();
             d.tick(tt_device::core_control::CYCLES_PER_POLL);
             ticks += u64::from(tt_device::core_control::CYCLES_PER_POLL);
-        };
-        let bound = if simulated {
-            format!("{LINK_PROOF_TICKS} simulated cycles")
-        } else {
-            format!("{} ms", LINK_PROOF_BOUND.as_millis())
-        };
-        let mut failed = Vec::new();
-        for (s, r) in reads.iter().enumerate() {
-            let (x, y) = (self.lanes[s].from, self.lanes[s].to);
-            if r.sender_error != 0 || r.receiver_error != 0 {
-                let (card, code) = if r.sender_error != 0 {
-                    (x, r.sender_error)
-                } else {
-                    (y, r.receiver_error)
-                };
-                let numbers = self.anomaly_numbers(s, card, code);
-                failed.push(format!(
-                    "link {s}, card {x} -> card {y}: card {card}'s E1 mover gave up with code \
-                     {code} ({}){numbers}",
-                    tensix_isa::eth::mover::error::name(code)
-                ));
-            } else if r.sent != r.want {
-                failed.push(format!(
-                    "link {s}, card {x} -> card {y}: card {x}'s E1 sent nothing within {bound}"
-                ));
-            } else if r.received != r.sent {
-                let why = self.arrival(s, y);
-                failed.push(format!(
-                    "link {s}, card {x} -> card {y}: {why}; the proof did not arrive within \
-                     {bound} (card {y}'s E1 received {}, card {x}'s sent {})",
-                    r.received, r.sent
-                ));
-            } else if r.acked != r.sent {
-                let why = self.arrival(s, x);
-                failed.push(format!(
-                    "link {s}, card {y} -> card {x}: {why}; card {y}'s acknowledgement of the \
-                     proof did not arrive within {bound} (card {x}'s E1 acked {} of {})",
-                    r.acked, r.sent
-                ));
+        }
+    }
+
+    /// What failed of link `s`, whose words are `r` after `bound`, if its proof `nonce` did not make
+    /// the round trip.
+    fn proof_failure(
+        &mut self,
+        s: usize,
+        r: ProofRead,
+        nonce: &[u8; LINK_PROOF_BYTES],
+        bound: &str,
+        fault: Option<ProofFault>,
+    ) -> Result<Option<String>> {
+        let (x, y) = (self.lanes[s].from, self.lanes[s].to);
+        let what = if r.sender_error != 0 || r.receiver_error != 0 {
+            let (card, code) = if r.sender_error != 0 {
+                (x, r.sender_error)
             } else {
-                let mut landed = [0u8; LINK_PROOF_BYTES];
-                let (c, lane) = (&mut self.cards[y], &self.lanes[s]);
-                (lane.mover).landed(c.session.device(), &c.window, lane.dir(), &mut landed)?;
-                let mut want = nonces[s];
-                if fault == Some(ProofFault::Stale(s)) {
-                    want[0] ^= 1;
-                }
-                if landed != want {
-                    let why = self.arrival(s, y);
-                    failed.push(format!(
-                        "link {s}, card {x} -> card {y}: a stale payload landed in place of the \
-                         proof's ({why})"
-                    ));
-                }
+                (y, r.receiver_error)
+            };
+            let numbers = self.anomaly_numbers(s, card, code);
+            format!(
+                "link {s}, card {x} -> card {y}: card {card}'s E1 mover gave up with code \
+                 {code} ({}){numbers}",
+                tensix_isa::eth::mover::error::name(code)
+            )
+        } else if r.sent != r.want {
+            format!("link {s}, card {x} -> card {y}: card {x}'s E1 sent nothing within {bound}")
+        } else if r.received != r.sent {
+            let why = self.arrival(s, y);
+            format!(
+                "link {s}, card {x} -> card {y}: {why}; the proof did not arrive within \
+                 {bound} (card {y}'s E1 received {}, card {x}'s sent {})",
+                r.received, r.sent
+            )
+        } else if r.acked != r.sent {
+            let why = self.arrival(s, x);
+            format!(
+                "link {s}, card {y} -> card {x}: {why}; card {y}'s acknowledgement of the \
+                 proof did not arrive within {bound} (card {x}'s E1 acked {} of {})",
+                r.acked, r.sent
+            )
+        } else {
+            let mut landed = [0u8; LINK_PROOF_BYTES];
+            let (c, lane) = (&mut self.cards[y], &self.lanes[s]);
+            (lane.mover).landed(c.session.device(), &c.window, lane.dir(), &mut landed)?;
+            let mut want = *nonce;
+            if fault == Some(ProofFault::Stale(s)) {
+                want[0] ^= 1;
             }
-        }
-        if !failed.is_empty() {
-            let ends = self.ends_seq();
-            let e = MeshError::LinkProof { failed, ends };
-            eprintln!("mesh bring-up: {e}");
-            return Err(e);
-        }
-        let proofs = nonces.into_iter().map(|nonce| LinkProof { nonce });
-        self.proofs = proofs.collect();
-        // From here an E1 that takes a record or acknowledgement out of sequence cancels its
-        // card's exchange waits, at the unit that faces its neighbour (`mover::ABORT_TILE`),
-        // rather than stop unseen.
-        for lane in &self.lanes {
-            for (card, unit) in [(lane.from, lane.bell), (lane.to, lane.arrived)] {
-                let (c, end) = (&mut self.cards[card], lane.end_on(card));
-                Mover::set_abort_tile(c.session.device(), &c.window, end, Some(unit))?;
+            if landed == want {
+                return Ok(None);
             }
-        }
-        // The proof's cost, one line a mesh (host clock: staging and posting every send, then
-        // polling until every round trip is seen done).
-        let ms = |d: &Option<std::time::Duration>| d.unwrap_or_default().as_secs_f64() * 1e3;
-        let each = passed.iter().enumerate();
-        let each: Vec<_> = each
-            .map(|(l, d)| format!("link {l} {:.2} ms", ms(d)))
-            .collect();
-        eprintln!(
-            "mesh: link proof passed in {:.2} ms ({})",
-            begun.elapsed().as_secs_f64() * 1e3,
-            each.join(", ")
-        );
-        Ok(())
+            let why = self.arrival(s, y);
+            format!(
+                "link {s}, card {x} -> card {y}: a stale payload landed in place of the \
+                 proof's ({why})"
+            )
+        };
+        Ok(Some(what))
     }
 
     /// [`ProofFault::Anomaly`]: a whole record one number past the next

@@ -1,6 +1,7 @@
 //! Rows moved between tiles and dense slots.
 
 use crate::l1::address;
+use crate::probe::{Probe, Switch};
 use tensix_isa::dm::{record, TILE_DATA, TILE_SLOT};
 use tensix_isa::l1::SLOT_DATA;
 
@@ -9,7 +10,7 @@ use super::work::{runs, staging, Job, Step, TransferBatch};
 use super::{DramTensor, Elem};
 use crate::job::{read_bytes, records, write_bytes};
 
-/// The most live rows a dense form carries ([`rows_to_dense`]):
+/// The most live rows a dense form carries ([`rows_to_dense_jobs`]):
 /// at 16 a tile's rows 0..16 of faces 0 and 1 are already half its bytes,
 /// so past it whole tiles are sent (a prompt chunk's 32 rows fill them).
 pub const DENSE_ROWS_MAX: usize = 16;
@@ -23,30 +24,32 @@ pub fn dense_rows(m: usize) -> Option<usize> {
         .then(|| m.next_power_of_two())
 }
 
-/// The slots the dense form of an FP32 `[m, n]` takes ([`rows_to_dense`]): `ceil(n / 32)` tiles'
+/// The slots the dense form of an FP32 `[m, n]` takes ([`rows_to_dense_jobs`]): `ceil(n / 32)` tiles'
 /// shares of `128 m'` bytes, end to end. `None` where [`dense_rows`] is.
 pub fn dense_slots(m: usize, n: usize) -> Option<usize> {
     let r = dense_rows(m)?;
     Some((n.div_ceil(32) * 128 * r).div_ceil(4096))
 }
 
-static DENSE_SKEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static DENSE_FIRST_ROW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DENSE_SKEW: Probe<u64> = Probe::unset();
+static DENSE_FIRST_ROW: Probe<usize> = Probe::unset();
 
 /// A negative control for the dense form: [`rows_from_dense`] reads every share `bytes` late (a
 /// multiple of 16: the mover's smallest shift, a write's congruence; a one-element shift of 4
 /// bytes is refused by its alignment check). **Results wrong.** Process-wide; never for real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_dense_skew(bytes: u64) {
-    DENSE_SKEW.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    DENSE_SKEW.set(bytes);
 }
 
 /// A negative control for the dense form: [`rows_to_dense`] takes each tile's rows from `row` on
 /// (another batch index's row in place of row 0's). **Results wrong.** Process-wide; never for
 /// real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_dense_first_row(row: usize) {
-    DENSE_FIRST_ROW.store(row, std::sync::atomic::Ordering::Relaxed);
+    DENSE_FIRST_ROW.set(row);
 }
 
 /// Where tile `kk`'s face `h` rows lie in a dense form of `r` rows a tile: the slot, and the byte
@@ -107,7 +110,7 @@ pub fn rows_to_dense_jobs(t: &DramTensor, dense: &DramTensor, units: usize) -> R
 /// transfer, two reads and one write a tile ([`rows_to_dense_jobs`]).
 fn dense_pack_steps(t: &DramTensor, dense: &DramTensor, tiles: &[usize]) -> Result<Vec<Step>> {
     let (r, _) = dense_check(t, dense, "a dense form")?;
-    let first = DENSE_FIRST_ROW.load(std::sync::atomic::Ordering::Relaxed);
+    let first = DENSE_FIRST_ROW.get().unwrap_or(0);
     if first + r > 16 {
         return Err(TensorError::Shape(format!(
             "a dense form from row {first}: past a face"
@@ -137,14 +140,15 @@ fn dense_pack_steps(t: &DramTensor, dense: &DramTensor, tiles: &[usize]) -> Resu
     }])
 }
 
-static DENSE_MISDEAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DENSE_MISDEAL: Switch = Switch::off();
 
 /// A control for the dense form dealt as its product (`Session::matmul_dram_half_dense`): each
 /// tile packed by the job after its writer's (another unit), so the barrier between the product
 /// and the pack is needed, and kept. Bit for bit the same; process-wide; for gates.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_dense_misdeal(on: bool) {
-    DENSE_MISDEAL.store(on, std::sync::atomic::Ordering::Relaxed);
+    DENSE_MISDEAL.set(on);
 }
 
 /// Which of `jobs` writes each tile of `t` (one tile row): the job whose moves (its lists'
@@ -222,7 +226,7 @@ pub fn rows_to_dense_dealt_jobs(
             writers.len()
         )));
     }
-    let shift = usize::from(DENSE_MISDEAL.load(std::sync::atomic::Ordering::Relaxed));
+    let shift = usize::from(DENSE_MISDEAL.on());
     let mut out: Vec<Job> = vec![Vec::new(); jobs];
     for (j, job) in out.iter_mut().enumerate() {
         let tiles: Vec<usize> = (0..nt)
@@ -244,7 +248,7 @@ pub fn rows_from_dense_jobs(
     units: usize,
 ) -> Result<Vec<Job>> {
     let (r, nt) = dense_check(into, dense, "rows from a dense form")?;
-    let skew = address(DENSE_SKEW.load(std::sync::atomic::Ordering::Relaxed));
+    let skew = address(DENSE_SKEW.get().unwrap_or(0));
     let piece = 64 * r as u32;
     let stage = staging(
         "dense rows",

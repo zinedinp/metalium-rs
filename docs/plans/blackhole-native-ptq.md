@@ -25,7 +25,7 @@ left to do, for whoever takes it up next.
 |---|---|
 | SmolLM2-1.7B, the test vehicle | Settled: 24 of 96 matrices in BFP4 pass and take about 5% off a decode step; BFP2 never passes ([log](../learnings/performance-log.md#smollm2-17b-which-matrices-can-take-bfp4-or-bfp2-2026-12-26-host-and-card-0)) |
 | Muse Glimmer 1.5 | Done, BFP8 stays the default. 26.2 GB of 28.3 is the smallest mix within the floors. One of 18.0 GB misses them, takes 18% off a decode step, answers tool calls and Python as well as BFP8 and Rust probably worse; it is served only on request ([log](../learnings/performance-log.md#muse-glimmer-15-in-fewer-bits-its-mixes-and-what-one-gains-2026-12-27-cards-0-and-1)) |
-| Qwen4-35B-A3B | Not begun. The next model |
+| Qwen4-35B-A3B | Its speed in BFP4 is measured, its accuracy is not; the quantizer waits for the owner's decision |
 | Inkling 2 Mini | On hold with the model |
 
 `tt-quant` has the calibration text, the rounding, the search for a mix within a goal and the export
@@ -36,40 +36,29 @@ two servers on tasks with known answers. BFP8 is the default everywhere.
 
 In the order to take it up. Each item stands alone.
 
-### 1. Qwen4: a BF16 operand for its dense products
-
-Not quantization, but the same traffic: every group of output columns reads the same F32 rows of `A` again, about 13 GB a chunk
-of 256 rows. SmolLM2 and Glimmer read a BF16 `A` under the performance contract, Qwen4 does not.
-
-- [ ] Port commit `f5035222` (branch `perf/qwen4-bf16-operand`, on the development host only: not pushed). It rounds `A` once where it is
-  made, for the DeltaNet's projections, the gated attention's and the hyper-connection's, and leaves the experts alone. It
-  is older than the pipeline and rounds, and conflicts with main in `qwen35/{attention,delta_net,layer}.rs`,
-  `qwen4/hyper.rs`, `qwen4/model.rs` and `qwen4/model/{loader,eager,fixed}.rs`:
-  write it again from the diff rather than merge it.
-- [ ] Screen it with `qwen4_traced_generation` and `TT_QWEN4_LAYERS=4` on one card, then the whole model's agreement
-  (`silicon_tp_qwen4::the_whole_model_as_two_stages_agrees_with_transformers`) and speed (`qwen4_pipeline_generation_on_cards`), both
-  arms on one build. It changes the arithmetic, so the agreement decides first.
-
-### 2. Qwen4: its matrices in fewer bits
+### 1. Qwen4: its matrices in fewer bits
 
 About 37 GB in BFP8 over two cards, most of it experts: 40 layers of 256, eight read a token. The checkpoint is FP8, which
-`qwen4/experts.rs` makes F32 exactly.
+`qwen4/experts.rs` (now backed by `expert_bank::ExpertBank`) makes F32 exactly; `tt-quant` already uses
+`tt_models::load::MappedFile` to read checkpoints.
 
 **What the cards allow today.** The experts of a layer are one matrix a projection (`DenseExperts`: `gate`, `up`, `down`), and a
 matrix has one format. So a mix can choose by layer and projection with no kernel work; formats that differ between the experts
 of a layer need several banks a layer and a routed product over them. Start without that.
 
-- [ ] **The ceiling first.** Put every expert in BFP4 with the packer's own rounding (`experts_format` in `qwen4/model.rs`) and time a decode round
-  and a chunk. A round is held up by requests as well as bytes
-  ([log](../learnings/performance-log.md#where-a-qwen4-round-goes-3015-ops-held-by-requests-and-one-unit-2026-12-27-cards-0-and-1)). If the
-  gain is small, stop here: the rest is days of work.
+**What BFP4 can give at most.** Every expert in BFP4 with the packer's own rounding, its agreement not measured: as served, a prefill of
+8,192 tokens takes 2,775.8 ms against 3,030.1 in BFP8 (-8.4%), a greedy round 90.30 against 92.68 (-2.6%), a step without guesses 49.60
+against 50.15 ([log](../learnings/performance-log.md#qwen4-35b-a3b-a-prefill-under-3-s-2027-01-01-cards-0-and-1)). A real mix keeps less.
+**Ask the owner before starting on what follows:** it is days of work, for prompts more than for answers.
+
 - [ ] **`Stages` for Qwen4** (`crates/tt-quant/src/stages.rs`; `src/glimmer.rs` is the model to follow for one that no host holds): its
   layers one at a time, and the activation each matrix reads. A DeltaNet layer, an attention layer and the hyper-connections
   each have their own sites.
 - [ ] **A second moment an expert**, from the tokens routed to it. Eight of 256 experts take a token, so the 98k tokens of the other
   sets give an expert about 3,000 on average, for matrices of 2,048 inputs, and the rare ones far fewer. Plan on 500k tokens or
-  more, and under some count of tokens round to the nearest value (`Values` from `grid`) instead of by GPTQ.
-  `calibration_set.py` draws the text.
+  more, and under some count of tokens round to the nearest value (`grid::nearest` / `grid::nearest_matrix` in
+  `crates/tt-models/src/quant/grid.rs`) instead of by GPTQ.
+  `crates/tt-quant/reference/calibration_set.py` draws the text.
 - [ ] **Leave alone what chooses:** the router, the shared expert's gate and the attention's indexer stay as `storage_plan` has them. A
   rounding there changes which experts or keys are read.
 - [ ] **The disk.** BFP4 and BFP2 banks as BF16 are about 70 GB a format. Keep BFP4 alone at first, or write packed tiles (about
@@ -79,7 +68,7 @@ of a layer need several banks a layer and a routed product over them. Start with
   `EngineConfig::quantized`.
 - [ ] **Judge it** by the floors below, `tt-serve-answers` against BFP8, and the speed of both on one build.
 
-### 3. Muse Glimmer: what is left
+### 2. Muse Glimmer: what is left
 
 Nothing here blocks the rest.
 
@@ -93,35 +82,38 @@ Nothing here blocks the rest.
   not, `tt-quant` needs a command that tries those that apply to a model and keeps the best on held-out text. `--tune` was never
   compared: its gradients run on the host. Rank options over a whole model: over a few layers `--align` wrongly wins.
 
-### 4. Packed tiles on disk, and whether to publish a checkpoint
+### 3. Packed tiles on disk, and whether to publish a checkpoint
 
 **Ask the owner before building or publishing anything.** The question is whether a file of packed tiles (dense, without headers:
 1,088 / 576 / 320 B a tile for BFP8 / BFP4 / BFP2) would start a server sooner than the BF16 checkpoint, and be worth putting on
 Hugging Face.
 
-- [ ] Measure first. A start from saved traces already takes 43 to 45 s with weights packed by the strip
-  ([log](../learnings/performance-log.md#two-servers-starts-from-saved-traces-weights-packed-by-the-strip-2026-12-26-cards-0-and-1)): find how
-  much of that is reading and packing weights, which is all that packed tiles could save.
+- [ ] Confirm whether saving packing time justifies maintaining a packed-tile format. A start from saved traces already
+  takes 43 to 45 s with weights packed by the strip
+  ([log](../learnings/performance-log.md#two-servers-starts-from-saved-traces-weights-packed-by-the-strip-2026-12-26-cards-0-and-1));
+  the [scoreboard](../learnings/performance-scoreboard.md) splits that load as Qwen4 30 s (15 s packing and 5 s sending
+  a card; traces restored in 5.8 s) and Glimmer ~28 s packing, so packed tiles can save at most that packing time.
 - [ ] Before any mix is published: its agreement, its answers (`tt-serve-answers`), and the base model's licence.
 
-### 5. BFP8 key/value cache
+### 4. BFP8 key/value cache
 
 - [ ] An opt-in for long contexts, half BF16's memory. BFP8 lost on `attention_bounded` at 263,040 keys without a native
   unpack path ([failed-approaches.md](../learnings/failed-approaches.md)): measure attention first, and keep it only if
   accuracy and either speed or capacity win.
 
-## What is kept, and what it costs to make again
+## What artifacts cost to make again
 
-None of it is in the repository. On the development host it is under `target/quant/` of the worktree `metalium-rs-ptq`, 134 GB:
+None of these artifacts are in the repository (and the old `metalium-rs-ptq` worktree that held them is gone). If
+regenerated locally under `target/quant/`:
 
-| What | Size | To make it again |
+| What | Approx. size | To make it again |
 |---|--:|---|
 | Glimmer's bank, BFP4 and BFP2 (`muse-glimmer-1.5/bank`), with the scores of every mix measured | 96 GB | its moments (52 layers, 80 s each on one card), then `quantize`, about 3 minutes a layer on the host |
 | Its 18.0 GB mix (`gm-mix-0.99`) | 38 GB | `export --min-pcc 0.99` from the bank, minutes |
-| Calibration and held-out texts (`*/calibration.jsonl`, `*/held-out.jsonl`) | 2 MB | `calibration_set.py` |
+| Calibration and held-out texts (`*/calibration.jsonl`, `*/held-out.jsonl`) | 2 MB | `crates/tt-quant/reference/calibration_set.py` |
 | Tasks (`tasks/raw`) and both servers' answers (`answers-*.jsonl`) | 5 MB | [tt-serve's README](../../crates/tt-serve/README.md#whether-its-answers-are-right) says where the tasks come from |
 
-SmolLM2's bank and mixes and Glimmer's moments are deleted. The bank can go once no other mix of Glimmer's is wanted.
+SmolLM2's bank and mixes and Glimmer's moments are not kept.
 
 ## What to know before starting
 

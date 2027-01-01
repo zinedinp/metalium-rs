@@ -1,6 +1,9 @@
 //! The GDDR allocator ([`DramAlloc`]): free space by channel, snapshots of it, and the pool a
 //! trace's ops share.
 
+// Addresses and lengths of card memory become words here: a cast that could cut one is checked.
+#![cfg_attr(not(test), warn(clippy::cast_possible_truncation))]
+
 use std::sync::Arc;
 
 use tensix_isa::dm::TILE_SLOT;
@@ -86,7 +89,7 @@ pub struct DramAlloc {
     log: Option<Vec<Slots>>,
     /// The next placement's [`Slots::serial`].
     serial: u64,
-    /// A capture's own freed slots, while it reuses them ([`DramAlloc::start_pool`]).
+    /// A capture's own freed slots, while it reuses them ([`DramAlloc::start_pool_over`]).
     pool: Option<Pool>,
     /// How many callers now make what outlives an open capture ([`DramAlloc::keep_past_capture`]).
     keeping: u32,
@@ -249,8 +252,9 @@ impl DramAlloc {
         self.start_pool_over(&Ranges::default(), Default::default());
     }
 
-    /// [`DramAlloc::start_pool`] with `shared` to take as well, other traces' scratch, for all the
-    /// capture's allocations but the `apart`th of its log.
+    /// Keep the slots of the capture's own tensors freed from now on for its later allocations
+    /// ([`DramAlloc::give_to_pool`]), until [`DramAlloc::take_pool`], with `shared` to take as well,
+    /// other traces' scratch, for all the capture's allocations but the `apart`th of its log.
     pub(crate) fn start_pool_over(
         &mut self,
         shared: &Ranges,

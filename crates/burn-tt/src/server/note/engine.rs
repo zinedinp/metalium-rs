@@ -23,7 +23,7 @@ use crate::server::{
 /// A buffer an op made, with its `[rows, cols]`.
 type Made = (BufferId, [usize; 2]);
 
-/// See the module. An op of [`Engine`](crate::server::Engine) that is not here has its default, which refuses it:
+/// See the module. An op of [`Engine`] that is not here has its default, which refuses it:
 /// a step that needs it is refused by name.
 pub(super) struct NoteEngine {
     text: String,
@@ -426,7 +426,9 @@ noted!(TopKOps {
     top_k_ids(a: BufferId, k: usize) -> Made;
     top_k_pairs(a: BufferId, of_pairs: bool) -> Made;
     top_k_candidates(a: BufferId) -> Made;
-    leave_out(a: BufferId, limits: BufferId, k: usize) -> Made;
+    unselected_positions(
+        scores: BufferId, visible: BufferId, choice: tt_kernels::choice_mask::Choice,
+    ) -> Made;
     wide_top_k_ids(a: BufferId, limits: BufferId, k: usize) -> Made;
     sort_planes(a: BufferId, spec: tt_kernels::sfpu::sort::Spec) -> SortedBuffers;
 });

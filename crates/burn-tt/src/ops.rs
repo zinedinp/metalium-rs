@@ -64,7 +64,6 @@ pub(crate) mod sigmoid;
 mod sink_attention;
 mod sort;
 mod storage_cast;
-mod switches;
 mod top_k;
 pub mod transaction;
 mod views;
@@ -72,7 +71,6 @@ mod views;
 pub use accurate_matmul::set_slicing as set_accurate_matmul_slicing;
 pub use exact_matmul::set_chunk_products as set_exact_matmul_chunk_products;
 pub(crate) use index::bfp_scatter_nd;
-pub use index::{kv_write_fused, set_kv_write_fused};
 
 pub use bounded_attention::{
     attention_bounded, attention_bounded_folded, attention_bounded_on, BoundedBias, BoundedKeys,
@@ -90,11 +88,7 @@ pub use sink_attention::{
     attention_partials_folded, attention_sinks, attention_sinks_folded, PartialAttention,
     ATTENTION_COMPOSED, ATTENTION_MAX_BLOCKS,
 };
-pub use switches::{
-    pick_normalize, route_joined, set_argmax_row, set_attention_rows, set_pick_normalize,
-    set_route_joined, set_softmax_rows, set_softmax_rows_auto, set_softmax_short, softmax_short,
-};
-pub use top_k::{fold_row, leave_out, top_k_ids};
+pub use top_k::{fold_row, top_k_ids, unselected_positions};
 
 pub(crate) use bounded_attention::BiasKind;
 pub(crate) use eltwise::device_op_as;
@@ -102,6 +96,7 @@ pub(crate) use matmul::{
     bf16_matmul, bfp_matmul, matrix_float_op, packed_weight_matmul_as, packed_weight_matmul_into,
     wide_matmul,
 };
+#[cfg(feature = "fusion")]
 pub(crate) use router::{pick_normalize_native, sum_products_native};
 pub(crate) use storage_cast::{
     bfp_compute_input, bfp_compute_result, bfp_result_storage, block_float, cast_native,
@@ -109,6 +104,7 @@ pub(crate) use storage_cast::{
 };
 pub(crate) use views::{expanded, flip_native, permute_with, reshaped, unfold_native};
 
+use crate::switches::SoftmaxRows;
 use eltwise::{
     block_of, block_view, broadcast_pair, broadcast_shape, device_eltwise, device_eltwise_ungated,
     device_op, device_pow, mask_fill_native, mask_where_native, relaid, PowY,
@@ -119,8 +115,6 @@ use gather_scatter::{
 use matmul::materialized_batched_matmul;
 use sink_attention::fallback_named;
 use storage_cast::retyped;
-pub(crate) use switches::SoftmaxRows;
-use switches::{ARGMAX_ROW, ATTENTION_ROWS, SOFTMAX_ROWS};
 use views::{
     broadcast_view, device_view, mapped_native, pack_axis, repack_shape, resident_for_view,
     slice_assign_native, sliced_native, swapped_view,
@@ -191,7 +185,11 @@ pub(crate) fn stand_in(
     native_zeros(shape, device, dtype)
 }
 
-fn native_zeros(shape: burn_backend::Shape, device: &TtDevice, dtype: DType) -> Option<TtTensor> {
+pub(crate) fn native_zeros(
+    shape: burn_backend::Shape,
+    device: &TtDevice,
+    dtype: DType,
+) -> Option<TtTensor> {
     if !crate::server::attachable(*device) || !crate::server::supports_dram(*device) {
         return None;
     }
@@ -259,9 +257,10 @@ fn to_device_resident(tensor: TtTensor, device: &TtDevice) -> TtTensor {
 /// for the panic at the failing call.
 fn read_back(tensor: TtTensor) -> impl Future<Output = Result<TensorData, ExecutionError>> + Send {
     let strict = crate::report::strict_here();
-    let listed = crate::trace::listed(&tensor);
     async move {
-        if let Some(none) = listed {
+        // Asked where the data is waited for: on `Tt` this function runs on the fusion thread, and the list is
+        // its reader's.
+        if let Some(none) = crate::trace::listed(&tensor) {
             return Ok(none);
         }
         match tensor.try_into_host() {

@@ -10,7 +10,7 @@
 //! atomic addition mid-run. Ethernet cores expose no `pc`
 //! (`EthernetTile/BabyRISCV/README.md`), so the image keeps a breadcrumb
 //! (`queue::PHASE`: the step its loop is in), bounds every NoC wait
-//! (`error::NOC`, with the count still outstanding), and checks each
+//! (`EthMoverError::NOC`, with the count still outstanding), and checks each
 //! signal's returned old value (`queue::ANOMALIES`); the host reads every
 //! end's NIU from outside (`Mover::niu`: per-ID outstanding counts, the
 //! completion counters, the initiators).
@@ -45,7 +45,8 @@ use tensix_isa::noc::{Noc0, NocCoord};
 use tt_device::tlb::WindowKind;
 use tt_device::Window;
 use tt_kernels::link::{Dest, Dir, Doorbell, Link, LinkError, Mover, Signal, Source, Transfer};
-use tt_tests::bench::{pattern, with_cards};
+use tt_tests::bench::with_cards;
+use tt_tests::data::pattern;
 use tt_tests::harness::{tile, Dev};
 
 const SIZES: [u32; 2] = [4 << 10, 64 << 10];

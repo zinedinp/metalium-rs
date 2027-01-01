@@ -129,7 +129,7 @@ pub struct Inkling<B: Backend> {
     /// `embed` and `unembed` are never made on the device.
     embed_parts: Vec<Param<Tensor<B, 2>>>,
     unembed_parts: Vec<Param<Tensor<B, 2>>>,
-    /// The scales of ones the unit norms take on the card ([`unit`]): not the checkpoint's.
+    /// The scales of ones the unit norms take on the card ([`unit`](primitives::unit)): not the checkpoint's.
     ones_hidden: Param<Tensor<B, 1>>,
     ones_head: Param<Tensor<B, 1>>,
     /// The numeric contract the model was made for ([`Inkling::pretrained_for_inference`]), or `None`.
@@ -242,7 +242,8 @@ impl<B: Backend> Inkling<B> {
                 return Param::from_tensor(t);
             }
             let [rows, cols] = t.dims();
-            let v = t.into_data().convert::<f32>().to_vec::<f32>().unwrap();
+            let v = t.into_data().convert::<f32>().to_vec::<f32>();
+            let v = v.expect("converted to F32");
             let v = config.expert_layout(v, rows, cols, dim);
             let (r, c) = match dim {
                 0 => (rows + 2 * ff, cols),
@@ -381,11 +382,5 @@ impl<B: Backend> Inkling<B> {
     /// The experts' bank, where the module does not hold them dense.
     pub fn bank(&self) -> Option<&Arc<ExpertBank>> {
         self.bank.as_ref()
-    }
-
-    /// The same model reading its experts from `bank` (a [`ExpertBank::rounded`] one, say).
-    pub fn with_bank(mut self, bank: Arc<ExpertBank>) -> Self {
-        self.bank = Some(bank);
-        self
     }
 }

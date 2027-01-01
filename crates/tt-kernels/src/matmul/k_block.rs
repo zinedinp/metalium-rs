@@ -10,6 +10,9 @@ use super::{MatmulSemaphores, OutputTile};
 use tensix_isa::isa::Instruction;
 use tensix_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
+#[cfg(doc)]
+use super::SrcRoute;
+
 /// `outputs` with each pair's `A` tile where a packed `A` ([`crate::tensor::pack_row`]) holds
 /// it: its packed tiles read into the slots from `a_at` (a [`tensix_isa::dm::TILE_SLOT`] apart in
 /// any format, as `READ_RUN` lays them), the first holding `K` tile `k0 / 32 * 32`, and pair `q`
@@ -38,7 +41,7 @@ pub fn packed_a_pairs_from(
     k0: usize,
     row_bytes: u32,
 ) -> Vec<OutputTile> {
-    let row_bytes = match PROBE_FP32_ROW_STRIDES.load(std::sync::atomic::Ordering::Relaxed) {
+    let row_bytes = match PROBE_FP32_ROW_STRIDES.on() {
         true => 64,
         false => row_bytes,
     };

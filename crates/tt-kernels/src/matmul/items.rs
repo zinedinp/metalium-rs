@@ -63,7 +63,7 @@ pub(super) fn out_format(out: Out) -> u32 {
 /// spaced.
 const UNPACK_FACES: u32 = 1;
 
-/// The three role programs of [`matmul_roles`] as loop items, before
+/// The three role programs of [`matmul_roles`](super::matmul_roles) as loop items, before
 /// lowering: each tile pair's face block -- the same words for every pair --
 /// a shared block on the unpack and the math role, between the pairs' own
 /// retargeting (`crate::loops`).
@@ -178,6 +178,25 @@ pub enum PackLayout {
     /// only where the packer writes its datums differs, so the bits are the same. Silicon only:
     /// ttsim refuses the untilize's single-interface `PACR`s (divergence rows 111, 112).
     Rows,
+}
+
+/// One output's pack as a tile at `at`. The packer's whole configuration before the `first`; then only
+/// where each output goes, the one word that differs (`docs/guide/traced-execution.md`): every `PACR`
+/// sees what a whole rewrite a tile gave it, at a few words an output instead of the configuration's
+/// dozens, so a block's pack role does not grow by those with its outputs.
+fn tiled_output(at: u32, first: bool, out: Out) -> (ConfigWords, Vec<Item>) {
+    use tensix_isa::cfg::generated::thcon;
+    let mut words = ConfigWords::new();
+    if first {
+        crate::datapath::pack_config(&mut words, at);
+        with_throttle_override(&mut words);
+        let format = out_format(out);
+        emit::built(words.set(thcon::THCON_SEC0_REG1_Out_data_format, format));
+    } else {
+        let to = crate::datapath::pack_dest_units(at);
+        emit::built(words.set(thcon::THCON_SEC0_REG1_L1_Dest_addr, to));
+    }
+    (words, crate::datapath::pack_rows_items(TILE_DST_ROWS))
 }
 
 /// The pack role's configuration and `PACR`s of output `o` of `n` under [`PackLayout::Rows`]:
@@ -302,11 +321,7 @@ pub(crate) fn matmul_items_laid(
             if skip_reload() {
                 unpack.extend(i(sync::post_after(Unit::Unpacker0, reload.sems.loaded)));
             } else {
-                unpack.extend(i(crate::datapath::thread_config()));
-                unpack.extend(i(crate::datapath::clear_unpacker0_adcs()));
-                let mut prior_words = ConfigWords::new();
-                crate::datapath::tile_unpack_config(&mut prior_words, prior);
-                unpack.extend(i(config_program(&prior_words)));
+                unpack.extend(i(crate::datapath::tile_unpack_prelude(prior)));
                 unpack.extend(i(crate::datapath::unpack_tile_to_dst(prior, 0)));
                 unpack.extend(i(sync::post_after(Unit::Unpacker0, reload.sems.loaded)));
                 // Restore the complete Src configuration, including descriptor
@@ -375,28 +390,8 @@ pub(crate) fn matmul_items_laid(
         }
         math.extend(finish_output(out, &[0], live, sems.ready));
 
-        // The packer's whole configuration before the first output; then only where each output
-        // goes, the one word that differs (`docs/guide/traced-execution.md`): every `PACR` sees what
-        // a whole rewrite a tile gave it, at a few words an output instead of the configuration's
-        // dozens, so a block's pack role no longer grows by those with its outputs.
         let (pw, pacrs) = match pack_layout {
-            PackLayout::Tiles => {
-                let mut pw = ConfigWords::new();
-                if pack.is_empty() {
-                    crate::datapath::pack_config(&mut pw, output.out);
-                    with_throttle_override(&mut pw);
-                    emit::built(pw.set(
-                        tensix_isa::cfg::generated::thcon::THCON_SEC0_REG1_Out_data_format,
-                        out_format(out),
-                    ));
-                } else {
-                    emit::built(pw.set(
-                        tensix_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr,
-                        crate::datapath::pack_dest_units(output.out),
-                    ));
-                }
-                (pw, crate::datapath::pack_rows_items(TILE_DST_ROWS))
-            }
+            PackLayout::Tiles => tiled_output(output.out, o == 0, out),
             // The previous output's `PACR`s drained before `sems.free` was posted, so its
             // configuration words land on an idle packer, as the tiles' do.
             PackLayout::Rows => untilized_output(outputs[0].out, o, outputs.len(), out),

@@ -150,21 +150,21 @@ pub(crate) fn top_k_candidates(
     )
 }
 
-/// The columns each row of `a` (`[rows, cols]`) leaves out on the device, without waiting
-/// (`TopKOps::leave_out`).
-pub(crate) fn leave_out(
+/// The mask of each of `rows` rows' best blocks of positions on the device, without waiting
+/// (`TopKOps::unselected_positions`).
+pub(crate) fn unselected_positions(
     device: TtDevice,
-    a: BufferName,
-    limits: BufferName,
+    scores: BufferName,
+    visible: BufferName,
     [rows, cols]: [usize; 2],
-    k: usize,
+    choice: tt_kernels::choice_mask::Choice,
 ) -> (BufferName, [usize; 2]) {
     submit(
-        "leave_out",
+        "unselected_positions",
         device,
-        [rows, cols],
-        move || format!("what {rows} rows of {cols} leave out keeping {k}"),
-        move |engine, ids| engine.leave_out(ids.get(a)?, ids.get(limits)?, k),
+        [rows, cols * choice.block],
+        move || format!("what {rows} rows of {cols} scores leave out: {choice:?}"),
+        move |engine, ids| engine.unselected_positions(ids.get(scores)?, ids.get(visible)?, choice),
     )
 }
 
@@ -330,24 +330,6 @@ pub(crate) fn softmax_short(
     )
 }
 
-/// A router's weights from its picks, `ids`' dims, F32 (`TopKOps::pick_normalize`), without
-/// waiting.
-pub(crate) fn pick_normalize(
-    device: TtDevice,
-    x: BufferName,
-    picks: BufferName,
-    eps: Option<f32>,
-    scale: Option<f32>,
-) -> (BufferName, [usize; 2]) {
-    submit(
-        "pick_normalize",
-        device,
-        dims_of(picks),
-        || "a router's picks normalised".to_string(),
-        move |engine, ids| engine.pick_normalize(ids.get(x)?, ids.get(picks)?, eps, scale),
-    )
-}
-
 /// A router's choice and weights, `[rows, k]` I32 and F32 (`TopKOps::top_k_pick_normalize`),
 /// without waiting.
 pub(crate) fn top_k_pick_normalize(
@@ -391,23 +373,6 @@ pub(crate) fn sum_products(
         [rows, cols],
         || "a column's products with a matrix summed over rows".to_string(),
         move |engine, ids| engine.sum_products(ids.get(w)?, ids.get(x)?),
-    )
-}
-
-/// An L2 clip of each row, `a`'s dims, F32 (`ReduceOps::l2_clip`), without waiting.
-pub(crate) fn l2_clip(
-    device: TtDevice,
-    a: BufferName,
-    eps: f32,
-    scale: f32,
-    cap: f32,
-) -> (BufferName, [usize; 2]) {
-    submit(
-        "l2_clip",
-        device,
-        dims_of(a),
-        move || format!("eps {eps:e}, scale {scale:e}, cap {cap:e}"),
-        move |engine, ids| engine.l2_clip(ids.get(a)?, eps, scale, cap),
     )
 }
 

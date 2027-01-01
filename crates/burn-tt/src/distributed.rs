@@ -1,7 +1,7 @@
 //! Data-parallel collectives across cards: an all-reduce in a fixed order.
 //!
 //! **The contract** (`docs/guide/multi-card.md`). [`all_reduce`] takes one tensor a
-//! rank, each on its own card (ranks are distinct [`TtDevice`]s, in the order given), and leaves
+//! rank, each on its own card (ranks are distinct [`TtDevice`](crate::TtDevice)s, in the order given), and leaves
 //! every card holding the same result:
 //!
 //! * [`ReduceOp::Sum`]: `((p0 + p1) + p2) + ... + p(n-1)`, left to right in rank order, each `+`
@@ -333,7 +333,9 @@ mod burn_distributed {
     static DONE: Condvar = Condvar::new();
 
     fn state() -> std::sync::MutexGuard<'static, State> {
-        STATE.lock().unwrap_or_else(|p| p.into_inner())
+        STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     impl DistributedBackend for TtBackend {
@@ -385,7 +387,7 @@ mod burn_distributed {
                 let group = s.open.remove(at);
                 // Reduced under the lock: Burn's sync server calls from one thread, and a
                 // `sync_collective` must not see the group gone before its results are in.
-                let parts = group.parts.into_iter().map(Option::unwrap).collect();
+                let parts = group.parts.into_iter().flatten().collect();
                 let outcome = all_reduce(parts, group.op).and_then(|results| {
                     results
                         .iter()
@@ -403,7 +405,9 @@ mod burn_distributed {
         fn sync_collective(device: &TtDevice) {
             let mut s = state();
             while s.open.iter().any(|g| g.ranks.contains(device)) {
-                s = DONE.wait(s).unwrap_or_else(|p| p.into_inner());
+                s = DONE
+                    .wait(s)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
             if let Some(i) = s.failed.iter().position(|(r, _)| r.contains(device)) {
                 let (_, e) = s.failed.remove(i);

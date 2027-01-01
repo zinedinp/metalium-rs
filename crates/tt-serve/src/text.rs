@@ -21,7 +21,7 @@ mod reply;
 mod stop_strings;
 mod template;
 
-pub use reply::{Delta, Reply};
+pub use reply::{Delta, Reply, Said, Spelled};
 pub use stop_strings::StopStrings;
 pub(crate) use template::python_json;
 
@@ -122,6 +122,16 @@ fn read_json(path: &Path) -> Result<Json, TextError> {
     serde_json::from_str(&s).map_err(|e| err(format!("parsing {}: {e}", path.display())))
 }
 
+/// The byte that `c` stands for in a byte-level tokenizer's vocabulary (GPT-2's, whose every byte is a
+/// character that can be seen): itself where it is one, and the others in their order from U+0100 on.
+fn byte_written(c: char) -> Option<u8> {
+    let seen = |b: &u8| matches!(b, b'!'..=b'~' | 0xa1..=0xac | 0xae..=0xff);
+    match u32::from(c).checked_sub(0x100) {
+        None => u8::try_from(c).ok().filter(seen),
+        Some(n) => (0..=u8::MAX).filter(|b| !seen(b)).nth(n as usize),
+    }
+}
+
 /// The tokenizer in `path` with none of its added tokens: what it makes of text that must not become
 /// one.
 fn without_added_tokens(path: &Path) -> Result<Tokenizer, TextError> {
@@ -137,6 +147,71 @@ pub struct Suggested {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub top_k: Option<usize>,
+}
+
+impl Controls {
+    /// `family`'s, whose ids `need` looks up.
+    fn of(
+        family: Family,
+        need: impl Fn(&str) -> Result<u32, TextError>,
+    ) -> Result<Self, TextError> {
+        Ok(match family {
+            Family::Plain => Controls::default(),
+            Family::Think | Family::ThinkLiteral => Controls {
+                think_open: Some(need("<think>")?),
+                think_close: Some(need("</think>")?),
+                call_open: Some(need("<tool_call>")?),
+                call_close: Some(need("</tool_call>")?),
+                ..Controls::default()
+            },
+            Family::Channels => Controls {
+                content: vec![need("<|content_text|>")?, need("<|content_tool_error|>")?],
+                reasoning: vec![need("<|content_thinking|>")?],
+                call_open: Some(need("<|content_invoke_tool_json|>")?),
+                hidden: [
+                    "<|message_model|>",
+                    "<|message_user|>",
+                    "<|message_system|>",
+                    "<|message_tool|>",
+                    "<|end_message|>",
+                    "<|content_invoke_tool_json|>",
+                    "<|content_invoke_tool_text|>",
+                    "<|content_xml|>",
+                    "<|content_image|>",
+                ]
+                .iter()
+                .map(|t| need(t))
+                .collect::<Result<_, _>>()?,
+                ..Controls::default()
+            },
+            Family::Recipients => Controls {
+                header: Some([need("<|start|>")?, need("<|message|>")?, need("<|eom|>")?]),
+                ..Controls::default()
+            },
+        })
+    }
+}
+
+/// The chat template of the text files in `files`, those of the checkpoint `dir`: `chat_template.jinja`, which
+/// `transformers` prefers, else `tokenizer_config.json`'s (`config`), of several the one named `default`.
+fn chat_template(files: &Path, dir: &Path, config: &Json) -> Result<String, TextError> {
+    match std::fs::read_to_string(files.join("chat_template.jinja")) {
+        Ok(t) => Ok(t),
+        Err(_) => match config.get("chat_template") {
+            Some(Json::String(t)) => Ok(t.clone()),
+            Some(Json::Array(named)) => named
+                .iter()
+                .find(|t| t.get("name").and_then(Json::as_str) == Some("default"))
+                .and_then(|t| t.get("template")?.as_str())
+                .map(str::to_owned)
+                .ok_or_else(|| err("tokenizer_config.json: no template named `default`")),
+            _ => Err(err(format!(
+                "{}: no chat template (chat_template.jinja or tokenizer_config.json's \
+                     chat_template)",
+                dir.display()
+            ))),
+        },
+    }
 }
 
 impl Text {
@@ -164,25 +239,7 @@ impl Text {
         // Where one begins another the longer is the one read, as the tokenizer does.
         added.sort_by_key(|(t, _)| std::cmp::Reverse(t.len()));
         let config = read_json(&files.join("tokenizer_config.json"))?;
-        let template = match std::fs::read_to_string(files.join("chat_template.jinja")) {
-            Ok(t) => t,
-            Err(_) => match config.get("chat_template") {
-                Some(Json::String(t)) => t.clone(),
-                Some(Json::Array(named)) => named
-                    .iter()
-                    .find(|t| t.get("name").and_then(Json::as_str) == Some("default"))
-                    .and_then(|t| t.get("template")?.as_str())
-                    .ok_or_else(|| err("tokenizer_config.json: no template named `default`"))?
-                    .to_owned(),
-                _ => {
-                    return Err(err(format!(
-                        "{}: no chat template (chat_template.jinja or tokenizer_config.json's \
-                         chat_template)",
-                        dir.display()
-                    )))
-                }
-            },
-        };
+        let template = chat_template(files, dir, &config)?;
         let bos_token = token_string(config.get("bos_token"));
         let eos_token = token_string(config.get("eos_token"));
 
@@ -222,43 +279,9 @@ impl Text {
             )));
         }
 
-        let need = |t: &str| {
+        let controls = Controls::of(family, |t| {
             id(t).ok_or_else(|| err(format!("{}: the tokenizer has no `{t}`", dir.display())))
-        };
-        let controls = match family {
-            Family::Plain => Controls::default(),
-            Family::Think | Family::ThinkLiteral => Controls {
-                think_open: Some(need("<think>")?),
-                think_close: Some(need("</think>")?),
-                call_open: Some(need("<tool_call>")?),
-                call_close: Some(need("</tool_call>")?),
-                ..Controls::default()
-            },
-            Family::Channels => Controls {
-                content: vec![need("<|content_text|>")?, need("<|content_tool_error|>")?],
-                reasoning: vec![need("<|content_thinking|>")?],
-                call_open: Some(need("<|content_invoke_tool_json|>")?),
-                hidden: [
-                    "<|message_model|>",
-                    "<|message_user|>",
-                    "<|message_system|>",
-                    "<|message_tool|>",
-                    "<|end_message|>",
-                    "<|content_invoke_tool_json|>",
-                    "<|content_invoke_tool_text|>",
-                    "<|content_xml|>",
-                    "<|content_image|>",
-                ]
-                .iter()
-                .map(|t| need(t))
-                .collect::<Result<_, _>>()?,
-                ..Controls::default()
-            },
-            Family::Recipients => Controls {
-                header: Some([need("<|start|>")?, need("<|message|>")?, need("<|eom|>")?]),
-                ..Controls::default()
-            },
-        };
+        })?;
         Ok(Text {
             tokenizer,
             literal,
@@ -360,7 +383,7 @@ impl Text {
     pub fn suggested(&self, prompt: &[u32]) -> Suggested {
         match self.family {
             // Its model card's, for want of a file that has them. The `presence_penalty` it adds to the
-            // latter is not served.
+            // latter is served where a request asks for it: it reads every token's logits back.
             Family::ThinkLiteral => {
                 let thinks = self.reply(prompt).in_reasoning();
                 let (temperature, top_p) = if thinks { (1.0, 0.95) } else { (0.7, 0.8) };
@@ -566,6 +589,25 @@ impl Text {
             .map_err(|e| err(format!("tokenizing: {e}")))
     }
 
+    /// The tokens of the vocabulary.
+    pub fn tokens(&self) -> usize {
+        self.tokenizer.get_vocab_size(true)
+    }
+
+    /// The token `id` by itself: its text, and its bytes, which are no text where it holds part of a
+    /// character. Empty for an id that is no token.
+    pub fn token(&self, id: u32) -> Result<(String, Vec<u8>), TextError> {
+        let text = self.tokenizer.decode(&[id], false);
+        let text = text.map_err(|e| err(format!("detokenizing: {e}")))?;
+        let written = match text.contains('\u{FFFD}') {
+            true => self.tokenizer.id_to_token(id),
+            false => None,
+        };
+        let bytes = written.and_then(|w| w.chars().map(byte_written).collect());
+        let bytes = bytes.unwrap_or_else(|| text.clone().into_bytes());
+        Ok((text, bytes))
+    }
+
     /// `ids`' text, special tokens left out.
     pub fn decode(&self, ids: &[u32]) -> Result<String, TextError> {
         self.tokenizer
@@ -577,6 +619,21 @@ impl Text {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_byte_is_written_as_one_character() {
+        let all: Vec<u8> = (0..0x200)
+            .filter_map(char::from_u32)
+            .filter_map(byte_written)
+            .collect();
+        assert_eq!(all.len(), 256);
+        assert!((0..=u8::MAX).all(|b| all.contains(&b)));
+        // As GPT-2's vocabulary has them: a space, a new line, and the three bytes of U+20AC.
+        let of = |s: &str| s.chars().map(byte_written).collect::<Option<Vec<u8>>>();
+        assert_eq!(of("\u{120}a\u{10a}"), Some(b" a\n".to_vec()));
+        assert_eq!(of("\u{e2}\u{124}\u{ac}"), Some("\u{20ac}".into()));
+        assert_eq!(of("\u{4e00}"), None);
+    }
 
     #[test]
     fn an_end_of_sequence_id_past_32_bits_is_no_other_token() {

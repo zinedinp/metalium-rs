@@ -9,7 +9,7 @@ use super::plan::{
     deal, fits_with, gather_entries, items_per_job, job_units, kv_format, kv_route, plan_slots,
     Slots,
 };
-use super::probe::{PROBE_HEADS_A_JOB, PROBE_SKIP_GATHERS, PROBE_SKIP_MASK, PROBE_STAGES};
+use super::probe::{stages, PROBE_HEADS_A_JOB, PROBE_SKIP_GATHERS, PROBE_SKIP_MASK};
 use super::{shape_error, Item, Operands, Rows, Sinks, Softmax};
 use crate::job::{
     face_row, push_block, read_face_row, read_tiles, slot, write_face_row, Entry, GatherB,
@@ -37,9 +37,9 @@ pub struct RowsJobs<'a> {
 /// `softmax(scale q_i K_i^T, masked) V_i` for each key/value head `i` of `items`, as one op:
 /// `q_i` is `[m, d]`, `K_i` `[l, d]`, `V_i` `[l, dv]`, `mask` the `[1, l]` positions not
 /// attended (`true`), the same for every row. The result is `place.out`, each head's output rows
-/// where `place` puts them ([`Placement`]; [`Placement::stacked`] makes the `[1, items.len() m dv]`
-/// row, the `[items.len() m, dv]` stack of the heads' rows in row-major order, which is the row a
-/// projection after attention reads); its padding is undefined.
+/// where `place` puts them ([`Placement`](super::Placement); [`Placement::stacked`](super::Placement::stacked) makes
+/// the `[1, items.len() m dv]` row, the `[items.len() m, dv]` stack of the heads' rows in row-major order, which is the
+/// row a projection after attention reads); its padding is undefined.
 ///
 /// The placement moves bytes only: each head's query rows are read into rows `0..m` of its `A`
 /// slots, and its output rows written from rows `0..m` of its result, wherever they lie, so every
@@ -86,13 +86,8 @@ pub fn attention_rows(alloc: &mut DramAlloc, asked: &Rows<'_>, on: RowsJobs<'_>)
     let per_job = if runs > 1 || sinks.is_some() {
         1
     } else {
-        let cap = PROBE_HEADS_A_JOB.load(std::sync::atomic::Ordering::Relaxed);
         let fits = items_per_job([m, d, l, dv], k.elem).max(1);
-        if cap == 0 {
-            fits
-        } else {
-            fits.min(cap)
-        }
+        fits.min(PROBE_HEADS_A_JOB.get().unwrap_or(fits))
     };
     let deal = deal(heads.len(), on.units, per_job);
     // Job `j` runs on unit `j % spread`, its jobs in order: the first `spread` are each unit's
@@ -353,14 +348,14 @@ impl JobsOf<'_> {
         }
         // The mask, the same row for every head, once a unit: in its first job, between the
         // keys and the values, where a job of one head has always read it.
-        if first && !PROBE_SKIP_MASK.load(std::sync::atomic::Ordering::Relaxed) {
+        if first && !PROBE_SKIP_MASK.on() {
             gather.extend(read_tiles(mask, [0, 0], [1, l], at.mask, "a mask")?);
         }
         gather.extend(values);
-        if PROBE_SKIP_GATHERS.load(std::sync::atomic::Ordering::Relaxed) {
+        if PROBE_SKIP_GATHERS.on() {
             gather.clear();
         }
-        let stages = PROBE_STAGES.load(std::sync::atomic::Ordering::Relaxed);
+        let stages = stages();
         let steps: Vec<&Step> = steps
             .iter()
             .enumerate()

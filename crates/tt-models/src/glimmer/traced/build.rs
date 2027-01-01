@@ -139,41 +139,48 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         }))
     }
 
+    /// An eager pass of each kind, so what the model's ops keep between calls (a scale's upload, a table laid
+    /// out again) is in place before a capture reads it: made in a capture that plans L1, it is missing from
+    /// the one that applies the plan, which is then refused. Over caches of one chunk of `c`: an eager pass
+    /// writes into a copy of its caches, which beside long ones there is no room for.
+    fn warm(
+        model: &ShardedGlimmer<B>,
+        plan: &Plan,
+        devices: &[B::Device],
+        c: usize,
+    ) -> Result<(), GenerateError> {
+        let slots = plan.slots;
+        let zero = on_each::<B, 1>(vec![0], [1], devices).0;
+        let tokens = on_each::<B, 2>(vec![0; c], [1, c], devices).0;
+        let (y, _) = model.chunk(&tokens, &zero, &zero, c, &model.cache(c, 1, c));
+        let tokens = on_each::<B, 2>(vec![0; slots], [slots, 1], devices).0;
+        let positions = on_each::<B, 1>(vec![0; slots], [slots], devices).0;
+        let (stepped, _) = model.step(&tokens, &positions, c, &model.cache(c, slots, c));
+        for y in y.into_iter().chain(stepped) {
+            try_read(y)?;
+        }
+        for &rows in &plan.checks {
+            let tokens = on_each::<B, 2>(vec![0; slots * rows], [slots, rows], devices).0;
+            let (y, _) = model.step(&tokens, &positions, c, &model.cache(c, slots, c));
+            for y in y {
+                try_read(y)?;
+            }
+        }
+        for &rows in &plan.rounds {
+            let last = on_each::<B, 1>(vec![0; slots], [slots], devices).0;
+            let cache = model.cache(c, slots, c);
+            for y in model.round(&last, &positions, rows, c, &cache).logits {
+                try_read(y)?;
+            }
+        }
+        Ok(())
+    }
+
     fn build(model: &'m ShardedGlimmer<B>, plan: &Plan) -> Result<Self, GenerateError> {
         let devices = model.devices();
         let largest = plan.chunks.iter().copied().max().unwrap_or(1);
         let slots = plan.slots;
-        // An eager pass of each kind first, so what the model's ops keep between calls (a scale's
-        // upload, a table laid out again) is in place before a capture reads it: made in a capture
-        // that plans L1, it is missing from the one that applies the plan, which is then refused.
-        // Over caches of one chunk: an eager pass writes into a copy of its caches, which beside
-        // long ones there is no room for.
-        {
-            let c = largest;
-            let zero = on_each::<B, 1>(vec![0], [1], &devices).0;
-            let tokens = on_each::<B, 2>(vec![0; c], [1, c], &devices).0;
-            let (y, _) = model.chunk(&tokens, &zero, &zero, c, &model.cache(c, 1, c));
-            let tokens = on_each::<B, 2>(vec![0; slots], [slots, 1], &devices).0;
-            let positions = on_each::<B, 1>(vec![0; slots], [slots], &devices).0;
-            let (stepped, _) = model.step(&tokens, &positions, c, &model.cache(c, slots, c));
-            for y in y.into_iter().chain(stepped) {
-                try_read(y)?;
-            }
-            for &rows in &plan.checks {
-                let tokens = on_each::<B, 2>(vec![0; slots * rows], [slots, rows], &devices).0;
-                let (y, _) = model.step(&tokens, &positions, c, &model.cache(c, slots, c));
-                for y in y {
-                    try_read(y)?;
-                }
-            }
-            for &rows in &plan.rounds {
-                let last = on_each::<B, 1>(vec![0; slots], [slots], &devices).0;
-                let cache = model.cache(c, slots, c);
-                for y in model.round(&last, &positions, rows, c, &cache).logits {
-                    try_read(y)?;
-                }
-            }
-        }
+        Self::warm(model, plan, &devices, largest)?;
         // What is left where the engine says so (not a simulator's).
         let free = || burn_tt::gddr_free_bytes(devices[0]).map_or(0, |(_, all)| all);
         let (mut left, mut taken) = (free(), Vec::new());
@@ -273,9 +280,9 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         })
     }
 
-    /// A pass's results as a trace leaves them, on each card: its part of the logits ([`LOGITS`]),
-    /// each row's first largest of them and its value ([`BEST`]), its short lists of the largest
-    /// ([`LISTS`]), and the new state.
+    /// A pass's results as a trace leaves them, on each card: its part of the logits ([`LOGITS`](super::LOGITS)),
+    /// each row's first largest of them and its value ([`BEST`](super::BEST)), its short lists of the largest
+    /// ([`LISTS`](super::LISTS)), and the new state.
     fn passed((logits, state): (Vec<Tensor<B, 2>>, State<B>)) -> Passed {
         let outs = logits.into_iter().map(|y| {
             // The value by a reduction: a `gather` of one column reads the whole row on one unit.

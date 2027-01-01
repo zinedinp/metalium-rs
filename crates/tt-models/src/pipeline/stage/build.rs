@@ -65,10 +65,19 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> Stage<'m, M, B> {
             // Where a build that is the last one's begins, that one's traces are put back in its place.
             let name = names::stage_build(s, slots, shapes, guesses);
             let point = snapshot_point::<B>(model.snapshot_identity(), &name, devices)?;
+            // Of several stages, built at once, none is the whole model's build.
+            let traces = build.keys().len() * slots;
+            let whole = model.ends() == [true, true];
             if let Some(point) = &point {
                 if let Some(stage) = build.put_back(point, slots)? {
+                    if whole {
+                        crate::progress::traces(traces, traces);
+                    }
                     return Ok(stage);
                 }
+            }
+            if whole {
+                crate::progress::traces(traces, 0);
             }
             (build.captured(slots)?, point)
         };

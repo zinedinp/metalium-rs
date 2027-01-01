@@ -28,12 +28,14 @@
 
 use std::time::{Duration, Instant};
 
-use tensix_isa::eth::mover::event as ev;
+use tensix_isa::eth::mover::Event;
+use tensix_isa::noc::{Noc0, NocCoord};
 use tt_device::tlb::WindowKind;
 use tt_kernels::link::{
     Dest, Dir, Doorbell, EthEvent, Fill, Mover, RingGeometry, RingPage, Signal, Source,
 };
-use tt_tests::bench::{pattern, report, report_rate, wait_for_links, with_cards, Stats};
+use tt_tests::bench::{report, report_rate, wait_for_links, with_cards, Stats};
+use tt_tests::data::pattern;
 use tt_tests::harness::{tile, Dev};
 
 /// E1's counter rate on these cards (`silicon_bench_eth_hop`, `1795960778`).
@@ -62,10 +64,10 @@ fn pages_tensix(
 fn sender_span(t: &[EthEvent], first: u32, pages: u32) -> Option<f64> {
     let pick = t
         .iter()
-        .find(|e| e.event == ev::SEND_PICKUP && e.seq == first)?;
+        .find(|e| e.event == Event::SEND_PICKUP && e.seq == first)?;
     let ack = t
         .iter()
-        .find(|e| e.event == ev::ACK_SEEN && (e.seq.wrapping_sub(pages) as i32) >= 0)?;
+        .find(|e| e.event == Event::ACK_SEEN && (e.seq.wrapping_sub(pages) as i32) >= 0)?;
     Some(f64::from(ack.cycles.wrapping_sub(pick.cycles)) / E1_MHZ)
 }
 
@@ -207,9 +209,8 @@ fn ring_small() {
 #[ignore = "benchmark"]
 fn ring_throughput() {
     two_cards(|s| {
-        let (src, dst) = (tile(s.a, 3, 4), tile(s.b, 3, 4));
-        // Tensix L1 -> Tensix L1: one run of pages a size.
-        for (depth, slot, total) in [
+        let l1 = (tile(s.a, 3, 4), tile(s.b, 3, 4));
+        for (depth, slot_bytes, total) in [
             (1u32, 4096u32, 4096u32),
             (8, 16384, 16384),
             (8, 16384, 65536),
@@ -217,142 +218,139 @@ fn ring_throughput() {
             (8, 8192, 131072),
             (4, 16384, 131072),
         ] {
-            let g = RingGeometry {
-                depth,
-                slot_bytes: slot,
-            };
-            let n = total / slot;
-            let data = pattern(total as usize, total ^ depth);
-            s.a.write_fenced(&s.wa, src, 0x4_0000, &data).unwrap();
-            let mut m = Mover::start_ring(
-                (s.a, &s.wa),
-                (s.b, &s.wb),
-                s.link,
-                tt_firmware_images::ETH_E1,
-                g,
-            )
-            .unwrap();
-            m.load_ring(
-                (s.a, &s.wa),
-                (s.b, &s.wb),
-                Dir::AToB,
-                Doorbell::Ready,
-                None,
-                &pages_tensix(n, slot, src, dst),
-            )
-            .unwrap();
-            let (mut host, mut e1) = (Vec::new(), Vec::new());
-            for r in 0..RUNS as u32 {
-                s.b.write_fenced(&s.wb, dst, 0x4_0000, &vec![0xEE; total as usize])
-                    .unwrap();
-                let (h, e) = run(s, &m, r * n, n);
-                host.push(h);
-                e1.extend(e);
-                let mut got = vec![0u8; total as usize];
-                s.b.read(&s.wb, dst, 0x4_0000, &mut got).unwrap();
-                assert!(
-                    got == data,
-                    "{total} B, depth {depth}, slot {slot}, run {r}"
-                );
-            }
-            let key = format!(
-                "Z1 ring, Tensix -> Tensix, {} KiB in {n} pages of {} KiB, depth {depth}",
-                total / 1024,
-                slot / 1024
-            );
-            report(&format!("{key}, host"), "us", "host", Stats::of(host));
-            report_rate(
-                &format!("{key}, E1 pickup to last ack"),
-                "E1 counter",
-                f64::from(total),
-                Stats::of(e1),
-                None,
-            );
+            tensix_to_tensix(s, l1, RingGeometry { depth, slot_bytes }, total);
         }
-        // GDDR -> GDDR, four 4-KiB tile slots a page in four channels.
-        let (ga, gb) = (s.a.dram_grid(&s.wa).unwrap(), s.b.dram_grid(&s.wb).unwrap());
         for pages in [4u32, 144] {
-            let g = RingGeometry {
-                depth: 8,
-                slot_bytes: 16384,
-            };
-            let mut list = Vec::new();
-            let mut want = Vec::new();
-            for k in 0..pages {
-                let (mut fill, mut out) = (Vec::new(), Vec::new());
-                for i in 0..4u32 {
-                    let at = AT + u64::from(k * 4 + i) * 4096;
-                    let sr = ga
-                        .channel(((k + i) % 8) as u8)
-                        .unwrap()
-                        .range(at, 4096)
-                        .unwrap();
-                    let dr = gb
-                        .channel(((k * 3 + i) % 8) as u8)
-                        .unwrap()
-                        .range(at + 0x100_0000, 4096)
-                        .unwrap();
-                    let d = pattern(4096, k * 4 + i);
-                    s.a.dram_write(&s.wa, sr, &d).unwrap();
-                    fill.push((Source::Dram(sr), i * 4096, 4096));
-                    out.push((i * 4096, 4096, Dest::Dram(dr)));
-                    want.push((dr, d));
-                }
-                list.push(RingPage {
-                    fill: Fill::Pieces(fill),
-                    len: 16384,
-                    out,
-                    signal: Signal::None,
-                });
-            }
-            let mut m = Mover::start_ring(
-                (s.a, &s.wa),
-                (s.b, &s.wb),
-                s.link,
-                tt_firmware_images::ETH_E1,
-                g,
-            )
-            .unwrap();
-            m.load_ring(
-                (s.a, &s.wa),
-                (s.b, &s.wb),
-                Dir::AToB,
-                Doorbell::Ready,
-                None,
-                &list,
-            )
-            .unwrap();
-            let (mut host, mut e1) = (Vec::new(), Vec::new());
-            for r in 0..RUNS as u32 {
-                let (h, e) = run(s, &m, r * pages, pages);
-                host.push(h);
-                e1.extend(e);
-            }
-            for (i, (dr, d)) in want.iter().enumerate() {
-                let mut got = vec![0u8; 4096];
-                s.b.dram_read(&s.wb, *dr, &mut got).unwrap();
-                assert!(&got == d, "GDDR {pages} pages: piece {i}");
-            }
-            let total = f64::from(pages * 16384);
-            let key = format!(
-                "Z1 ring, GDDR -> GDDR, {} KiB in {pages} pages of 4 tile slots, depth 8",
-                pages * 16
-            );
-            report(&format!("{key}, host"), "us", "host", Stats::of(host));
-            report_rate(
-                &format!("{key}, E1 pickup to last ack"),
-                "E1 counter",
-                total,
-                Stats::of(e1),
-                None,
-            );
+            gddr_to_gddr(s, pages);
         }
     });
 }
 
+/// A mover on the link with `pages` loaded, card 0's to card 1's.
+fn loaded(s: &mut Setup<'_>, g: RingGeometry, pages: &[RingPage]) -> Mover {
+    let mut m = Mover::start_ring(
+        (s.a, &s.wa),
+        (s.b, &s.wb),
+        s.link,
+        tt_firmware_images::ETH_E1,
+        g,
+    )
+    .unwrap();
+    m.load_ring(
+        (s.a, &s.wa),
+        (s.b, &s.wb),
+        Dir::AToB,
+        Doorbell::Ready,
+        None,
+        pages,
+    )
+    .unwrap();
+    m
+}
+
+fn report_ring(key: &str, bytes: u32, host: Vec<f64>, e1: Vec<f64>) {
+    report(&format!("{key}, host"), "us", "host", Stats::of(host));
+    report_rate(
+        &format!("{key}, E1 pickup to last ack"),
+        "E1 counter",
+        f64::from(bytes),
+        Stats::of(e1),
+        None,
+    );
+}
+
+/// Tensix L1 to Tensix L1: one run of pages of `total` bytes.
+fn tensix_to_tensix(
+    s: &mut Setup<'_>,
+    (src, dst): (NocCoord<Noc0>, NocCoord<Noc0>),
+    g: RingGeometry,
+    total: u32,
+) {
+    let (depth, slot) = (g.depth, g.slot_bytes);
+    let n = total / slot;
+    let data = pattern(total as usize, total ^ depth);
+    s.a.write_fenced(&s.wa, src, 0x4_0000, &data).unwrap();
+    let m = loaded(s, g, &pages_tensix(n, slot, src, dst));
+    let (mut host, mut e1) = (Vec::new(), Vec::new());
+    for r in 0..RUNS as u32 {
+        s.b.write_fenced(&s.wb, dst, 0x4_0000, &vec![0xEE; total as usize])
+            .unwrap();
+        let (h, e) = run(s, &m, r * n, n);
+        host.push(h);
+        e1.extend(e);
+        let mut got = vec![0u8; total as usize];
+        s.b.read(&s.wb, dst, 0x4_0000, &mut got).unwrap();
+        assert!(
+            got == data,
+            "{total} B, depth {depth}, slot {slot}, run {r}"
+        );
+    }
+    let key = format!(
+        "Z1 ring, Tensix -> Tensix, {} KiB in {n} pages of {} KiB, depth {depth}",
+        total / 1024,
+        slot / 1024
+    );
+    report_ring(&key, total, host, e1);
+}
+
+/// GDDR to GDDR, four 4-KiB tile slots a page in four channels.
+fn gddr_to_gddr(s: &mut Setup<'_>, pages: u32) {
+    let (ga, gb) = (s.a.dram_grid(&s.wa).unwrap(), s.b.dram_grid(&s.wb).unwrap());
+    let g = RingGeometry {
+        depth: 8,
+        slot_bytes: 16384,
+    };
+    let mut list = Vec::new();
+    let mut want = Vec::new();
+    for k in 0..pages {
+        let (mut fill, mut out) = (Vec::new(), Vec::new());
+        for i in 0..4u32 {
+            let at = AT + u64::from(k * 4 + i) * 4096;
+            let sr = ga
+                .channel(((k + i) % 8) as u8)
+                .unwrap()
+                .range(at, 4096)
+                .unwrap();
+            let dr = gb
+                .channel(((k * 3 + i) % 8) as u8)
+                .unwrap()
+                .range(at + 0x100_0000, 4096)
+                .unwrap();
+            let d = pattern(4096, k * 4 + i);
+            s.a.dram_write(&s.wa, sr, &d).unwrap();
+            fill.push((Source::Dram(sr), i * 4096, 4096));
+            out.push((i * 4096, 4096, Dest::Dram(dr)));
+            want.push((dr, d));
+        }
+        list.push(RingPage {
+            fill: Fill::Pieces(fill),
+            len: 16384,
+            out,
+            signal: Signal::None,
+        });
+    }
+    let m = loaded(s, g, &list);
+    let (mut host, mut e1) = (Vec::new(), Vec::new());
+    for r in 0..RUNS as u32 {
+        let (h, e) = run(s, &m, r * pages, pages);
+        host.push(h);
+        e1.extend(e);
+    }
+    for (i, (dr, d)) in want.iter().enumerate() {
+        let mut got = vec![0u8; 4096];
+        s.b.dram_read(&s.wb, *dr, &mut got).unwrap();
+        assert!(&got == d, "GDDR {pages} pages: piece {i}");
+    }
+    let key = format!(
+        "Z1 ring, GDDR -> GDDR, {} KiB in {pages} pages of 4 tile slots, depth 8",
+        pages * 16
+    );
+    report_ring(&key, pages * 16384, host, e1);
+}
+
 /// The first event `e` at or past count `seq` (counts: records, landings,
 /// completions and acknowledgements are stamped with a running count).
-fn first_at(t: &[EthEvent], e: u32, seq: u32) -> Option<u32> {
+fn first_at(t: &[EthEvent], e: Event, seq: u32) -> Option<u32> {
     t.iter()
         .find(|x| x.event == e && (x.seq.wrapping_sub(seq) as i32) >= 0)
         .map(|x| x.cycles)
@@ -381,8 +379,8 @@ fn meter(s: &mut Setup<'_>, m: &Mover, done: u32, n: u32, label: &str) -> f64 {
         Mover::ring_state(s.b, &s.wb, l.b).unwrap(),
     );
     let us = |c: u32, base: u32| f64::from(c.wrapping_sub(base)) / E1_MHZ;
-    let t0 = first_at(&tx, ev::SEND_PICKUP, done + 1).unwrap();
-    let r0c = first_at(&rx, ev::RECORD_SEEN, done + 1).unwrap();
+    let t0 = first_at(&tx, Event::SEND_PICKUP, done + 1).unwrap();
+    let r0c = first_at(&rx, Event::RECORD_SEEN, done + 1).unwrap();
     println!(
         "MEASURE Z1 meter, {label}: page: sender pickup, reads done, data issued, record issued, ack seen | \
          receiver record seen, landed, written out, ack issued (us, each end's own counter)"
@@ -394,20 +392,20 @@ fn meter(s: &mut Setup<'_>, m: &Mover, done: u32, n: u32, label: &str) -> f64 {
         let q = done + k + 1;
         println!(
             "MEASURE   {k:3}: {} {} {} {} {} | {} {} {} {}",
-            f(first_at(&tx, ev::SEND_PICKUP, q), t0),
-            f(first_at(&tx, ev::NOC_IN_DONE, q), t0),
-            f(first_at(&tx, ev::DATA_SENT, q), t0),
-            f(first_at(&tx, ev::RECORD_SENT, q), t0),
-            f(first_at(&tx, ev::ACK_SEEN, q), t0),
-            f(first_at(&rx, ev::RECORD_SEEN, q), r0c),
-            f(first_at(&rx, ev::LANDED, q), r0c),
-            f(first_at(&rx, ev::NOC_OUT_DONE, q), r0c),
-            f(first_at(&rx, ev::ACK_SENT, q), r0c),
+            f(first_at(&tx, Event::SEND_PICKUP, q), t0),
+            f(first_at(&tx, Event::NOC_IN_DONE, q), t0),
+            f(first_at(&tx, Event::DATA_SENT, q), t0),
+            f(first_at(&tx, Event::RECORD_SENT, q), t0),
+            f(first_at(&tx, Event::ACK_SEEN, q), t0),
+            f(first_at(&rx, Event::RECORD_SEEN, q), r0c),
+            f(first_at(&rx, Event::LANDED, q), r0c),
+            f(first_at(&rx, Event::NOC_OUT_DONE, q), r0c),
+            f(first_at(&rx, Event::ACK_SENT, q), r0c),
         );
     }
     let last = done + n;
-    let landed_first = first_at(&rx, ev::LANDED, done + 1).map(|c| us(c, r0c));
-    let seen_last = first_at(&rx, ev::RECORD_SEEN, last).map(|c| us(c, r0c));
+    let landed_first = first_at(&rx, Event::LANDED, done + 1).map(|c| us(c, r0c));
+    let seen_last = first_at(&rx, Event::RECORD_SEEN, last).map(|c| us(c, r0c));
     println!(
         "MEASURE Z1 meter, {label}: receiver: landing stalls {} passes, first page landed at {landed_first:?} us, \
          last record seen at {seen_last:?} us (landed after the last record: no overlap of wire and write-out); \

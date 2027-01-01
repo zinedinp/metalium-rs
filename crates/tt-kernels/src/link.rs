@@ -27,7 +27,9 @@ mod transfer;
 pub use error::{LinkError, Result};
 pub use health::{EndState, EthEvent, LinkHealth, NiuState};
 pub use ring::{Fill, RingGeometry, RingPage, RingState};
-pub use start::{park_quiesced, probe_seq_start, LinkEnd};
+#[cfg(any(test, feature = "test-probes"))]
+pub use start::probe_seq_start;
+pub use start::{park_quiesced, LinkEnd};
 pub use stream::{QueueStream, RingShape, StreamFault, StreamStats};
 use transfer::{check_lengths, dest_words, source_words};
 pub use transfer::{
@@ -124,7 +126,7 @@ impl Mover {
     /// `dir`'s start: its first send is numbered `mover::next_seq` of it, and
     /// each later one the next (`mover::seq_count` counts them); a window's
     /// `k`th transfer (`queue::ISSUED`) is numbered this plus `k`. Random for
-    /// each mover ([`probe_seq_start`] fixes it), never 0; 0 in ring mode.
+    /// each mover (`probe_seq_start` fixes it), never 0; 0 in ring mode.
     pub fn start_seq(&self, dir: Dir) -> u32 {
         self.start[self.end(dir).1]
     }

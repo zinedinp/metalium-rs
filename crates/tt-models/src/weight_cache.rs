@@ -12,6 +12,8 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
+use burn_tt::storage::{BfpFormat, BfpTiles};
+
 /// File format. Stays 1 until the format is merged; until then a changed format means deleting old caches.
 pub const VERSION: u32 = 1;
 
@@ -76,6 +78,52 @@ impl Record {
         match self {
             Self::Image { name, .. } | Self::Values { name, .. } => name,
         }
+    }
+
+    /// A matrix's packed tiles as the record of `name`.
+    pub fn of_tiles(name: String, tiles: BfpTiles) -> Self {
+        Self::Image {
+            name,
+            format: match tiles.format {
+                BfpFormat::Bfp8 => 8,
+                BfpFormat::Bfp4 => 4,
+                BfpFormat::Bfp2 => 2,
+            },
+            rows: tiles.rows as u32,
+            cols: tiles.cols as u32,
+            slot_bytes: tiles.format.slot_bytes() as u32,
+            tiles: tiles.tiles,
+        }
+    }
+
+    /// [`Self::of_tiles`] back. An error where the record is no matrix, or one in slots of another size.
+    pub fn into_tiles(self) -> Result<BfpTiles, String> {
+        let Self::Image {
+            name,
+            format: width,
+            rows,
+            cols,
+            slot_bytes,
+            tiles,
+        } = self
+        else {
+            return Err(format!("{}: no packed tiles", self.name()));
+        };
+        let format = match width {
+            8 => Some(BfpFormat::Bfp8),
+            4 => Some(BfpFormat::Bfp4),
+            2 => Some(BfpFormat::Bfp2),
+            _ => None,
+        };
+        let format = format
+            .filter(|f| f.slot_bytes() == u64::from(slot_bytes))
+            .ok_or_else(|| format!("{name}: BFP{width} in {slot_bytes}-byte slots"))?;
+        Ok(BfpTiles {
+            rows: rows as usize,
+            cols: cols as usize,
+            format,
+            tiles,
+        })
     }
 
     fn check(&self) -> Result<(), String> {
@@ -541,6 +589,26 @@ mod tests {
             dims: vec![2],
             values: vec![1.0, -2.0],
         }
+    }
+
+    #[test]
+    fn packed_tiles_are_a_record_and_back() {
+        let tiles = BfpTiles {
+            rows: 32,
+            cols: 64,
+            format: BfpFormat::Bfp4,
+            tiles: vec![7; 2 * BfpFormat::Bfp4.slot_bytes() as usize],
+        };
+        let record = Record::of_tiles("layers.0.gate".into(), tiles.clone());
+        record.check().unwrap();
+        assert_eq!(record.into_tiles().unwrap(), tiles);
+        let values = Record::Values {
+            name: "norm".into(),
+            dtype: 0,
+            dims: vec![1],
+            values: vec![1.0],
+        };
+        assert!(values.into_tiles().unwrap_err().contains("norm"));
     }
 
     #[test]

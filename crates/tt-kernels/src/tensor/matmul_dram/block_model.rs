@@ -7,6 +7,9 @@ use crate::matmul::{self, Fidelity, SrcRoute, Staging};
 use crate::tensor::error::{Result, TensorError};
 use crate::tensor::work::pipelining_pays;
 
+#[cfg(doc)]
+use super::block_stream_plan;
+
 /// What [`block_stream_plan`]'s model takes a unit to spend on a K-tile pair, on an output tile's
 /// reload and pack a chunk, and on a chunk's batch (its launch, credits and retire), in us; and
 /// GDDR's read rates, a card's and one unit's, in bytes a us. From card 0's sweeps
@@ -33,7 +36,7 @@ pub const BLOCK_SIDE_MAX: usize = 16;
 /// up on a product.
 pub(super) const BLOCK_FIT_TRIES: usize = 8;
 
-/// A K-streamed blocked product's shape ([`BlockStream`]): `[mb, kq, nb]`, its chunks a job, and
+/// A K-streamed blocked product's shape ([`BlockStream`](super::BlockStream)): `[mb, kq, nb]`, its chunks a job, and
 /// what [`block_stream_plan`]'s model makes of it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BlockStreamShape {
@@ -90,14 +93,6 @@ impl ProductPlan {
     }
 }
 
-/// Whether products built are to say how they were planned ([`ProductPlan`]): while a capture counts
-/// its ops, in the profile mode or for a plan.
-static COUNT_PRODUCTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub(crate) fn count_products(on: bool) {
-    COUNT_PRODUCTS.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
 fn ns(us: f64) -> u64 {
     (us * 1e3).round() as u64
 }
@@ -111,7 +106,7 @@ pub(super) fn other_form(tiles: [usize; 3], block: [usize; 3]) -> (&'static str,
     }
 }
 
-/// The [`ProductPlan`] of a product about to be built; none where nothing counts. `model_us`: the
+/// The [`ProductPlan`] of a product about to be built; none where no capture counts them. `model_us`: the
 /// modelled time of what runs, where the model was asked.
 pub(super) fn planned_product(
     tiles: [usize; 3],
@@ -121,7 +116,7 @@ pub(super) fn planned_product(
     model_us: Option<f64>,
     route: SrcRoute,
 ) -> Vec<ProductPlan> {
-    if !COUNT_PRODUCTS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !crate::plan_context::counts_products() {
         return Vec::new();
     }
     let rivals = match model_us {
@@ -194,7 +189,7 @@ pub fn block_stream_model(
 }
 
 /// The same model of the product's other paths: `[mc, kc, nc]` as `matmul_dram`
-/// runs it (after [`blocks`]), `K` whole (its reads and compute one after another under
+/// runs it (after [`blocks`](super::blocks)), `K` whole (its reads and compute one after another under
 /// [`Staging::Slots`]) or in K blocks of one output tile, the partial through GDDR.
 pub fn blocked_paths_model(
     [mt, kt, nt]: [usize; 3],
@@ -223,7 +218,7 @@ pub fn blocked_paths_model(
 }
 
 /// A GDDR product's chunk plan before a packed `A`'s `K` blocks, as
-/// [`matmul_dram`] makes it: its staging, the arena's floor for it
+/// [`matmul_dram`](super::matmul_dram) makes it: its staging, the arena's floor for it
 /// ([`matmul::plan_floor`]) and its `[mc, kc, nc]` tiles.
 pub(super) fn chunk_plan(
     [m, k, n]: [usize; 3],

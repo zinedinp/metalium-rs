@@ -29,6 +29,7 @@ listed in [tt-models](../crates/tt-models/README.md), and its profiles go in a `
 | [l1-residency.md](guide/l1-residency.md) | keep a trace's tensors in L1 |
 | [storage-formats.md](guide/storage-formats.md) | choose BF16 or block-float storage, and a numeric contract |
 | [multi-card.md](guide/multi-card.md) | use two cards: links, pipeline, tensor and data parallel |
+| [code-quality.md](guide/code-quality.md) | know what is checked, why a lint is off, and what is meant as it is |
 
 ## Learnings
 
@@ -68,10 +69,10 @@ listed in [tt-models](../crates/tt-models/README.md), and its profiles go in a `
 
 - [roadmap.md](plans/roadmap.md): all open work, by area.
 - [blackhole-native-ptq.md](plans/blackhole-native-ptq.md): BFP4 and BFP2 weights by offline quantization (`tt-quant`): what is left, and ideas not scheduled (a low-rank correction beside BFP2).
-- [serving-and-models.md](plans/serving-and-models.md): Phase 4 — paged KV cache, card-pool `tt-serve-switch`, and active model polish.
+- [serving-and-models.md](plans/serving-and-models.md): paged KV cache, serving API parity, and active model polish.
 - [prefill.md](plans/prefill.md): the active prefill target, an 8,192-token prompt in 3 s.
 - [glimmer-read-overlap.md](plans/glimmer-read-overlap.md): Muse Glimmer's weight reads under its other work, and how near its round is to the memory floor.
 - [training.md](plans/training.md): training parity with traced/fused inference, stateful optimizers, LLM `Autodiff` ops, and LoRA fine-tuning.
-- [code-quality.md](plans/code-quality.md): workspace-wide soundness fixes, lint ratchets, parallel god-file splits, trait consolidation, and test-binary consolidation.
+- [compiled-programs.md](plans/compiled-programs.md): direct L2/L3 compiled programs, specialized fast-path synthesis, and verified single-dispatch megakernels.
 - [inkling-attention-tp.md](proposals/inkling-attention-tp.md): Inkling's attention split by head over two cards.
 - [x280-on-card-dispatch.md](proposals/x280-on-card-dispatch.md): dispatch from the card's own Linux-capable cores.

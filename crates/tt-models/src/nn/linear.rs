@@ -53,3 +53,15 @@ pub(crate) fn project_into<B: Backend>(
         None => y,
     }
 }
+
+/// `y`'s last dimension cut into parts of `widths` columns, left to right: a joined product's results.
+pub(crate) fn split_columns<B: Backend, const N: usize>(
+    y: Tensor<B, 3>,
+    widths: [usize; N],
+) -> [Tensor<B, 3>; N] {
+    let mut at = 0;
+    widths.map(|w| {
+        at += w;
+        y.clone().narrow(2, at - w, w)
+    })
+}

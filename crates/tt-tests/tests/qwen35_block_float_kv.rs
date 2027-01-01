@@ -21,6 +21,7 @@ use tt_models::generate::{generate_fixed, FixedShapeDecoder, Shapes};
 use tt_models::quant::WeightOptions;
 use tt_models::qwen35::{Qwen35, Qwen35Config, QWEN3_5_4B};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::bits;
 
 const CONFIG: Qwen35Config = Qwen35Config {
     vocab: 4096,
@@ -82,7 +83,7 @@ fn a_block_float_cache_generates_traced_as_eager() {
                     .logits
                     .iter()
                     .zip(&bf16.logits)
-                    .filter(|(a, b)| ladder_support::bits(a) != ladder_support::bits(b))
+                    .filter(|(a, b)| bits(a) != bits(b))
                     .count();
                 assert!(moved > 0, "{what}: the logits are the BF16 cache's");
                 eprintln!(
@@ -127,11 +128,7 @@ fn through_fusion_a_block_float_cache_generates_traced_as_eager() {
             let eager = generate_fixed(&m, &prompt, 4, &shapes, &d).unwrap();
             assert_eq!(got.tokens, eager.tokens, "{kv:?}: tokens");
             for (a, b) in got.logits.iter().zip(&eager.logits) {
-                assert_eq!(
-                    ladder_support::bits(a),
-                    ladder_support::bits(b),
-                    "{kv:?}: logits"
-                );
+                assert_eq!(bits(a), bits(b), "{kv:?}: logits");
             }
             eprintln!("fusion, {kv:?}: traced = eager, tokens {:?}", got.tokens);
         }
@@ -179,7 +176,7 @@ fn a_chunk_over_a_longer_caches_first_positions_is_the_one_over_all() {
         let (whole, first) = (logits(&[]), logits(&[BLOCK]));
         assert_eq!(first.tokens, whole.tokens);
         for (a, b) in first.logits.iter().zip(&whole.logits) {
-            assert_eq!(ladder_support::bits(a), ladder_support::bits(b));
+            assert_eq!(bits(a), bits(b));
         }
     });
 }
@@ -239,7 +236,7 @@ fn a_long_step_attends_online_as_composed() {
         assert_eq!(got.tokens, eager.tokens, "traced against eager");
         let mut moved = 0;
         for ((a, b), c) in got.logits.iter().zip(&eager.logits).zip(&composed.logits) {
-            assert_eq!(ladder_support::bits(a), ladder_support::bits(b));
+            assert_eq!(bits(a), bits(b));
             let norm =
                 |x: &mut dyn Iterator<Item = f32>| x.map(|x| f64::from(x).powi(2)).sum::<f64>();
             let off = norm(&mut a.iter().zip(c).map(|(a, c)| a - c)) / norm(&mut c.iter().copied());
@@ -295,9 +292,7 @@ fn a_block_float_conversation_goes_on_from_what_was_kept() {
                 let pick = Some((&Sampler::Greedy, &mut Draws::new(0)));
                 g.prefill_on(&tokens[at..], at, pick).unwrap();
                 let steps = tokens.len()..tokens.len() + 3;
-                steps
-                    .map(|p| ladder_support::bits(&g.decode(77, p).unwrap()))
-                    .collect()
+                steps.map(|p| bits(&g.decode(77, p).unwrap())).collect()
             };
             let want = read(&next, 0);
             read(&first, 0);

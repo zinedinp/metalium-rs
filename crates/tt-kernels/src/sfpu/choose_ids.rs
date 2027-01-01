@@ -10,7 +10,7 @@
 //! **The order** is argmax's and [`super::topk`]'s: any NaN above every number, `-0` equal to `+0`,
 //! of equals the earliest. It is total, a segment's survivors stay in the order they lay, and a place
 //! among the `k` best of the row is among the `k` best of its segment; so the tree chooses exactly
-//! what one sort of the row would ([`reference`]).
+//! what one sort of the row would ([`reference()`]).
 //!
 //! **One job** ([`math`]) is [`super::choose`]'s steps for scores of either sign:
 //! 1. **Keys** (the first level's only): a score's bits, every NaN one key above infinity and `-0`
@@ -21,7 +21,7 @@
 //!
 //! The keys leave `Dst` after step 1, packed while step 2 only reads them.
 
-use tensix_isa::backend::{self, Before, ConfigWords};
+use tensix_isa::backend::{self, Before};
 use tensix_isa::compact::Compact;
 use tensix_isa::dm::words::{Fill, FillOp};
 use tensix_isa::dm::TILE_SLOT;
@@ -29,12 +29,11 @@ use tensix_isa::isa::Instruction;
 use tensix_isa::l1::SLOT_DATA;
 use tensix_isa::sync::{self, Semaphore, Unit};
 
-use super::choose::{self, At, Order, CUT_ROUNDS, LAST, NONE};
+use super::choose::{self, At, Lay, Order, CUT_ROUNDS, LAST, NONE};
 use super::{Cond, Format, LReg, LoopPolicy, Program};
 use crate::code::Code;
 use crate::datapath::{
-    clear_unpacker0_adcs, config_program, pack_tile_from_dst, state_id, thread_config,
-    tile_unpack_config, unpack_datums_to_dst, unpack_tile_to_dst,
+    pack_tile_from_dst, state_id, tile_unpack_prelude, unpack_datums_to_dst, unpack_tile_to_dst,
 };
 use crate::job::slot;
 use crate::l1::{PlanError, Requirements};
@@ -103,6 +102,7 @@ fn math(node: Node, hand: Vec<Instruction>, take: Vec<Instruction>) -> Code {
     if node.scores {
         out = out.then(choose::keys(
             places,
+            Lay::Faces,
             |p| {
                 p.load(LReg::L5, Format::Int32, at.limit);
                 p.loadi_bits(LReg::L4, 0x7f80_0000);
@@ -124,6 +124,7 @@ fn math(node: Node, hand: Vec<Instruction>, take: Vec<Instruction>) -> Code {
     let counted = places.next_multiple_of(128);
     let order = choose::keys(
         places,
+        Lay::Faces,
         |p| {
             // All but `k` are left out.
             p.loadi_bits(LReg::L0, (counted as i32 - k as i32) as u32);
@@ -160,10 +161,15 @@ fn math(node: Node, hand: Vec<Instruction>, take: Vec<Instruction>) -> Code {
     });
     // The keys are the packer's from here to the end of the rounds, which only read them.
     out.then(Code::plain(hand))
-        .then(choose::rounds(places, 32, Order::Ranks))
+        .then(choose::rounds(places, Lay::Faces, 32, Order::Ranks))
         .then(Code::plain(take))
         .then(order)
-        .then(choose::rounds(places, CUT_ROUNDS, Order::Magnitudes))
+        .then(choose::rounds(
+            places,
+            Lay::Faces,
+            CUT_ROUNDS,
+            Order::Magnitudes,
+        ))
         .then(flags.finish_code())
 }
 
@@ -268,11 +274,7 @@ pub fn plan_layout_in(node: Node, arena: tensix_isa::l1::Region) -> Result<Layou
 /// [`math`]; the keys, then the flags, out of the same rows.
 pub fn roles(layout: &Layout, node: Node) -> crate::code::LoopedRoles {
     let n = choose::tiles(node.places);
-    let mut unpack = thread_config();
-    unpack.extend(clear_unpacker0_adcs());
-    let mut words = ConfigWords::new();
-    tile_unpack_config(&mut words, layout.in_at);
-    unpack.extend(config_program(&words));
+    let mut unpack = tile_unpack_prelude(layout.in_at);
     for t in 0..n {
         unpack.extend(unpack_tile_to_dst(slot(layout.in_at, t), 64 * t as u32));
     }

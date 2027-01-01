@@ -2,7 +2,6 @@
 //! far.
 
 use std::ops::Range;
-use std::sync::atomic::Ordering;
 use tensix_isa::dm::record::{Gather, GatherOp};
 use tensix_isa::dm::words::Barrier;
 
@@ -126,7 +125,7 @@ fn busy_start(
     if own >= last {
         return last;
     }
-    if PROBE_BUSY_TOPS.load(Ordering::Relaxed) {
+    if PROBE_BUSY_TOPS.on() {
         return own;
     }
     // The ring's first slot, from the list's own `GATHER` records.
@@ -152,8 +151,8 @@ fn busy_start(
 }
 
 /// Where unit `u`'s list read ahead, `list` (its entries), bound for `to` in its stream, goes under
-/// [`Session::set_read_ahead_early`]: to just before the unit's arrival at the barrier of the op
-/// that ends at `to`, if that is the entry before `to` and no other unit of that op touches the L1
+/// [`Session::set_read_ahead_early`](super::Session::set_read_ahead_early): to just before the unit's arrival at the
+/// barrier of the op that ends at `to`, if that is the entry before `to` and no other unit of that op touches the L1
 /// the list's reads land in (`barriers::landing`, `barriers::others_touch_l1`); otherwise `to`.
 fn early_start(
     capture: &trace::Capture,

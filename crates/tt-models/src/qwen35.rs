@@ -71,7 +71,7 @@ pub use hybrid_cache::HybridCache;
 pub(crate) use hybrid_cache::Kept;
 use layer::Fast;
 pub(crate) use layer::FixedAt;
-pub use layer::{Layer, Mlp};
+pub use layer::Layer;
 pub use norm::GatedNorm;
 pub use streamed::is_embed_table;
 

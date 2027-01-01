@@ -22,7 +22,7 @@
 //! **Contract.** The performance contract (ADR 0008): deterministic, and not bit for bit the ops
 //! composed. The norm multiplies by the statistic's reciprocal where the composition divides by it,
 //! the parts of a row are this module's ([`part_tiles`], a function of the shape alone), and a BF16
-//! result is rounded to nearest with ties away from zero. [`reference`] predicts every bit.
+//! result is rounded to nearest with ties away from zero. [`reference`](mod@reference) predicts every bit.
 
 use tensix_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
@@ -40,8 +40,10 @@ pub mod reference;
 mod tests;
 
 use boundary::deal;
+pub use boundary::linked_ops;
+#[cfg(any(test, feature = "test-probes"))]
+pub use boundary::probe_misroute;
 pub(crate) use boundary::{linked, Linked, Stream};
-pub use boundary::{linked_ops, probe_misroute};
 use programs::{add_code, hold_code, scale_code, squares_code, sum_code};
 pub(crate) use programs::{inverse_code, inverse_code_halves, HALF_ROWS};
 

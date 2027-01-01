@@ -4,7 +4,9 @@ use burn_backend::TensorMetadata;
 
 use tt_kernels::mesh::Begin;
 
-use super::capture::{first_outputs, forgetting_failures, own_buffer, write_back, Step, Updates};
+use super::capture::{
+    first_outputs, forgetting_failures, own_buffer, write_back, Copies, Step, Updates,
+};
 use super::passes::{capture_planned, Captures};
 use super::{may_build, Capturing, Donation};
 use crate::error::TtError;
@@ -67,8 +69,8 @@ impl TracedInference {
 
     /// [`TracedInference::capture_with_state`] of part of a training step whose replays write
     /// the parameters in place, here or in another trace (a data-parallel step's backward pass
-    /// and, after the all-reduce, its update): captured as [`TracedTrainingStep`] captures, so no
-    /// copy derived from a parameter (a kept transpose, a convolution's relaid weights) is kept
+    /// and, after the all-reduce, its update): captured as [`TracedTrainingStep`](super::TracedTrainingStep) captures,
+    /// so no copy derived from a parameter (a kept transpose, a convolution's relaid weights) is kept
     /// and read stale by a later replay.
     pub fn capture_training(
         inputs: &[&TtTensor],
@@ -199,7 +201,11 @@ impl TracedInference {
             let kind = OutputKind::of(out);
             out_info.push((d.buffer.id, kind, [d.buffer.rows, d.buffer.cols]));
         }
-        let held_state = write_back(updates, &[device])?;
+        let copies = match step {
+            Step::Inference => Copies::Together,
+            Step::Training => Copies::Apart,
+        };
+        let held_state = write_back(updates, &[device], copies)?;
         guard.open = false;
         let id = server::run(device, |e, _| e.end_trace())?;
         let wanted = out_info.iter().map(|&(id, kind, _)| (id, kind)).collect();
@@ -417,7 +423,8 @@ impl TracedInference {
     /// [`TracedInference::run_timed`] with every unit's data mover stamping the replay's
     /// entries (`tt_kernels::profile`): where a replay's device time goes, op by op when
     /// read beside [`TracedInference::ops`]. Each unit's buffer holds 1,024 events, so
-    /// only a small trace fits (a model of one layer). Silicon only; dev-facing.
+    /// only a small trace fits (a model of one layer). Not while the profile mode is on: the mode
+    /// takes the stamps, and the stream comes back empty. Silicon only; dev-facing.
     #[doc(hidden)]
     pub fn run_profiled(
         &self,
@@ -461,20 +468,5 @@ impl<F: FnMut() -> (Vec<TtTensor>, Updates)> Captures for OneCard<'_, F> {
     fn take(&mut self, begin: Begin) -> Result<Option<Self::Taken>, TtError> {
         let (inputs, state) = (self.inputs, self.state);
         TracedInference::capture_once(inputs, state, begin, Step::Inference, &mut self.f)
-    }
-    fn has_pending_plan(&self) -> Result<bool, TtError> {
-        server::try_run(self.device, |e, _| e.has_pending_plan())?
-    }
-    fn share_scratch(&self, on: bool) -> Result<(), TtError> {
-        server::try_run(self.device, move |e, _| e.set_scratch_sharing(on))
-    }
-    fn spread(&self, on: bool) -> Result<(), TtError> {
-        server::try_run(self.device, move |e, _| e.set_spread_capture(on))?
-    }
-    fn clear_scattered_programs(&self) -> Result<bool, TtError> {
-        server::try_run(self.device, |e, _| e.clear_scattered_programs())?
-    }
-    fn clear_programs(&self) -> Result<(), TtError> {
-        server::try_run(self.device, |e, _| e.clear_unprotected_programs())?
     }
 }

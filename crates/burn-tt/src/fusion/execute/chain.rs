@@ -6,6 +6,7 @@ use burn_backend::TensorMetadata;
 use super::Run;
 use crate::fusion::chain::{ChainKind, ChainMatch};
 use crate::fusion::count;
+use crate::server::note;
 use crate::{TtBackend, TtTensor};
 
 /// `op` under `kind`'s name in the report.
@@ -22,6 +23,11 @@ impl Run<'_> {
         let Some(bound) = bound.filter(|bound| self.chain_applies(m, bound)) else {
             return self.as_recorded(0..m.num_ops);
         };
+        // A number that moves from step to step of a traced training step is read by an op of its own.
+        let numbers: Vec<u32> = bound.iter().map(|&v| (v as f32).to_bits()).collect();
+        if note::apart(&numbers).contains(&true) {
+            return self.as_recorded(0..m.num_ops);
+        }
         self.as_recorded(0..m.lead);
         // What the operations before the chain may make is looked at from here.
         let made = match m.kind {
@@ -52,9 +58,9 @@ impl Run<'_> {
                 cap.to_bits() == fill.to_bits()
                     && crate::ops::float::l2_clip_applies(&x, cap as f32)
             }
-            ChainKind::Softmax => crate::ops::softmax_short(),
-            ChainKind::PickNormalize => crate::ops::pick_normalize(),
-            ChainKind::SumProducts => crate::ops::route_joined(),
+            ChainKind::Softmax => crate::switches::softmax_short(),
+            ChainKind::PickNormalize => crate::switches::pick_normalize(),
+            ChainKind::SumProducts => crate::switches::route_joined(),
             _ => true,
         }
     }

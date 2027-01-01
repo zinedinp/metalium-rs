@@ -4,6 +4,7 @@
 use super::measured::thin_measured_choice;
 use super::reads::Reuse;
 use crate::matmul::{Fidelity, SrcRoute, Staging};
+use crate::probe::Probe;
 use crate::tensor::work::runs;
 use crate::tensor::{Arithmetic, Product};
 
@@ -48,8 +49,8 @@ impl ThinQuestion {
 pub const THIN_PULL_HOLDERS: [usize; 3] = [8, 16, 32];
 
 /// The one-tile-row blocks a measured [`ThinQuestion`] also times, `[1, kq, nb]`
-/// ([`BlockStream::Fixed`] at one tile row): `K` streamed `kq` tiles a chunk with its partials in
-/// L1, and `nb` output columns a job, so each `A` chunk read serves `nb` columns (review D1's
+/// ([`BlockStream::Fixed`](super::BlockStream::Fixed) at one tile row): `K` streamed `kq` tiles a chunk with its
+/// partials in L1, and `nb` output columns a job, so each `A` chunk read serves `nb` columns (review D1's
 /// bound, `1795801332`-`1795801529`: at 32 rows `down` 140.8 -> 83.0 us at `[1, 32, 2]`, `qkv`
 /// 69.2 -> 49.2 at `[1, 32, 4]`).
 pub const THIN_BLOCKS: [[usize; 3]; 6] = [
@@ -85,7 +86,7 @@ pub fn thin_blocks([kt, nt]: [usize; 2], units: usize) -> Vec<[usize; 3]> {
 pub enum ThinChoice {
     /// `A` pulled from this many holders a group ([`thin_share`]).
     Pull(usize),
-    /// [`BlockStream::Fixed`] with this `[1, kq, nb]` ([`THIN_BLOCKS`]).
+    /// [`BlockStream::Fixed`](super::BlockStream::Fixed) with this `[1, kq, nb]` ([`THIN_BLOCKS`]).
     Block([usize; 3]),
     /// Such a block with `A` pulled from this many holders: a unit's mover takes ~0.33 us to issue
     /// a read however short, and `A` read alone is one a tile of `K`, twice a chunk's reads of a `B`
@@ -134,7 +135,7 @@ pub(crate) fn thin_share(
 /// A one-tile-row product's output columns, one run a job, in the order a
 /// session deals them (job `j` to unit `j % units`): whole rounds of the plan's
 /// width `nc`, then what is left as even runs over as many units as it covers.
-/// [`blocks`] cuts every job `nc` wide, so the last round's few jobs leave most
+/// [`blocks`](super::blocks) cuts every job `nc` wide, so the last round's few jobs leave most
 /// units idle while some do a whole block more (`[1, 2048] @ [2048, 8192]`, `nc`
 /// 2 on 120 units: 8 units run two jobs of 2, 4 columns; spread, 16 run 2 + 1,
 /// and no unit more than the 3 that 256 columns over 120 units need). For
@@ -167,21 +168,17 @@ pub fn thin_runs(
 /// (`Session::set_even_deal`, on by default); off (`None`), the session's choice stands. Bit for
 /// bit either way: only which unit holds a column moves. Dev-facing: position weights were bounded
 /// and killed (a unit's rate follows the load its deal gives it).
-static PROBE_DEAL: std::sync::Mutex<Option<Vec<u32>>> = std::sync::Mutex::new(None);
+static PROBE_DEAL: Probe<Vec<u32>> = Probe::unset();
 
 /// Turn [`PROBE_DEAL`] on with these per-unit weights (empty: even), or off, process-wide.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_deal(weights: Option<Vec<u32>>) {
-    *PROBE_DEAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = weights;
+    PROBE_DEAL.set(weights);
 }
 
 pub(crate) fn probing_deal() -> Option<Vec<u32>> {
-    PROBE_DEAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+    PROBE_DEAL.get()
 }
 
 /// `total` cut in proportion to `weights` (all zero counts as all one), in whole parts summing

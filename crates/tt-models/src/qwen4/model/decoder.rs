@@ -109,10 +109,11 @@ impl<B: Backend> FixedShapeDecoder<B> for Qwen4<B> {
     fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
         (!self.files.is_empty()).then(|| burn_tt::snapshot::Identity {
             model: format!(
-                "Qwen4 {:?} {:?} {:?} {} {} {} {}",
+                "Qwen4 {:?} {:?} {:?} {:?} {} {} {} {}",
                 self.config,
                 self.span,
                 self.zeros,
+                self.experts,
                 self.delta_blocks,
                 self.blocks_from,
                 self.held_rows,

@@ -10,6 +10,9 @@
 //! The results are on the format's grid, so packing them is exact whichever exponent the packer
 //! then takes: a smaller largest value only makes the packer's step finer by a power of two.
 
+use std::ops::Range;
+
+use burn_tt::storage::RowSource;
 use tensix_layout::bfp::BfpFormat;
 
 /// Datums that share an exponent.
@@ -89,10 +92,44 @@ pub fn nearest_matrix(values: &[f32], cols: usize, format: BfpFormat) -> Vec<f32
     out
 }
 
+/// A matrix given by the block, its values on `format`'s grid as [`nearest_matrix`] puts them: for a
+/// store that packs its tiles straight from a file.
+pub struct OnGrid<S> {
+    pub inner: S,
+    pub format: BfpFormat,
+}
+
+impl<S: RowSource> RowSource for OnGrid<S> {
+    fn shape(&self) -> [usize; 2] {
+        self.inner.shape()
+    }
+
+    /// # Panics
+    ///
+    /// If `cols` cuts a group: a packer asks for whole tiles.
+    fn fill(&self, rows: Range<usize>, cols: Range<usize>, out: &mut [f32], stride: usize) {
+        let width = self.shape()[1];
+        assert!(
+            cols.start % GROUP == 0 && (cols.end % GROUP == 0 || cols.end == width),
+            "columns {cols:?} of {width}: not whole groups of {GROUP}"
+        );
+        self.inner.fill(rows.clone(), cols.clone(), out, stride);
+        let mut on_grid = [0f32; GROUP];
+        for r in 0..rows.len() {
+            for group in out[r * stride..][..cols.len()].chunks_mut(GROUP) {
+                let on_grid = &mut on_grid[..group.len()];
+                nearest(group, self.format, on_grid);
+                group.copy_from_slice(on_grid);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::quant::{bfp_round_trip, Format};
+    use burn_tt::storage::Rows;
 
     pub const FORMATS: [(BfpFormat, Format); 3] = [
         (BfpFormat::Bfp8, Format::Bfp8),
@@ -123,6 +160,30 @@ mod tests {
             .zip(b)
             .map(|(x, y)| (f64::from(*x) - f64::from(*y)).powi(2))
             .sum()
+    }
+
+    /// Block by block as a packer asks for them, the values of the whole matrix's rounding.
+    #[test]
+    fn a_source_on_the_grid_is_the_matrix_on_it() {
+        let (rows, cols) = (40, 72);
+        let v = weights(rows * cols);
+        for (format, _) in FORMATS {
+            let want = nearest_matrix(&v, cols, format);
+            let source = OnGrid {
+                inner: Rows::new(v.clone(), [rows, cols]),
+                format,
+            };
+            assert_eq!(source.values(), want, "{format:?}");
+            let (r, c, stride) = (8..40, 32..72, 50);
+            let mut out = vec![f32::NAN; r.len() * stride];
+            source.fill(r.clone(), c.clone(), &mut out, stride);
+            for (k, r) in r.enumerate() {
+                assert_eq!(out[k * stride..][..c.len()], want[r * cols..][c.clone()]);
+                assert!(out[k * stride + c.len()..][..stride - c.len()]
+                    .iter()
+                    .all(|x| x.is_nan()));
+            }
+        }
     }
 
     /// The claim the whole crate rests on: what is chosen here is what the card holds.

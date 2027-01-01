@@ -5,7 +5,6 @@ use std::collections::HashMap;
 
 use burn::module::{Module, ModuleMapper, ModuleVisitor, Param};
 use burn::tensor::{DType, Tensor, TensorData};
-use burn_tt::storage::{BfpFormat, BfpTiles};
 
 use super::config::Qwen35Config;
 use super::layer::Layer;
@@ -400,15 +399,6 @@ impl Qwen35<burn_tt::Tt> {
     }
 }
 
-/// A block format as a record names it: its mantissa's width, 8, 4 or 2.
-fn width(format: BfpFormat) -> u8 {
-    match format {
-        BfpFormat::Bfp8 => 8,
-        BfpFormat::Bfp4 => 4,
-        BfpFormat::Bfp2 => 2,
-    }
-}
-
 /// A record as the model takes it: a matrix on the card already, or a parameter's values.
 enum Cached {
     Matrix(Tensor<burn_tt::Tt, 2>),
@@ -422,30 +412,10 @@ enum Cached {
 impl Cached {
     fn of(record: Record, device: &burn_tt::TtDevice) -> Result<Self, CacheLoad> {
         match record {
-            Record::Image {
-                name,
-                format,
-                rows,
-                cols,
-                slot_bytes,
-                tiles,
-            } => {
-                let format = [BfpFormat::Bfp8, BfpFormat::Bfp4, BfpFormat::Bfp2]
-                    .into_iter()
-                    .find(|&f| width(f) == format && f.slot_bytes() == u64::from(slot_bytes))
-                    .ok_or_else(|| {
-                        CacheLoad::Corrupt(format!(
-                            "{name}: BFP{format} in {slot_bytes}-byte slots"
-                        ))
-                    })?;
-                let image = BfpTiles {
-                    rows: rows as usize,
-                    cols: cols as usize,
-                    format,
-                    tiles,
-                };
+            Record::Image { .. } => {
+                let tiles = record.into_tiles().map_err(CacheLoad::Corrupt)?;
                 Ok(Cached::Matrix(burn_tt::storage::tensor_from_bfp_tiles(
-                    device, image,
+                    device, tiles,
                 )))
             }
             Record::Values {
@@ -568,14 +538,7 @@ impl ModuleVisitor<burn_tt::Tt> for CacheWriter<'_> {
                 self.error = Some(LoadError::Store(format!("{name}: {e}")));
                 return;
             }
-            Ok(Some(image)) => Record::Image {
-                name,
-                format: width(image.format),
-                rows: image.rows as u32,
-                cols: image.cols as u32,
-                slot_bytes: image.format.slot_bytes() as u32,
-                tiles: image.tiles,
-            },
+            Ok(Some(tiles)) => Record::of_tiles(name, tiles),
             Ok(None) => {
                 let dtype = match tensor.dtype() {
                     DType::F32 => 0,

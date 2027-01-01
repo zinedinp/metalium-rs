@@ -4,10 +4,10 @@
 //! A token is embedded, and the embedding is tiled into [`Qwen4Config::hc_count`] streams. Each
 //! layer then does three things:
 //! - **The n-gram layer** ([`Qwen4Config::ple_layer`] only): its addition to the streams
-//!   ([`PleLayer`]), from the rows the host looks up ([`NgramTable`]).
+//!   ([`PleLayer`]), from the rows the host looks up ([`NgramTable`](super::ple::NgramTable)).
 //! - **The token mixer:** it reads its input from the streams ([`HyperConnection::read`]), runs
-//!   (a DeltaNet, or the gated attention every [`Qwen35Config::full_every`]th layer), and writes
-//!   back ([`write`]).
+//!   (a DeltaNet, or the gated attention every [`Qwen35Config::full_every`](crate::qwen35::Qwen35Config::full_every)th
+//!   layer), and writes back ([`write`](super::hyper::write)).
 //! - **The MoE:** the same read and write, around the routed experts (softmax, the top 8
 //!   renormalised, from the [`ExpertBank`]) plus the shared expert gated by
 //!   `sigmoid(shared_expert_gate(x))`.
@@ -41,11 +41,12 @@ use super::ple::{NgramContext, NgramHash, NgramRows, PleLayer, SyntheticTable};
 use super::qsa::QsaIndexer;
 use super::Qwen4Config;
 use crate::moe::{DenseExperts, ExpertLayout};
-use crate::nn::linear;
+use crate::nn::{linear, JoinableMlp};
 use crate::quant::Format;
-use crate::qwen35::{GatedAttention, GatedDeltaNet, LayerState, Mlp};
+use crate::qwen35::{GatedAttention, GatedDeltaNet, LayerState};
 
 pub use cache::{Passed, Qwen4Cache};
+pub use loader::StageStorage;
 pub(in crate::qwen4) use loader::{dense_layer, VectorsToF32};
 
 /// The MoE block's parameters on the module: the router, the shared expert and its gate, and on
@@ -55,7 +56,7 @@ pub(in crate::qwen4) use loader::{dense_layer, VectorsToF32};
 pub struct SparseMoe<B: Backend> {
     /// The router, `[hidden, experts]`.
     pub(crate) gate: Linear<B>,
-    pub(crate) shared_expert: Mlp<B>,
+    pub(crate) shared_expert: JoinableMlp<B>,
     /// `[hidden, 1]`.
     pub(crate) shared_expert_gate: Linear<B>,
     /// Every expert, one chunk ([`ExpertLayout`]), or none.
@@ -101,6 +102,10 @@ pub struct Qwen4<B: Backend> {
     /// Where the dense experts' matrices keep zero blocks ([`ExpertLayout`]).
     #[module(skip)]
     pub(super) zeros: Zeros,
+    /// The format the routed experts were stored in where it is not their contract's
+    /// ([`Qwen4::stage_stored_in`]).
+    #[module(skip)]
+    pub(super) experts: Option<Format>,
     /// The numeric contract the model was stored for ([`Qwen4::pretrained_for_inference`]).
     #[module(skip)]
     pub(super) numerics: Option<burn_tt::Numerics>,
@@ -115,7 +120,7 @@ pub struct Qwen4<B: Backend> {
     /// The tokens a pass of guesses takes ([`Qwen4::set_held_rows`]); 0: the caches hold none.
     #[module(skip)]
     held_rows: usize,
-    /// What guesses the tokens after one, beside the last layers: an [`Mtp`] of this backend
+    /// What guesses the tokens after one, beside the last layers: an [`Mtp`](super::mtp::Mtp) of this backend
     /// ([`Qwen4::set_guesser`]), its type erased because the derive skips no field that names `B`.
     #[module(skip)]
     guesser: Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -208,7 +213,7 @@ impl<B: Backend> Layer<B> {
             mlp_hyper_connection: hc(true),
             mlp: SparseMoe {
                 gate: linear(m.hidden, cfg.experts, device),
-                shared_expert: Mlp::new(m.hidden, cfg.shared_ff, device),
+                shared_expert: JoinableMlp::new(m.hidden, cfg.shared_ff, device),
                 shared_expert_gate: linear(m.hidden, 1, device),
                 dense: match experts {
                     true => {
@@ -287,6 +292,7 @@ impl<B: Backend> Qwen4<B> {
             table: None,
             hash: NgramHash::new(config, 0),
             zeros: Zeros::None,
+            experts: None,
             numerics: None,
             delta_blocks: false,
             blocks_from: BLOCKS_FROM,

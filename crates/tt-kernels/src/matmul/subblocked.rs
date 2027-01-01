@@ -19,6 +19,7 @@ use crate::code::{Code, Loop};
 use crate::datapath::{config_program, pack_dest_units, tile_base_units as units};
 use crate::emit;
 use crate::loops::Item;
+use crate::probe::Probe;
 use crate::tile_op::dst::{DstPlan, RowPlan, Subblock};
 use std::ops::Range;
 use tensix_isa::backend::{Before, ConfigWord, ConfigWords, Gpr};
@@ -61,17 +62,10 @@ pub enum DstMutation {
     Overlap,
 }
 
-impl DstMutation {
-    const ALL: [DstMutation; 3] = [
-        DstMutation::None,
-        DstMutation::ClearBoth,
-        DstMutation::Overlap,
-    ];
-}
-
-static DST_MUTATION: Choice<DstMutation> = Choice::unset(&DstMutation::ALL);
+static DST_MUTATION: Probe<DstMutation> = Probe::unset();
 
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_dst_mutation(m: DstMutation) {
     DST_MUTATION.set(m);
 }
@@ -86,7 +80,7 @@ pub(super) fn dst_mutation() -> DstMutation {
 
 #[cfg(test)]
 thread_local! {
-    /// A host test's own [`probe_dst_mutation`], on its own thread.
+    /// A host test's own `probe_dst_mutation`, on its own thread.
     pub(crate) static MUTATION_HERE: std::cell::Cell<Option<DstMutation>> = const { std::cell::Cell::new(None) };
 }
 
@@ -191,14 +185,10 @@ fn block_rows(
 ) {
     let (periods, left) = (rows / period, rows % period);
     if periods > 0 {
-        let start = code.ins.len() as u32;
+        let start = code.ins.len();
         code.ins.extend(of(0..period));
         if periods > 1 {
-            code.loops.push(Loop {
-                start,
-                len: code.ins.len() as u32 - start,
-                count: periods as u32,
-            });
+            code.loops.push(Loop::since(start, &code.ins, periods));
         }
     }
     code.ins.extend(of(0..left));
@@ -582,8 +572,8 @@ pub(crate) fn subblock_init(
     out
 }
 
-/// Chunk programs handed out subblocked in this process ([`block_stream_programs`], built or
-/// cached), so a gate can tell the subblocked kernel ran rather than the one-tile kernel it falls
+/// Chunk programs handed out subblocked in this process ([`block_stream_programs`](super::block_stream_programs), built
+/// or cached), so a gate can tell the subblocked kernel ran rather than the one-tile kernel it falls
 /// back to.
 pub(super) static SUBBLOCKED_BUILT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);

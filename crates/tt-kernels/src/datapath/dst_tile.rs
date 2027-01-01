@@ -1,7 +1,10 @@
 //! Whole tiles between L1 and `Dst`, at a fixed address or one stepped in a GPR.
 
-use super::pack::{pack_config, pack_rows, PackStages};
-use super::unpack::{set_adc_x_unpack, tile_base_units, unpack_config, unpack_instruction};
+use super::pack::{pack_config, pack_rows};
+use super::unpack::{
+    clear_unpacker0_adcs, set_adc_x_unpack, thread_config, tile_base_units, unpack_config,
+    unpack_instruction,
+};
 use super::{config_program, flat_descriptor, SCRATCH_GPR};
 use crate::emit;
 use tensix_isa::backend::{self, Before, ConfigWord, ConfigWords, Gpr, Until};
@@ -32,7 +35,7 @@ pub const CLEAR_DST_RWC: Instruction = constant!(encode::Setrwc::ZERO.dst(1).enc
 
 /// The `REG5_Dest_cntx0_address` that lands an unpack's first datum in `Dst`
 /// row `row`: `Dst` row is `OutAddr / 16 - 4` (`UNPACR_Regular.md`),
-/// so [`DST_BASE`] is row 0.
+/// so [`DST_BASE`](super::DST_BASE) is row 0.
 pub const fn dst_address(row: u32) -> u32 {
     (row + 4) * 16
 }
@@ -50,6 +53,17 @@ pub fn tile_descriptor() -> TileDescriptor {
 /// the tile at `l1` into row 0 (`ThreadConfig` from [`thread_config`]).
 pub fn tile_unpack_config(words: &mut ConfigWords, l1: impl Into<u64>) {
     unpack_config(words, tile_descriptor(), l1);
+}
+
+/// The start of an unpack role that puts whole FP32 tiles in `Dst`: its thread configuration, the
+/// address counters at zero, and the unpacker configured on the slot at `at`.
+pub(crate) fn tile_unpack_prelude(at: u32) -> Vec<Instruction> {
+    let mut words = ConfigWords::new();
+    tile_unpack_config(&mut words, at);
+    let mut unpack = thread_config();
+    unpack.extend(clear_unpacker0_adcs());
+    unpack.extend(config_program(&words));
+    unpack
 }
 
 /// Unpack the FP32 tile image at `l1` (header included, 16-byte aligned) into
@@ -217,22 +231,4 @@ pub(super) fn pack_out_code(out: L1Format) -> u32 {
         "a pack from 32-bit Dst writes FP32 or BF16, not {out:?}"
     );
     out.code().expect("FP32's and BF16's codes are measured")
-}
-
-/// [`pack_tile_from_dst`] with `stages` on: the packer's configuration is
-/// rewritten whole, so the stages ride in the same `WRCFG` run.
-pub fn pack_tile_from_dst_staged(
-    l1_dest: impl Into<u64>,
-    row: u32,
-    stages: &PackStages,
-) -> Result<Vec<Instruction>, tensix_isa::packer::PackModeError> {
-    let mut p = vec![emit::wait_for_packer(Before::CONFIG)];
-    let mut words = ConfigWords::new();
-    pack_config(&mut words, l1_dest);
-    emit::built(words.set(global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, row));
-    stages.apply(&mut words)?;
-    p.extend(config_program(&words));
-    p.push(emit::wait_for_config(Before::PACKER));
-    p.extend(pack_rows(TILE_DST_ROWS));
-    Ok(p)
 }

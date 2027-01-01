@@ -34,7 +34,7 @@ use tensix_isa::tile::L1Format;
 
 /// Rows of 32-bit `Dst` (`Dst.md`: `Dst32b` is 512 rows of 16 datums): eight FP32 tiles.
 pub const DST32_ROWS: u32 = 512;
-/// Most tiles one [`pack_face_order_from_row_major`] or [`pack_rows_untilized`] call packs:
+/// Most tiles one `pack_face_order_from_row_major` or `pack_rows_untilized` call packs:
 /// the FP32 tiles `Dst32b` holds, and what `SETADCZW`'s three-bit `Z1Val` can name
 /// (tiles 0..=7).
 pub const PACK_CHUNK_MAX_TILES: u32 = 8;
@@ -168,7 +168,7 @@ fn pack_adcs_from_zero() -> [Instruction; 3] {
 }
 
 /// A packer program around `body`: the previous pack drained, `words` written, the write
-/// landed before `body`'s first `PACR` ([`pack_tile_from_dst`]'s shape).
+/// landed before `body`'s first `PACR` ([`pack_tile_from_dst`](super::pack_tile_from_dst)'s shape).
 pub fn pack_with_config(words: &ConfigWords, body: &[Instruction]) -> Vec<Instruction> {
     use tensix_isa::backend::Before;
     let mut p = vec![emit::wait_for_packer(Before::CONFIG)];
@@ -244,7 +244,7 @@ pub fn pack_face_order_config_as(
     Ok(())
 }
 
-/// The `PACR`s of [`pack_face_order_from_row_major`], after [`pack_face_order_config`]:
+/// The `PACR`s of `pack_face_order_from_row_major`, after [`pack_face_order_config`]:
 /// 32 a tile, each reading two `Dst` rows of one aligned group of four.
 ///
 /// In a row-major block (tileize), face 0 (tile rows 0-15, columns 0-15) is `Dst` rows
@@ -312,6 +312,7 @@ pub fn pack_face_order_body(tiles: u32) -> Vec<Instruction> {
 /// the face-order tile a product or a tile writer wants, from the row-major block an
 /// unpack tileize leaves (`step367`). [`pack_face_order_config`] and
 /// [`pack_face_order_body`], after whatever pack came before.
+#[cfg(any(test, feature = "test-probes"))]
 pub fn pack_face_order_from_row_major(
     l1_dest: u64,
     dst_row: u32,
@@ -367,7 +368,7 @@ pub fn pack_rows_untilized_config(
     Ok(())
 }
 
-/// The `PACR`s of [`pack_rows_untilized`], after [`pack_rows_untilized_config`]: two a
+/// The `PACR`s of `pack_rows_untilized`, after [`pack_rows_untilized_config`]: two a
 /// tile row, 64 a tile.
 ///
 /// Tile row `r` is face row `r % 16` of faces `2 (r / 16)` and `2 (r / 16) + 1`: `Dst` rows
@@ -450,6 +451,7 @@ pub fn pack_rows_untilized_body(tiles: u32) -> Vec<Instruction> {
 /// row_pitch_bytes`, after whatever pack came before. The rows a product's writer wants
 /// (`docs/guide/storage-formats.md`: rows out of a product). [`pack_rows_untilized_config`]
 /// and [`pack_rows_untilized_body`].
+#[cfg(any(test, feature = "test-probes"))]
 pub fn pack_rows_untilized(
     l1_first_row: u64,
     row_pitch_bytes: u32,

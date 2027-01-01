@@ -33,12 +33,13 @@
 
 use std::time::Instant;
 
-use tensix_isa::eth::mover::{self, event as ev};
+use tensix_isa::eth::mover::{self, Event};
 use tensix_isa::noc::{Noc0, NocCoord};
 use tt_device::tlb::WindowKind;
 use tt_device::Window;
 use tt_kernels::link::{Dest, Dir, Doorbell, Link, LinkError, Mover, Signal, Source, Transfer};
-use tt_tests::bench::{pattern, report, with_cards, Conditions, Stats};
+use tt_tests::bench::{report, with_cards, Conditions, Stats};
+use tt_tests::data::pattern;
 use tt_tests::harness::{tile, Dev};
 
 const SIZES: [u32; 4] = [4 << 10, 8 << 10, 16 << 10, 64 << 10];
@@ -300,7 +301,7 @@ fn traced_hops(p: &mut Pair<'_>, m: &Mover, l: Link) -> Stats {
     m.set_trace(p.a, &p.wa, l.a, false).unwrap();
     let picks: Vec<u32> = t
         .iter()
-        .filter(|e| e.event == ev::SEND_PICKUP)
+        .filter(|e| e.event == Event::SEND_PICKUP)
         .map(|e| e.cycles)
         .collect();
     assert_eq!(picks.len(), TRACED as usize + 2, "every pickup traced");

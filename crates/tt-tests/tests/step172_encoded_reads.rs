@@ -8,7 +8,7 @@
 //! - the image reports neither retired capability bit (`dm::caps`), so no host mistakes it for one
 //!   that runs encoded reads;
 //! - plain reads are uploaded and run as plain reads;
-//! - the retired op is refused by the host before any PCIe (`error::OP` on B, `error::DIRECTION` on
+//! - the retired op is refused by the host before any PCIe (`MoverError::OP` on B, `MoverError::DIRECTION` on
 //!   NC), and, sent past the host, by the card, which moves nothing and survives. The entry carries
 //!   a plain read's operands, so a card that ran it as one would land bytes the poison shows.
 //!
@@ -20,19 +20,8 @@ use tt_device::tlb::WindowKind;
 use tt_device::Window;
 use tt_kernels::dm::{DataMover, DmError};
 use tt_tests::backend::GATE_TILE;
+use tt_tests::data::pattern;
 use tt_tests::harness::{in_device, tile, Dev};
-
-fn pattern(len: usize, seed: u32) -> Vec<u8> {
-    let mut s = seed | 1;
-    (0..len)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 17;
-            s ^= s << 5;
-            s as u8
-        })
-        .collect()
-}
 
 const L1_AT: u32 = 0x2_0000;
 const DRAM_AT: u64 = 300 << 20;
@@ -171,7 +160,7 @@ fn the_image_reports_no_retired_capability() {
 }
 
 /// The card checks before running: the retired op that reaches it is an unknown op, refused with
-/// `error::OP` before any NIU write, and the mover survives.
+/// `MoverError::OP` before any NIU write, and the mover survives.
 #[test]
 fn the_retired_op_is_refused_by_the_host_and_by_the_card() {
     in_device(|d| {
@@ -192,7 +181,7 @@ fn the_retired_op_is_refused_by_the_host_and_by_the_card() {
         let n = m.enqueue_raw(d, &w, &[retired()]).unwrap();
         let r = m.wait_for(d, &w, n);
         assert!(
-            matches!(r, Err(DmError::Queued { code, .. }) if code == dm::error::OP),
+            matches!(r, Err(DmError::Queued { code, .. }) if code == dm::MoverError::OP.word()),
             "the card answered {r:?}"
         );
         let mut back = [0u8; 4096];

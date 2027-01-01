@@ -4,7 +4,6 @@ use tensix_isa::noc::{Noc0, NocCoord};
 use tt_device::{Device, Transport, TransportError};
 
 use super::Session;
-use crate::runtime::RunError;
 use crate::tensor::TensorError;
 
 /// Host-side ownership region and batch counts since opening.
@@ -171,9 +170,10 @@ pub(super) fn nc_log_words(writer: &[[u32; 8]]) -> u32 {
     words
 }
 
-/// One role's batch table ([`Session::probe_batch_tables`]): its count, and the clock reads of
+/// One role's batch table (`Session::probe_batch_tables`): its count, and the clock reads of
 /// the batches it holds.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub type BatchTable = (u32, Vec<[u32; 3]>);
 
 impl<T: Transport> Session<T> {
@@ -212,6 +212,7 @@ impl<T: Transport> Session<T> {
     /// waits for its writer core are made of. Counted only by firmware built with the profile
     /// feature; zeros otherwise. Waits for what is queued first. Dev-facing.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_nc_waits(&mut self) -> Result<Vec<[u32; 8]>, TensorError> {
         self.sync()?;
         let mut out = Vec::with_capacity(self.units.len());
@@ -232,10 +233,11 @@ impl<T: Transport> Session<T> {
     /// arms NC's log for every pair. Each log starts empty. Only a `profile` image logs; refused
     /// while a profile runs. Dev-facing: the NC log's ttsim gate.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_nc_log(&mut self, on: bool) -> Result<(), TensorError> {
         self.sync()?;
         if self.profiling.streams.is_some() {
-            return Err(TensorError::Run(RunError::Transport(
+            return Err(TensorError::Run(crate::runtime::RunError::Transport(
                 TransportError::Hazard {
                     address: tensix_isa::dm::TRACE,
                     reason: "a profile is running: its detail owns the trace word",
@@ -258,10 +260,11 @@ impl<T: Transport> Session<T> {
     }
 
     /// Set (`Some`) or clear the counter table every started unit's NC samples at each pair its
-    /// entry log is armed for ([`tensix_isa::dm::nc_counters`], [`Session::probe_nc_log`], which
+    /// entry log is armed for ([`tensix_isa::dm::nc_counters`], `Session::probe_nc_log`, which
     /// clears it too); returns the generation NC will take it up as. Refused while a profile runs,
     /// whose options own the table. Dev-facing: the counters' ttsim gate.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_counter_table(
         &mut self,
         table: Option<&crate::profile_mode::CounterTable>,
@@ -272,15 +275,16 @@ impl<T: Transport> Session<T> {
         }
     }
 
-    /// [`Session::probe_counter_table`] with the table's words as given, from
+    /// `Session::probe_counter_table` with the table's words as given, from
     /// `tensix_isa::dm::nc_counters::COUNTS` on, unchecked: for the gate that shows NC refuses what
     /// the host would. Empty clears the table (generation 0).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_counter_words(&mut self, words: &[u32]) -> Result<u32, TensorError> {
         use tensix_isa::dm::nc_counters as c;
         self.sync()?;
         if self.profiling.streams.is_some() {
-            return Err(TensorError::Run(RunError::Transport(
+            return Err(TensorError::Run(crate::runtime::RunError::Transport(
                 TransportError::Hazard {
                     address: c::GENERATION,
                     reason: "a profile is running: its options own the counter table",
@@ -288,7 +292,7 @@ impl<T: Transport> Session<T> {
             )));
         }
         if words.len() as u64 * 4 > c::LOADED - c::COUNTS {
-            return Err(TensorError::Run(RunError::Transport(
+            return Err(TensorError::Run(crate::runtime::RunError::Transport(
                 TransportError::Hazard {
                     address: c::COUNTS,
                     reason: "more words than the counter table holds",
@@ -319,6 +323,7 @@ impl<T: Transport> Session<T> {
     /// Every unit's `(LOADED, REFUSED)` ([`tensix_isa::dm::nc_counters`]): the generation its NC took
     /// up last and what it refused of it; `(0, 0)` for a unit not started. Dev-facing.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_counter_status(&mut self) -> Result<Vec<(u32, u32)>, TensorError> {
         use tensix_isa::dm::nc_counters as c;
         self.sync()?;
@@ -339,6 +344,7 @@ impl<T: Transport> Session<T> {
     /// Every unit's NC entry log since it was last taken (`tensix_isa::dm::nc_log`), after what is
     /// queued: its record words and the records it lost, and emptied. Dev-facing.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_take_nc_logs(&mut self) -> Result<Vec<(Vec<u32>, u32)>, TensorError> {
         self.sync()?;
         let mut out = Vec::with_capacity(self.units.len());
@@ -354,9 +360,10 @@ impl<T: Transport> Session<T> {
 
     /// Have every started unit's T0 and T2 keep their batch tables (`mailbox::BATCH_TIMES`) with
     /// no profile running, or stop. With no profile the mover never stamps or clears them, so each
-    /// holds its last streamed run's batches for [`Session::probe_batch_tables`]. Only a `profile`
+    /// holds its last streamed run's batches for `Session::probe_batch_tables`. Only a `profile`
     /// image's roles keep them. Dev-facing: the pipeline detail's ttsim gate.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_keep_batch_tables(&mut self, on: bool) {
         for unit in &mut self.units {
             if let Some(r) = unit.resident.as_mut() {
@@ -368,6 +375,7 @@ impl<T: Transport> Session<T> {
     /// Every unit's T0 and T2 batch tables (`mailbox::BATCH_TIMES`), after what is queued: each
     /// role's batch count and the clock reads of the batches its table holds. Dev-facing.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_batch_tables(&mut self) -> Result<Vec<[BatchTable; 2]>, TensorError> {
         use tensix_isa::mailbox::{role::Mailbox, BATCH_TIMES_MAX, BATCH_TIME_WORDS};
         self.sync()?;
@@ -401,9 +409,10 @@ impl<T: Transport> Session<T> {
     /// Every unit's three roles' totals for their last run (`mailbox::ROLE_TOTAL_WORDS` each:
     /// push, drain, words, wait, retire; `crate::profile_mode::RoleTotals`), after what is queued.
     /// A `profile` image's roles keep them where batch tables are kept
-    /// ([`Session::probe_keep_batch_tables`]); otherwise each writes zeros. Dev-facing: the
+    /// (`Session::probe_keep_batch_tables`); otherwise each writes zeros. Dev-facing: the
     /// kernel meter's ttsim gate.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_role_totals(
         &mut self,
     ) -> Result<Vec<[[u32; tensix_isa::mailbox::ROLE_TOTAL_WORDS as usize]; 3]>, TensorError> {

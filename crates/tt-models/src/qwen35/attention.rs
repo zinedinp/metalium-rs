@@ -10,9 +10,11 @@ use burn::tensor::{Bool, DType, Int, Tensor};
 
 use super::config::Qwen35Config;
 use super::layer::FixedAt;
-use super::projection::{concat, split_columns};
+use super::projection::concat;
 use crate::chosen_keys::{ChosenKeys, BY_ROW};
-use crate::nn::{linear, project_into, read_to, repeat_kv, write_at, CenteredNorm, KeyValues};
+use crate::nn::{
+    linear, project_into, read_to, repeat_kv, split_columns, write_at, CenteredNorm, KeyValues,
+};
 use crate::rope::Rope;
 
 /// Full attention with q/k norms, partial rotary embeddings and a sigmoid output gate.
@@ -22,7 +24,8 @@ pub struct GatedAttention<B: Backend> {
     q_proj: Option<Linear<B>>,
     k_proj: Option<Linear<B>>,
     v_proj: Option<Linear<B>>,
-    /// `q|k|v` as one `[hidden, 2 q + 2 kv]` matrix, the three then `None` ([`Qwen35::prepared`]).
+    /// `q|k|v` as one `[hidden, 2 q + 2 kv]` matrix, the three then `None`
+    /// ([`Qwen35::prepared`](super::Qwen35::prepared)).
     pub(super) qkv: Option<Linear<B>>,
     o_proj: Linear<B>,
     q_norm: CenteredNorm<B>,
@@ -83,7 +86,7 @@ impl<B: Backend> GatedAttention<B> {
         match (&self.qkv, &self.q_proj, &self.k_proj, &self.v_proj) {
             (Some(w), ..) => {
                 let (q, kv) = (2 * cfg.heads * cfg.head_dim, cfg.kv_heads * cfg.head_dim);
-                split_columns(project_into(x, w, stream), [0, q, q + kv])
+                split_columns(project_into(x, w, stream), [q, kv, kv])
             }
             (None, Some(q), Some(k), Some(v)) => [
                 project_into(x.clone(), q, stream),
@@ -94,7 +97,8 @@ impl<B: Backend> GatedAttention<B> {
         }
     }
 
-    /// The q/k norms' `1 + weight` made once, and `q|k|v` as one product ([`Qwen35::prepared`]).
+    /// The q/k norms' `1 + weight` made once, and `q|k|v` as one product
+    /// ([`Qwen35::prepared`](super::Qwen35::prepared)).
     pub(crate) fn prepare(&mut self) {
         self.q_norm.shift();
         self.k_norm.shift();
@@ -122,9 +126,9 @@ impl<B: Backend> GatedAttention<B> {
     }
 
     /// The mixer's output `[1, t, hidden]` for the normed `x`, the step's keys and values written
-    /// into `cache` at `start..start + t`. With `unselected` (`[t, start + t]`, a sparse attention's
-    /// keys a query leaves out, Qwen4's QSA), each query also skips those, its other keys summed
-    /// in position order as the dense attention sums them.
+    /// into `cache` at `start..start + t`. With `unselected` (`[t, start + t]`, every key a query of
+    /// a sparse attention does not attend to, those after it too: Qwen4's QSA), the rest are summed in
+    /// position order as the dense attention sums them.
     pub(crate) fn forward(
         &self,
         cfg: &Qwen35Config,
@@ -155,21 +159,9 @@ impl<B: Backend> GatedAttention<B> {
         let keys = repeat_kv(read_to(&cache.k, total), groups);
         let values = repeat_kv(read_to(&cache.v, total), groups);
         // A prompt attends causally to itself; one new token attends to everything cached.
-        let device = q.device();
         let (mask, is_causal) = match unselected {
             None => (None, t > 1),
-            Some(skip) => {
-                // Query `i` (position `start + i`) skips every later key, and those it leaves out.
-                let later = Tensor::<B, 1, Int>::arange(0..total as i64, &device)
-                    .reshape([1, total])
-                    .expand([t, total])
-                    .greater(
-                        Tensor::<B, 1, Int>::arange(start as i64..total as i64, &device)
-                            .reshape([t, 1])
-                            .expand([t, total]),
-                    );
-                (Some(later.bool_or(skip).reshape([1, 1, t, total])), false)
-            }
+            Some(mask) => (Some(mask.reshape([1, 1, t, total])), false),
         };
         let out = attention(
             q,
@@ -223,8 +215,8 @@ impl<B: Backend> GatedAttention<B> {
         self.written(cfg, [k, v], cached, at)
     }
 
-    /// [`Self::forward`] over a [`FixedCache`] layer (`cached`, its keys and values as it stores
-    /// them): the new ones written where `at` says, each query attending to the positions
+    /// [`Self::forward`] over a [`FixedCache`](crate::kv_cache::FixedCache) layer (`cached`, its keys and values as it
+    /// stores them): the new ones written where `at` says, each query attending to the positions
     /// `reads` says, with each group of query heads folded into the rows, as
     /// `crate::llama::Layer::forward` does. The output and the layer's new keys and values.
     pub(crate) fn forward_fixed(

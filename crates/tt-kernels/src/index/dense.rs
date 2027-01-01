@@ -5,8 +5,10 @@ use tensix_isa::l1::SLOT_DATA;
 
 use super::select::SELECT_BATCHES;
 use crate::code::Programs;
-use crate::job::{slot, write_bytes};
+use crate::emit;
+use crate::job::{slot, transfer_scratch, write_bytes};
 use crate::memo::KeptPrograms;
+use crate::probe::Probe;
 use crate::tensor::{runs, DramTensor, Elem, Job, Pad, Result, Step, TensorError, TransferBatch};
 
 /// Tile columns a [`select_dense_jobs`] batch gathers: each pick's are one 2 KB read.
@@ -97,31 +99,29 @@ pub enum DenseBuild {
     Packer,
 }
 
-/// A [`dense_rows_jobs`] control ([`probe_dense_rows`]): a negative control for its gates.
+/// A [`dense_rows_jobs`] control (`probe_dense_rows`): a negative control for its gates.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DenseRowsProbe {
     /// The copy as built.
-    Off = 0,
+    Off,
     /// Each block's tile `c` lands at column `c + 1` of the block, its last at column 0
     /// (**results wrong** wherever a block is wider than one tile).
-    ColumnShifted = 1,
+    ColumnShifted,
 }
 
-static PROBE_DENSE_ROWS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static PROBE_DENSE_ROWS: Probe<DenseRowsProbe> = Probe::unset();
 
 /// Turn a [`dense_rows_jobs`] control on, or off with [`DenseRowsProbe::Off`]. Process-wide; a
 /// gate's negative control only.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_dense_rows(p: DenseRowsProbe) {
-    PROBE_DENSE_ROWS.store(p as u8, std::sync::atomic::Ordering::SeqCst);
+    PROBE_DENSE_ROWS.set(p);
 }
 
 fn probing_dense_rows() -> DenseRowsProbe {
-    match PROBE_DENSE_ROWS.load(std::sync::atomic::Ordering::SeqCst) {
-        1 => DenseRowsProbe::ColumnShifted,
-        _ => DenseRowsProbe::Off,
-    }
+    PROBE_DENSE_ROWS.get().unwrap_or(DenseRowsProbe::Off)
 }
 
 /// The `Dst` rows of [`DenseBuild::Packer`]'s two tiles in flight, so T0 unpacks the next tile
@@ -288,12 +288,10 @@ pub(super) fn dense_roles(
     // `Dst` FP32 before the first unpack into it, not only from T2's pack configuration (which
     // writes the same word, the same value): a unit's last op may have left it 16-bit (a BF16
     // pack), and T0 runs ahead of T2.
-    words
-        .set(
-            tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled,
-            1,
-        )
-        .unwrap();
+    emit::built(words.set(
+        tensix_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled,
+        1,
+    ));
     unpack.extend(dp::config_program(&words));
     for c in 0..w {
         unpack.extend(sync::take(free, Before::UNPACKER));
@@ -315,17 +313,14 @@ pub(super) fn dense_roles(
         } else {
             // The configuration stands; only the output and the `Dst` place move
             // (`pack_with_config` drains the last tile's `PACR`s first).
-            words
-                .set(
-                    tensix_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr,
-                    dp::pack_dest_units(at),
-                )
-                .unwrap()
-                .set(
-                    tensix_isa::cfg::generated::global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset,
-                    dst(c),
-                )
-                .unwrap();
+            emit::built(words.set(
+                tensix_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr,
+                dp::pack_dest_units(at),
+            ));
+            emit::built(words.set(
+                tensix_isa::cfg::generated::global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset,
+                dst(c),
+            ));
         }
         pack.extend(dp::pack_with_config(
             &words,
@@ -492,7 +487,8 @@ pub(super) fn dense_rows_jobs_shifted(
 /// [`select_rows_jobs`] from `table`'s dense copy ([`dense_rows_jobs`]), bit for bit the same
 /// output: each batch reads a tile of 32 indices and, for up to [`DENSE_TILES`] tile columns, each
 /// pick's datums in one read ([`record::SelectRowsWord::dense`]) into a row-major block, which B lays
-/// out as tiles ([`op::TILIZE`]) and NC writes. `rows` the table's, which an index may not reach.
+/// out as tiles ([`op::TILIZE`](tensix_isa::dm::op::TILIZE)) and NC writes. `rows` the table's, which an index may not
+/// reach.
 ///
 /// [`select_rows_jobs`]: super::select_rows_jobs
 pub(crate) fn select_dense_jobs(
@@ -520,30 +516,19 @@ pub(crate) fn select_dense_jobs(
         ));
     }
     let block = DENSE_TILES as u64 * 32 * 128;
-    let mut req = crate::l1::Requirements::new(1);
-    let idx = req.scratch("row select index tile", TILE_SLOT, 64, 0..1);
-    let rows_at = req.scratch("row select dense rows", block + 64, 64, 0..1);
-    let slots = req.scratch(
-        "row select staged tiles",
-        2 * DENSE_TILES as u64 * TILE_SLOT,
-        64,
-        0..1,
-    );
-    let layout = req
-        .plan(crate::l1::arena())
-        .map_err(|e| TensorError::Shape(e.to_string()))?;
-    let (idx, stage) = (layout.addr(idx), layout.addr(slots));
+    let [idx, rows_at, stage] = transfer_scratch(
+        "the row select's",
+        [
+            ("row select index tile", TILE_SLOT),
+            ("row select dense rows", block + 64),
+            (
+                "row select staged tiles",
+                2 * DENSE_TILES as u64 * TILE_SLOT,
+            ),
+        ],
+    )?;
     // A GDDR read's two ends are congruent mod 64, and a slot's datums start at `TILE_DATA`.
-    let rows_at = layout.addr(rows_at) + SLOT_DATA;
-    // The mover does not check the record's slots against the data arena: this does.
-    if !tensix_isa::l1::DATA.contains(idx.into(), TILE_SLOT)
-        || !tensix_isa::l1::DATA.contains(rows_at.into(), block)
-        || !tensix_isa::l1::DATA.contains(stage.into(), 2 * DENSE_TILES as u64 * TILE_SLOT)
-    {
-        return Err(TensorError::Shape(
-            "the row select's slots are outside the data arena".into(),
-        ));
-    }
+    let rows_at = rows_at + SLOT_DATA;
     // As wide as leaves every unit a batch, a power of two so that none is in two slots.
     let width = ct
         .div_ceil((units.max(1) / ort.max(1)).max(1))

@@ -8,8 +8,10 @@ use burn::module::{Module, ModuleMapper, Param};
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Tensor};
 use burn_tt::Zeros;
+use tensix_layout::bfp::BfpFormat;
 
 use super::super::experts::ExpertBank;
+use super::super::kept::{ExpertStore, FromCheckpoint};
 use super::super::mtp::Mtp;
 use super::super::ple::{NgramRows, NgramTable};
 use super::super::{Qwen4Config, QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
@@ -19,6 +21,7 @@ use crate::llama::Precision;
 use crate::load::{load_mapped_shards, may_load, weights_files, LoadError, Loaded, Source};
 use crate::moe::{DenseExperts, ExpertLayout, LaidOut};
 use crate::nn::{FilledIn, ToF32, Values};
+use crate::quant::grid::OnGrid;
 use crate::quant::Format;
 
 /// The experts' layout of a whole model: two halves, each closed by a zero block, or plain.
@@ -84,6 +87,7 @@ impl<B: Backend> Qwen4<B> {
         target.bank.clone_from(&self.bank);
         target.table.clone_from(&self.table);
         target.zeros = self.zeros;
+        target.experts = self.experts;
         target.numerics = self.numerics;
         target.delta_blocks = self.delta_blocks;
         target.blocks_from = self.blocks_from;
@@ -213,7 +217,7 @@ impl<B: Backend> Qwen4<B> {
     }
 
     /// Lay caches of `positions` or more by the blocks the attention chooses, in place of
-    /// [`BLOCKS_FROM`]: for a gate, whose caches are short.
+    /// [`BLOCKS_FROM`](super::BLOCKS_FROM): for a gate, whose caches are short.
     pub fn set_blocks_from(&mut self, positions: usize) {
         self.blocks_from = positions;
     }
@@ -241,7 +245,11 @@ impl<B: Backend> Qwen4<B> {
 
     pub(super) fn guesser(&self) -> Option<&Mtp<B>> {
         let guesser = self.guesser.as_ref()?;
-        Some(guesser.downcast_ref().expect("a guesser of this backend"))
+        Some(
+            guesser
+                .downcast_ref()
+                .expect("`set_guesser` takes this backend's alone"),
+        )
     }
 
     /// The host reference of [`Qwen4::pretrained_for_inference`]: the same values in F32, every
@@ -253,7 +261,10 @@ impl<B: Backend> Qwen4<B> {
         let mut model = crate::quant::apply(self, &storage_plan(numerics), &crate::quant::Emulated);
         model.delta_blocks = delta_blocks(numerics);
         if let Some(format) = experts_format(numerics) {
-            let bank = model.bank.as_ref().expect("a bank");
+            let bank = model
+                .bank
+                .as_ref()
+                .expect("a model of `pretrained`, its experts in a bank");
             model.bank = Some(Arc::new(bank.rounded(format)));
         }
         model
@@ -285,7 +296,11 @@ impl<B: burn_tt::storage::StorageBackend> Qwen4<B> {
     /// (`burn_tt::tp::place_experts`, before its stored format lays it out). A layer's three F32
     /// matrices pass through the host one at a time. An error where a card refuses a matrix.
     pub fn with_dense_experts(mut self, format: Format, halves: bool) -> Result<Self, LoadError> {
-        let bank = self.bank.take().expect("a bank to read the experts from");
+        let bank = self.bank.take().ok_or_else(|| {
+            LoadError::Store(
+                "no expert bank to read the experts from: a model of `pretrained`".into(),
+            )
+        })?;
         let device = self.device();
         self.zeros = halves_or_none(halves);
         let layout = self.layout();
@@ -342,6 +357,30 @@ impl<B: burn_tt::storage::StorageBackend> Qwen4<B> {
         zeros: Zeros,
         device: &B::Device,
     ) -> Result<(Self, Loaded), LoadError> {
+        let storage = StageStorage {
+            numerics,
+            experts: None,
+            zeros,
+            store: &mut FromCheckpoint,
+        };
+        Self::stage_stored_in(config, span, weights, files, storage, device)
+    }
+
+    /// [`Self::stage_for_inference`] stored as `storage` says.
+    pub fn stage_stored_in(
+        config: &Qwen4Config,
+        span: Range<usize>,
+        weights: &str,
+        files: &[&str],
+        storage: StageStorage<'_, B>,
+        device: &B::Device,
+    ) -> Result<(Self, Loaded), LoadError> {
+        let StageStorage {
+            numerics,
+            experts,
+            zeros,
+            store,
+        } = storage;
         let _load = burn_tt::startup::span(burn_tt::startup::Stage::Load);
         let paths: Vec<PathBuf> = weights_files(weights, files);
         let bank = Arc::new(ExpertBank::open(&paths, config)?);
@@ -350,10 +389,16 @@ impl<B: burn_tt::storage::StorageBackend> Qwen4<B> {
             ff: config.expert_ff,
             zeros,
         };
-        let format = experts_format(numerics).unwrap_or(Format::F32);
+        let format = experts
+            .or_else(|| experts_format(numerics))
+            .unwrap_or(Format::F32);
         let dense: Vec<DenseExperts<B>> = span
             .clone()
-            .map(|i| dense_layer(&bank, i, layout, config.mixer.hidden, format, device))
+            .map(|i| {
+                store.layer(&format!("layers.{i}"), &|| {
+                    dense_layer(&bank, i, layout, config.mixer.hidden, format, device)
+                })
+            })
             .collect::<Result<_, _>>()?;
         drop(bank);
         let (model, loaded) = Self::load(config, span, &paths, false, device)?;
@@ -362,6 +407,7 @@ impl<B: burn_tt::storage::StorageBackend> Qwen4<B> {
             l.mlp.dense = vec![d];
         }
         model.zeros = zeros;
+        model.experts = experts;
         model.numerics = Some(numerics);
         model.delta_blocks = delta_blocks(numerics);
         Ok((model, loaded))
@@ -385,6 +431,18 @@ impl<B: burn_tt::storage::StorageBackend> Qwen4<B> {
     }
 }
 
+/// How a stage is stored for inference ([`Qwen4::stage_stored_in`]).
+pub struct StageStorage<'a, B: Backend> {
+    pub numerics: burn_tt::Numerics,
+    /// The routed experts' format in place of the contract's: in BFP4 the whole model fits one card (18 GB
+    /// of experts for 34). In BFP4 and BFP2 each expert's values are first rounded to the nearest the format
+    /// holds ([`OnGrid`]).
+    pub experts: Option<Format>,
+    pub zeros: Zeros,
+    /// Where each layer's experts come from.
+    pub store: &'a mut dyn ExpertStore<B>,
+}
+
 /// Layer `layer`'s experts from `bank` as one [`DenseExperts`] on `device` in `layout`, stored in
 /// `format`: each matrix passes through the card as F32 once, one at a time. With the halves'
 /// layout each is dealt by expert ([`store_experts`]).
@@ -405,7 +463,18 @@ pub(in crate::qwen4) fn dense_layer<B: burn_tt::storage::StorageBackend>(
         if let Some(sources) = bank.sources(layer, 0..e) {
             let [gate, up, down] = sources.map(|inner| {
                 let dim = inner.experts_along();
-                let source = Arc::new(LaidOut { layout, inner, dim });
+                let source = LaidOut { layout, inner, dim };
+                let source: Arc<dyn burn_tt::storage::RowSource> = match format {
+                    Format::Bfp4 => Arc::new(OnGrid {
+                        inner: source,
+                        format: BfpFormat::Bfp4,
+                    }),
+                    Format::Bfp2 => Arc::new(OnGrid {
+                        inner: source,
+                        format: BfpFormat::Bfp2,
+                    }),
+                    _ => Arc::new(source),
+                };
                 burn_tt::storage::from_source::<B>(source, format.storage(), device)
                     .map_err(LoadError::device(format!("layer {layer}'s experts")))
             });

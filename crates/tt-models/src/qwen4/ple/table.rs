@@ -11,8 +11,8 @@ use crate::fp8::scaled_bf16;
 use crate::load::{LoadError, MappedFile};
 
 /// The n-gram table, memory-mapped from the checkpoint's shards. It is stored as parts of equal
-/// rows (`ngram_embedding.shard_{i}.weight`, F8_E4M3 `[rows, dim]`), which concatenate on rows,
-/// plus one per-tensor BF16 `ngram_embedding.weight_scale`.
+/// rows (`ngram_embedding.shard_{i}.weight`, `[rows, dim]`), which concatenate on rows: in F8_E4M3
+/// beside one per-tensor BF16 `ngram_embedding.weight_scale`, or in BF16 with no scale.
 pub struct NgramTable {
     maps: Vec<MappedFile>,
     /// The mapped files, for [`NgramRows::probe_evict`].
@@ -21,16 +21,50 @@ pub struct NgramTable {
     parts: Vec<(usize, usize)>,
     part_rows: usize,
     dim: usize,
-    scale: u16,
-    /// Every E4M3 byte's BF16 value at `scale` ([`scaled_bf16`]), so that a lookup indexes rather
-    /// than computes: ~20 ms less for a 1,024-token chunk's 2M values.
-    values: Box<[u16; 256]>,
+    held: Held,
     /// Each part's bytes, read into host memory at load ([`TablePlacement::Ram`]); none when rows
     /// are read from the mapped files.
     resident: Option<Vec<Box<[u8]>>>,
     /// Keeps the SSD out of its deep power states while the table is in use ([`KeepAwake`]); none
     /// in RAM.
     awake: Option<KeepAwake>,
+}
+
+/// How a table's values are stored.
+enum Held {
+    Fp8 {
+        scale: u16,
+        /// Every E4M3 byte's BF16 value at `scale` ([`scaled_bf16`]), so that a lookup indexes rather
+        /// than computes: ~20 ms less for a 1,024-token chunk's 2M values.
+        values: Box<[u16; 256]>,
+    },
+    Bf16,
+}
+
+impl Held {
+    /// Bytes a value.
+    fn width(&self) -> usize {
+        match self {
+            Held::Fp8 { .. } => 1,
+            Held::Bf16 => 2,
+        }
+    }
+
+    /// A row's `bytes` as BF16 bits.
+    fn read(&self, bytes: &[u8], out: &mut [u16]) {
+        match self {
+            Held::Fp8 { values, .. } => {
+                for (o, &b) in out.iter_mut().zip(bytes) {
+                    *o = values[usize::from(b)];
+                }
+            }
+            Held::Bf16 => {
+                for (o, b) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+                    *o = u16::from_le_bytes([b[0], b[1]]);
+                }
+            }
+        }
+    }
 }
 
 /// Where [`NgramTable`]'s rows are read from (`TT_NGRAM_TABLE`).
@@ -49,13 +83,53 @@ pub enum TablePlacement {
     Auto,
 }
 
+impl TablePlacement {
+    /// Whether the table of `bytes` in `files` is read into the host's memory; an error where it has to be, and
+    /// there is no room.
+    fn in_ram(self, files: &[PathBuf], bytes: u64) -> Result<bool, LoadError> {
+        match self {
+            TablePlacement::Storage => Ok(false),
+            TablePlacement::Ram => match available_memory() {
+                Some(free) if free < bytes + RAM_HEADROOM => Err(LoadError::Store(format!(
+                    "TT_NGRAM_TABLE=ram: the n-gram table is {:.1} GB, but the host has {:.1} GB \
+                         available (keeping {:.0} GB free); use TT_NGRAM_TABLE=storage",
+                    bytes as f64 / 1e9,
+                    free as f64 / 1e9,
+                    RAM_HEADROOM as f64 / 1e9
+                ))),
+                _ => Ok(true),
+            },
+            TablePlacement::Auto => {
+                let rotational = files.iter().any(|f| on_rotational_disk(f) == Some(true));
+                let free = available_memory();
+                let fits = free.is_some_and(|free| free >= bytes + RAM_HEADROOM);
+                if rotational {
+                    eprintln!(
+                        "n-gram table: on a rotational disk; {} ({:.1} GB, {:.1} GB available; \
+                         TT_NGRAM_TABLE=storage|ram chooses)",
+                        if fits {
+                            "reading it into RAM"
+                        } else {
+                            "too large for the available memory, so read from the disk: each cold \
+                             row costs a seek"
+                        },
+                        bytes as f64 / 1e9,
+                        free.unwrap_or(0) as f64 / 1e9
+                    );
+                }
+                Ok(rotational && fits)
+            }
+        }
+    }
+}
+
 impl std::fmt::Debug for NgramTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NgramTable")
             .field("parts", &self.parts.len())
             .field("part_rows", &self.part_rows)
             .field("dim", &self.dim)
-            .field("scale", &format_args!("{:#06x}", self.scale))
+            .field("scale", &self.scale().map(|s| format!("{s:#06x}")))
             .finish()
     }
 }
@@ -82,6 +156,7 @@ impl NgramTable {
         let dim = cfg.ple_dim / hash.heads();
         let mut maps = Vec::new();
         let mut found: Vec<(usize, usize, usize, usize)> = Vec::new(); // part, file, offset, rows
+        let mut dtypes = std::collections::BTreeSet::new();
         let mut scale = None;
         let mut problems = Vec::new();
         for (fi, path) in files.iter().enumerate() {
@@ -108,14 +183,17 @@ impl NgramTable {
                     .and_then(|i| i.parse::<usize>().ok());
                 match part {
                     Some(i)
-                        if t.dtype() == safetensors::Dtype::F8_E4M3
-                            && t.shape().len() == 2
+                        if matches!(
+                            t.dtype(),
+                            safetensors::Dtype::F8_E4M3 | safetensors::Dtype::BF16
+                        ) && t.shape().len() == 2
                             && t.shape()[1] == dim =>
                     {
+                        dtypes.insert(t.dtype() == safetensors::Dtype::BF16);
                         found.push((i, fi, map.offset(&t), t.shape()[0]));
                     }
                     Some(_) => problems.push(format!(
-                        "'{name}' is {:?} {:?}, not F8_E4M3 [rows, {dim}]",
+                        "'{name}' is {:?} {:?}, not F8_E4M3 or BF16 [rows, {dim}]",
                         t.dtype(),
                         t.shape()
                     )),
@@ -143,65 +221,48 @@ impl NgramTable {
                 hash.rows()
             ));
         }
-        let Some(scale) = scale else {
-            problems.push(format!("'{prefix}weight_scale' is missing"));
-            return Err(LoadError::Mismatch(problems));
+        if dtypes.len() > 1 {
+            problems.push("the table's parts are some F8_E4M3 and some BF16".into());
+        }
+        let held = match (dtypes.contains(&true), scale) {
+            (true, None) => Held::Bf16,
+            (true, Some(_)) => {
+                problems.push(format!("'{prefix}weight_scale' beside a table in BF16"));
+                Held::Bf16
+            }
+            (false, scale) => {
+                if scale.is_none() {
+                    problems.push(format!("'{prefix}weight_scale' is missing"));
+                }
+                let scale = scale.unwrap_or_default();
+                Held::Fp8 {
+                    scale,
+                    values: byte_values(scale),
+                }
+            }
         };
         if !problems.is_empty() {
             return Err(LoadError::Mismatch(problems));
         }
+        let part_bytes = part_rows * dim * held.width();
         let parts: Vec<(usize, usize)> = found.iter().map(|f| (f.1, f.2)).collect();
-        let bytes = (parts.len() * part_rows * dim) as u64;
-        let ram = match placement {
-            TablePlacement::Storage => false,
-            TablePlacement::Ram => match available_memory() {
-                Some(free) if free < bytes + RAM_HEADROOM => {
-                    return Err(LoadError::Store(format!(
-                        "TT_NGRAM_TABLE=ram: the n-gram table is {:.1} GB, but the host has {:.1} GB \
-                         available (keeping {:.0} GB free); use TT_NGRAM_TABLE=storage",
-                        bytes as f64 / 1e9,
-                        free as f64 / 1e9,
-                        RAM_HEADROOM as f64 / 1e9
-                    )));
-                }
-                _ => true,
-            },
-            TablePlacement::Auto => {
-                let rotational = files.iter().any(|f| on_rotational_disk(f) == Some(true));
-                let free = available_memory();
-                let fits = free.is_some_and(|free| free >= bytes + RAM_HEADROOM);
-                if rotational {
-                    eprintln!(
-                        "n-gram table: on a rotational disk; {} ({:.1} GB, {:.1} GB available; \
-                         TT_NGRAM_TABLE=storage|ram chooses)",
-                        if fits {
-                            "reading it into RAM"
-                        } else {
-                            "too large for the available memory, so read from the disk: each cold \
-                             row costs a seek"
-                        },
-                        bytes as f64 / 1e9,
-                        free.unwrap_or(0) as f64 / 1e9
-                    );
-                }
-                rotational && fits
-            }
-        };
+        let bytes = (parts.len() * part_bytes) as u64;
+        let ram = placement.in_ram(files, bytes)?;
         let (resident, awake) = if ram {
-            (Some(read_parts(files, &parts, part_rows * dim)?), None)
+            (Some(read_parts(files, &parts, part_bytes)?), None)
         } else {
             // Rows are read at random: a fault reads its own page, not the readahead window around
             // it (a cold step's 16 rows 4.5 -> 1.3 ms serial, `qwen4_host`).
             for &(file, offset) in &parts {
                 maps[file]
-                    .advise_range(memmap2::Advice::Random, offset, part_rows * dim)
+                    .advise_range(memmap2::Advice::Random, offset, part_bytes)
                     .map_err(|e| LoadError::Store(format!("{}: {e}", files[file].display())))?;
             }
             let (file, offset) = parts[0];
             let awake = KeepAwake::new(
                 files[file].clone(),
                 offset as u64,
-                (part_rows * dim) as u64,
+                part_bytes as u64,
                 KeepAwake::PERIOD,
                 KeepAwake::WINDOW,
             );
@@ -213,8 +274,7 @@ impl NgramTable {
             parts,
             part_rows,
             dim,
-            scale,
-            values: byte_values(scale),
+            held,
             resident,
             awake,
         })
@@ -230,24 +290,32 @@ impl NgramTable {
         (self.parts.len() * self.part_rows) as u64
     }
 
-    /// The table's per-tensor BF16 scale.
-    pub fn scale(&self) -> u16 {
-        self.scale
+    /// An FP8 table's per-tensor BF16 scale.
+    pub fn scale(&self) -> Option<u16> {
+        match self.held {
+            Held::Fp8 { scale, .. } => Some(scale),
+            Held::Bf16 => None,
+        }
     }
 
-    /// Row `id`'s E4M3 bytes.
+    /// The bytes of a row.
+    fn row_bytes(&self) -> usize {
+        self.dim * self.held.width()
+    }
+
+    /// Row `id`'s bytes as the table stores them.
     pub fn row(&self, id: u64) -> &[u8] {
         assert!(id < self.rows(), "row {id} of {}", self.rows());
         let (part, local) = (id as usize / self.part_rows, id as usize % self.part_rows);
         if let Some(resident) = &self.resident {
-            return &resident[part][local * self.dim..][..self.dim];
+            return &resident[part][local * self.row_bytes()..][..self.row_bytes()];
         }
         let (file, offset) = self.parts[part];
-        &self.maps[file][offset + local * self.dim..][..self.dim]
+        &self.maps[file][offset + local * self.row_bytes()..][..self.row_bytes()]
     }
 
     /// The BF16 bits of rows `ids` (from [`NgramHash::ids`]), concatenated in order: `dim` values
-    /// a row, each `e4m3 * scale` rounded to BF16 as `transformers`' `FP8Embedding` computes it.
+    /// a row, an FP8 one each `e4m3 * scale` rounded to BF16 as `transformers`' `FP8Embedding` computes it.
     ///
     /// Every row's read is issued first (`MADV_WILLNEED` starts it without waiting), so rows
     /// not in the page cache come from the SSD together rather than one fault after another: a
@@ -292,14 +360,12 @@ impl NgramTable {
             // Advice only: a refusal leaves the read below to fault the row in itself.
             let _ = self.maps[file].advise_range(
                 memmap2::Advice::WillNeed,
-                offset + local * self.dim,
-                self.dim,
+                offset + local * self.row_bytes(),
+                self.row_bytes(),
             );
         }
         for (&id, out) in ids.iter().zip(out.chunks_exact_mut(self.dim)) {
-            for (o, &b) in out.iter_mut().zip(self.row(id)) {
-                *o = self.values[b as usize];
-            }
+            self.held.read(self.row(id), out);
         }
     }
 
@@ -310,7 +376,7 @@ impl NgramTable {
         for &(file, offset) in &self.parts {
             let map = &self.maps[file];
             let start = offset / page * page;
-            let end = offset + self.part_rows * self.dim;
+            let end = offset + self.part_rows * self.row_bytes();
             let pages = (end - start).div_ceil(page);
             let mut v = vec![0u8; pages];
             // SAFETY: `start..end` lies inside the live mapping and `v` has a byte a page.
@@ -384,7 +450,7 @@ impl NgramRows for NgramTable {
             return Ok(None);
         }
         let (before, total) = self.resident_pages()?;
-        let len = self.part_rows * self.dim;
+        let len = self.part_rows * self.row_bytes();
         // Unmap the pages from this process first: the page cache keeps any page a process maps.
         for &(file, offset) in &self.parts {
             // SAFETY: `MADV_DONTNEED` on a read-only file mapping only drops this process's page

@@ -12,6 +12,7 @@ use super::row_twins::packed_twin_writes;
 use super::work::{scratch, Step, TransferBatch, Work, TRANSFER_SIDE_MAX};
 use super::{DramTensor, Elem};
 use crate::job::{read_part, slot, write_run, Entry};
+use crate::probe::Switch;
 
 #[cfg(test)]
 mod tests;
@@ -22,8 +23,8 @@ mod tests;
 /// tile reads and NC writes complete output tiles. Large maps are split into
 /// ordered transfer batches, reloading the partially assembled output tile.
 ///
-/// With `twin` (a one-row result's packed twin, [`packed_row_tensor`]'s `[cols / 32, 32]` F32),
-/// each output tile's last batch also writes the tile's data row into it, from the slot its own
+/// With `twin` (a one-row result's packed twin, [`packed_row_tensor`](super::packed_row_tensor)'s `[cols / 32, 32]`
+/// F32), each output tile's last batch also writes the tile's data row into it, from the slot its own
 /// `WRITE_RUN` writes out ([`packed_twin_writes`]): a product's packed `A` then reads the row with
 /// no packing op (`docs/learnings/performance-log.md`).
 pub fn repack(
@@ -77,23 +78,25 @@ pub fn set_row_twins(on: bool) {
 
 static ROW_TWINS: AtomicBool = AtomicBool::new(true);
 
-pub(super) static PROBE_TWIN_ROW_SHIFT: AtomicBool = AtomicBool::new(false);
+pub(super) static PROBE_TWIN_ROW_SHIFT: Switch = Switch::off();
 
 /// A negative control for gates: every [`packed_twin_writes`] takes its tile's data from the face
 /// row after the one that holds it (row 1, not row 0), so a twin's reader reads another row.
 /// **Results wrong.** Process-wide; never for real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_twin_row_shift(on: bool) {
-    PROBE_TWIN_ROW_SHIFT.store(on, Ordering::Relaxed);
+    PROBE_TWIN_ROW_SHIFT.set(on);
 }
 
-static PROBE_SPREAD_ROTATED: AtomicBool = AtomicBool::new(false);
+static PROBE_SPREAD_ROTATED: Switch = Switch::off();
 
 /// A negative control for gates: [`spread_cols`] gives block `j` the column of block
 /// `(j + 1) % k`. Dev-facing.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_spread_rotated(on: bool) {
-    PROBE_SPREAD_ROTATED.store(on, Ordering::Relaxed);
+    PROBE_SPREAD_ROTATED.set(on);
 }
 
 /// `t` (`[rows, k]`, 32-bit) laid out as a column-block operand (`tile_op::Dim::Blocks`,
@@ -117,7 +120,7 @@ pub fn spread_cols(alloc: &mut DramAlloc, t: &DramTensor) -> Result<Work> {
     let [input, output] = scratch(crate::l1::arena(), tiles)?;
     let (k, rt) = (t.cols, t.rows.div_ceil(32));
     let out = DramTensor::alloc_elem(alloc, rt * k * 32, 32, t.elem)?;
-    let rotated = PROBE_SPREAD_ROTATED.load(Ordering::Relaxed);
+    let rotated = PROBE_SPREAD_ROTATED.on();
     let mut jobs = Vec::new();
     for i in 0..rt {
         for j in 0..k {
@@ -272,7 +275,7 @@ fn folded_tile(
 
 /// The least span that holds `bytes` and may be read from GDDR.
 fn aligned(bytes: std::ops::Range<u32>) -> std::ops::Range<u32> {
-    let align = tensix_isa::dram::ALIGN as u32;
+    let align = crate::l1::address(tensix_isa::dram::ALIGN);
     bytes.start / align * align..bytes.end.next_multiple_of(align)
 }
 

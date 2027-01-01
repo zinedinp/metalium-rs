@@ -49,7 +49,7 @@ fn the_ngram_table_is_the_one_the_hash_addresses() {
     );
     // A row is not all zeros: the rows are trained values, and the scale is finite and non-zero.
     assert!(rows[..128].iter().any(|&b| b & 0x7fff != 0));
-    let scale = f32::from_bits(u32::from(table.scale()) << 16);
+    let scale = f32::from_bits(u32::from(table.scale().expect("an FP8 table")) << 16);
     assert!(scale.is_finite() && scale != 0.0, "{scale}");
 }
 
@@ -191,7 +191,7 @@ fn the_hash_and_the_lookup_are_the_references_bit_for_bit() {
         &hash,
     )
     .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(table.scale(), 0x3ba8);
+    assert_eq!(table.scale(), Some(0x3ba8));
     assert_eq!(
         table.lookup(&ids[..1])[..8],
         [0xbe52, 0x3e67, 0xbde7, 0x3e93, 0x3e7c, 0x3f28, 0x3e08, 0xbdd2]

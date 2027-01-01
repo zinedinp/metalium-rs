@@ -25,6 +25,7 @@
 
 pub mod experts;
 pub mod hyper;
+pub mod kept;
 pub mod model;
 pub mod mtp;
 pub mod ple;

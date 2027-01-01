@@ -13,7 +13,7 @@
 //!    (performance contract, rounded via [`crate::bf16::quantize_code`]).
 //! 5. **Phase 4 (`down`):** Multiply `h_page @ down[e]` (`GATHER_INDEXED`, `GatherFlags::A_RESIDENT`)
 //!    and write dense output rows via [`tensor::dense_row_writes`] into the `DenseRows` table
-//!    consumed unchanged by [`Session::combine_dense`].
+//!    consumed unchanged by [`Session::combine_dense`](crate::session::Session::combine_dense).
 //!
 //! Zero `tt-isa` or `tt-firmware` changes: every phase runs on existing checked mover records
 //! and role kernels. Where a shape does not fit `crate::l1::arena()`, returns
@@ -34,6 +34,7 @@ use crate::matmul::{
     self, Arithmetic, BlockKernel, MatmulSemaphores, Out, PackLayout, ResidentBlock,
 };
 use crate::memo::KeptPrograms;
+use crate::probe::Probe;
 use crate::sfpu::kernel::{SfpuSemaphores, A_ROW, B_ROW, C_ROW, OUT_ROW, SPILL_ROW};
 use crate::sfpu::{self, Format, LReg, Program};
 use crate::sfpu_roles::{Role, SfpuRoles};
@@ -53,31 +54,28 @@ const UNPACK_STRIDE_GPR: Gpr = Gpr::R35;
 const OUT_GPR: Gpr = Gpr::R36;
 const PACK_STRIDE_GPR: Gpr = Gpr::R37;
 
-/// What a gate leaves out of Phase 3, which must show in its **results** ([`probe_moe_fused`]).
+/// What a gate leaves out of Phase 3, which must show in its **results** (`probe_moe_fused`).
 #[doc(hidden)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MoeFault {
     /// The product with the page's weights.
-    SkipWeights = 1,
+    SkipWeights,
     /// The product with `up`'s page: `silu(g) * wp`.
-    DropUp = 2,
+    DropUp,
 }
 
-/// [`probe_moe_fused`]'s setting, 0 for none.
-static FAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// `probe_moe_fused`'s setting.
+static FAULT: Probe<MoeFault> = Probe::unset();
 
 /// Phase 3 with `fault` in it, or as it is (`None`, the default): a gate's negative controls.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_moe_fused(fault: Option<MoeFault>) {
-    let fault = fault.map_or(0, |f| f as u8);
-    FAULT.store(fault, std::sync::atomic::Ordering::Relaxed);
+    FAULT.set(fault);
 }
 
 fn fault() -> Option<MoeFault> {
-    let set = FAULT.load(std::sync::atomic::Ordering::Relaxed);
-    [MoeFault::SkipWeights, MoeFault::DropUp]
-        .into_iter()
-        .find(|&f| f as u8 == set)
+    FAULT.get()
 }
 
 /// The math SFPU program for `out = (silu(a) * b) * c`, where `c` has already been

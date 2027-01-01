@@ -1,4 +1,4 @@
-//! One decoder layer ([`Layer`]) with its [`Mlp`], and what a fixed-shape pass shares among the layers.
+//! One decoder layer ([`Layer`]) with its feed-forward, and what a fixed-shape pass shares among the layers.
 
 use burn::module::Module;
 use burn::nn::Linear;
@@ -9,24 +9,11 @@ use burn::tensor::{Bool, DType, Tensor};
 use super::attention::{GatedAttention, Reads};
 use super::config::Qwen35Config;
 use super::delta_net::GatedDeltaNet;
-use super::projection::{concat, split_columns};
+use super::projection::concat;
 use super::LayerState;
 use crate::kv_cache::FixedWrite;
-use crate::nn::{linear, project_into, CenteredNorm};
+use crate::nn::{linear, project_into, CenteredNorm, JoinableMlp};
 use crate::rope::Rope;
-
-#[derive(Module, Debug)]
-pub struct Mlp<B: Backend> {
-    gate_proj: Option<Linear<B>>,
-    up_proj: Option<Linear<B>>,
-    down_proj: Linear<B>,
-    /// `gate|up` as one `[hidden, 2 ff]` matrix, the two then `None` ([`Qwen35::prepared`]).
-    pub(super) gate_up: Option<Linear<B>>,
-    /// The dtype its products read their activations in, rounded once where they are made;
-    /// `None`: the stream's. [`Qwen35::set_operand`](super::Qwen35::set_operand). Not a parameter.
-    #[module(skip)]
-    pub(super) operand: Option<DType>,
-}
 
 /// One decoder layer: exactly one of `linear_attn` and `self_attn` is present
 /// ([`Qwen35Config::is_full`]).
@@ -36,58 +23,34 @@ pub struct Layer<B: Backend> {
     pub(super) linear_attn: Option<GatedDeltaNet<B>>,
     pub(super) self_attn: Option<GatedAttention<B>>,
     pub(super) post_attention_layernorm: CenteredNorm<B>,
-    pub(super) mlp: Mlp<B>,
+    pub(super) mlp: JoinableMlp<B>,
     /// The dtype its products read their activations in, rounded once where they are made;
     /// `None`: the stream's. [`Qwen35::set_operand`](super::Qwen35::set_operand). Not a parameter.
     #[module(skip)]
     pub(super) operand: Option<DType>,
 }
 
-impl<B: Backend> Mlp<B> {
-    /// A SwiGLU MLP of inner width `ff`.
-    pub(crate) fn new(hidden: usize, ff: usize, device: &B::Device) -> Self {
-        Self {
-            gate_proj: Some(linear(hidden, ff, device)),
-            up_proj: Some(linear(hidden, ff, device)),
-            down_proj: linear(ff, hidden, device),
-            gate_up: None,
-            operand: None,
-        }
-    }
-
-    /// The output in `stream`, whatever `x` is in.
-    pub(crate) fn forward(&self, x: Tensor<B, 3>, stream: DType) -> Tensor<B, 3> {
-        let (gate, up) = match (&self.gate_up, &self.gate_proj, &self.up_proj) {
-            (Some(gate_up), _, _) => {
-                let y = project_into(x, gate_up, stream);
-                let ff = y.dims()[2] / 2;
-                let [gate, up] = split_columns(y, [0, ff]);
-                (gate, up)
-            }
-            (None, Some(gate), Some(up)) => (
-                project_into(x.clone(), gate, stream),
-                project_into(x, up, stream),
-            ),
-            _ => unreachable!("the MLP's products, fused or apart"),
-        };
-        let hidden = match self.operand {
-            // Rounded once where it is made (`burn_tt::silu_mul_as`).
-            Some(dtype) if dtype != stream => burn_tt::silu_mul_as(&gate, &up, dtype)
-                .unwrap_or_else(|| (silu(gate) * up).cast(dtype)),
-            _ => silu(gate) * up,
-        };
-        project_into(hidden, &self.down_proj, stream)
-    }
-
-    /// `gate|up` as one product.
-    pub(crate) fn fuse(&mut self) {
-        if let (Some(gate), Some(up)) = (self.gate_proj.take(), self.up_proj.take()) {
-            self.gate_up = Some(concat(&[gate, up]));
-        }
+/// `mlp`'s `gate|up` as one product.
+pub(super) fn join<B: Backend>(mlp: &mut JoinableMlp<B>) {
+    if let (Some(gate), Some(up)) = (mlp.gate_proj.take(), mlp.up_proj.take()) {
+        mlp.gate_up = Some(concat(&[gate, up]));
     }
 }
 
 impl<B: Backend> Layer<B> {
+    /// The feed-forward of `x`, its output in `stream`, whatever `x` is in: its products read
+    /// [`Self::operand`](Layer)'s dtype, `silu(gate) up` rounded once where it is made.
+    fn feed_forward(&self, x: Tensor<B, 3>, stream: DType) -> Tensor<B, 3> {
+        let product = |x, w: &Linear<B>| project_into(x, w, stream);
+        let [gate, up] = self.mlp.gate_and_up(x, product);
+        let hidden = match self.operand {
+            Some(dtype) if dtype != stream => burn_tt::silu_mul_as(&gate, &up, dtype)
+                .unwrap_or_else(|| (silu(gate) * up).cast(dtype)),
+            _ => silu(gate) * up,
+        };
+        product(hidden, &self.mlp.down_proj)
+    }
+
     /// [`Qwen35::prepared`] for this layer alone: the same arithmetic, one layer at a time.
     ///
     /// [`Qwen35::prepared`]: super::Qwen35::prepared
@@ -100,7 +63,7 @@ impl<B: Backend> Layer<B> {
         if let Some(net) = &mut self.linear_attn {
             net.prepare(cfg);
         }
-        self.mlp.fuse();
+        join(&mut self.mlp);
     }
 
     /// A prepared layer whose matrices are not made yet (each its initialiser's, on first use): what
@@ -127,7 +90,7 @@ impl<B: Backend> Layer<B> {
             linear_attn: (!full).then(|| GatedDeltaNet::new(cfg, device)),
             self_attn: full.then(|| GatedAttention::new(cfg, device)),
             post_attention_layernorm: CenteredNorm::new(cfg.hidden, cfg.eps, device),
-            mlp: Mlp::new(cfg.hidden, cfg.ff, device),
+            mlp: JoinableMlp::new(cfg.hidden, cfg.ff, device),
             operand: None,
         }
     }
@@ -135,7 +98,6 @@ impl<B: Backend> Layer<B> {
     /// Every product's activations read in `operand` ([`Qwen35::set_operand`](super::Qwen35::set_operand)).
     pub(super) fn set_operand(&mut self, operand: Option<DType>) {
         self.operand = operand;
-        self.mlp.operand = operand;
         if let Some(net) = &mut self.linear_attn {
             net.operand = operand;
         }
@@ -167,10 +129,10 @@ impl<B: Backend> Layer<B> {
             .post_attention_layernorm
             .forward_as(x.clone(), self.operand);
         let stream = x.dtype();
-        x + self.mlp.forward(h, stream)
+        x + self.feed_forward(h, stream)
     }
 
-    /// [`Self::forward`] over a [`HybridCache`]: the layer's state tensors in (`state`, its two:
+    /// [`Self::forward`] over a [`HybridCache`](super::HybridCache): the layer's state tensors in (`state`, its two:
     /// keys and values, or convolution inputs `[1, 1, conv_kernel - 1, conv_dim]` and recurrent
     /// state), the output and the new state out.
     pub(super) fn forward_fixed(
@@ -202,7 +164,7 @@ impl<B: Backend> Layer<B> {
             .post_attention_layernorm
             .forward_as(x.clone(), self.operand);
         let stream = x.dtype();
-        (x + self.mlp.forward(h, stream), state)
+        (x + self.feed_forward(h, stream), state)
     }
 }
 

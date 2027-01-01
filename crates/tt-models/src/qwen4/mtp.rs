@@ -9,7 +9,7 @@
 //! `p + 1` on its own streams and guess, whose keys the model's own streams later replace.
 //!
 //! So the layer is a [`Qwen4`] of one layer ([`Mtp::layer`]), whose passes are the model's
-//! ([`Enter::Streams`]), and this file is the sum before it. Wiring: vLLM's
+//! ([`Enter::Streams`](crate::pipeline::Enter::Streams)), and this file is the sum before it. Wiring: vLLM's
 //! `models/qwen4_exp/nvidia/mtp.py`, held to `transformers`' decoder layer by
 //! `reference/qwen4_mtp_reference.py`.
 
@@ -23,6 +23,7 @@ use burn::tensor::{DType, Int, Tensor};
 
 use super::experts::ExpertBank;
 use super::hyper::GroupedNorm;
+use super::kept::{ExpertStore, FromCheckpoint};
 use super::model::{dense_layer, experts_format, storage_plan, Qwen4, VectorsToF32};
 use super::Qwen4Config;
 use crate::llama::Precision;
@@ -204,8 +205,20 @@ impl<B: burn_tt::storage::StorageBackend> Mtp<B> {
         files: &[&str],
         device: &B::Device,
     ) -> Result<Loaded, LoadError> {
+        Self::guess_for_from(stages, cfg, weights, files, &mut FromCheckpoint, device)
+    }
+
+    /// [`Self::guess_for`], the layer's experts from `store`.
+    pub fn guess_for_from(
+        stages: &mut [Qwen4<B>],
+        cfg: &Qwen4Config,
+        weights: &str,
+        files: &[&str],
+        store: &mut dyn ExpertStore<B>,
+        device: &B::Device,
+    ) -> Result<Loaded, LoadError> {
         let last = stages.last_mut().expect("a stage");
-        let (mtp, loaded) = Self::for_inference(cfg, weights, files, last, device)?;
+        let (mtp, loaded) = Self::for_inference(cfg, weights, files, last, store, device)?;
         // Nothing to add to where a stage's own files are not known.
         if !last.files.is_empty() {
             match burn_tt::snapshot::files(&weights_files(weights, files)) {
@@ -226,6 +239,7 @@ impl<B: burn_tt::storage::StorageBackend> Mtp<B> {
         weights: &str,
         files: &[&str],
         model: &Qwen4<B>,
+        store: &mut dyn ExpertStore<B>,
         device: &B::Device,
     ) -> Result<(Self, Loaded), LoadError> {
         let numerics = model.numerics.expect("a model stored for inference");
@@ -237,16 +251,21 @@ impl<B: burn_tt::storage::StorageBackend> Mtp<B> {
             ff: cfg.expert_ff,
             zeros: model.zeros,
         };
-        let format = experts_format(numerics).unwrap_or(Format::F32);
+        let format = (model.experts)
+            .or_else(|| experts_format(numerics))
+            .unwrap_or(Format::F32);
         let (_, at) = layer_config(cfg);
         let bank = Arc::new(Self::bank(cfg, &paths)?);
-        let dense = dense_layer(&bank, at.start, layout, cfg.mixer.hidden, format, device)?;
+        let dense = store.layer("mtp", &|| {
+            dense_layer(&bank, at.start, layout, cfg.mixer.hidden, format, device)
+        })?;
         drop(bank);
         let (mtp, loaded) = Self::load(cfg, &paths, (false, false), device)?;
         let mut mtp = crate::quant::apply(mtp, &storage_plan(numerics), &crate::quant::Native);
         mtp.layer.layers[0].mlp.dense = vec![dense];
         mtp.layer.lm_head = head;
         mtp.layer.zeros = model.zeros;
+        mtp.layer.experts = model.experts;
         mtp.layer.numerics = Some(numerics);
         mtp.layer.delta_blocks = model.delta_blocks;
         Ok((mtp, loaded))

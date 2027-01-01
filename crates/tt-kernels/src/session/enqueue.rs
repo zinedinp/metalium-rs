@@ -7,7 +7,6 @@ use tensix_isa::dm::words;
 use tt_device::Transport;
 
 use super::linking::LinkedGroups;
-use super::program_bytes::op_programs_take;
 use super::segments::{lead_with, streaming_segments, Segment};
 use super::submit::shape_of;
 use super::{linked_groups, HostStage, QueuedList, Session};
@@ -122,7 +121,7 @@ impl<T: Transport> Session<T> {
                 c.failed.get_or_insert_with(|| format!("{what}: {e}"));
             }
             let planned = crate::l1::take_planned();
-            let (cost, mut programs) = op_programs_take();
+            let (cost, mut programs) = c.programs.take_op();
             if self.profiling.mode.is_none() {
                 programs = Vec::new();
             }
@@ -173,7 +172,7 @@ impl<T: Transport> Session<T> {
         result
     }
 
-    /// [`tensor::probe_contiguous_b`]: each unit's weight streams (`GatherFlags::STREAM`, `B` only) as
+    /// `tensor::probe_contiguous_b`: each unit's weight streams (`GatherFlags::STREAM`, `B` only) as
     /// plain reads of `entry` bytes from a scratch region of their size, contiguous in channel
     /// `u % 8` (the chip's channels in order), allocated the first time the unit's record is seen
     /// and outside any capture's log and pool (never freed). A read ahead is left as it is.
@@ -451,7 +450,7 @@ impl<T: Transport> Session<T> {
     /// Queue a prefetching product's `PREFETCH` lists (`tile_op::matmul::Plan::push_prefetched_jobs`)
     /// in a capture: each goes into its unit's stream ahead of the unit's catch-up wait, behind a
     /// wait for its anchor -- the last weight-streaming product, or the last the unit took
-    /// part in ([`PrefetchAnchor`]) -- alone, so the unit reads its `B` while the ops since
+    /// part in ([`PrefetchAnchor`](super::PrefetchAnchor)) -- alone, so the unit reads its `B` while the ops since
     /// that product run. The unit ran nothing since it (the session took only such units),
     /// so nothing between touches the slots it reads into.
     fn queue_prefetches(&mut self, lists: &mut [Lists], budget: u64) -> Result<(), TensorError> {

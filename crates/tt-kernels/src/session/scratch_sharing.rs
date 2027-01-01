@@ -2,7 +2,6 @@
 //! others', and what is given back when.
 
 use std::collections::HashSet;
-use std::sync::atomic::Ordering;
 
 use tt_device::Transport;
 
@@ -42,7 +41,7 @@ impl ScratchSharing {
         self.lend = None;
         if on && self.refusals < OUTLIVED_CAPTURES {
             let tensors = graph.tensors.iter().enumerate();
-            let told = PROBE_SHARE_OUTPUTS.load(Ordering::Relaxed) == 0;
+            let told = PROBE_SHARE_OUTPUTS.get().is_none();
             // What the other card reads or writes as well: it may still when the capture ends.
             let outlive = tensors.filter(|(_, t)| told && (!t.internal || t.agent));
             let outlive = outlive.map(|(i, _)| i);
@@ -129,9 +128,9 @@ impl<T: Transport> Session<T> {
     /// What outlives a capture (its outputs, whatever its caller keeps, what another card reads or writes) may
     /// not lie there. The plan says which tensors do ([`crate::residency::Tensor::internal`],
     /// [`crate::residency::Tensor::agent`]), so a capture with none shares nothing. One that
-    /// keeps a tensor its plan does not name is refused ([`TraceError::Outlived`]) with its plan kept; the next
-    /// under that plan keeps the tensor apart too, or after [`OUTLIVED_CAPTURES`] refusals in turn shares
-    /// nothing. Off by default: the caller must capture again then.
+    /// keeps a tensor its plan does not name is refused ([`TraceError::Outlived`](crate::trace::TraceError::Outlived))
+    /// with its plan kept; the next under that plan keeps the tensor apart too, or after [`OUTLIVED_CAPTURES`] refusals
+    /// in turn shares nothing. Off by default: the caller must capture again then.
     pub fn set_scratch_sharing(&mut self, on: bool) {
         self.settings.scratch_sharing = on;
     }
