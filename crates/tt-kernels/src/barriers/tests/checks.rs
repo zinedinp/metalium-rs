@@ -220,10 +220,7 @@ fn a_list_may_read_ahead_before_an_arrival_only_where_no_peer_touches_its_l1() {
         !others_touch_l1(&c, 2, r(ring - 0x8000, ring)),
         "below the write"
     );
-    assert!(
-        others_touch_l1(&c, 2, r(ring, ring + 64)),
-        "over the write"
-    );
+    assert!(others_touch_l1(&c, 2, r(ring, ring + 64)), "over the write");
     assert!(
         !others_touch_l1(&c, 1, 0..u64::MAX),
         "its own moves are not a peer's"

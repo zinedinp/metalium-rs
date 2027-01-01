@@ -8,12 +8,13 @@ reuses the DeltaNet.
   10^7); a DeltaNet of 16 key and 32 value heads of 128 with a causal convolution of 4; an MLP of 9,216; a vocabulary
   of 248,320, the head tied to it. Trained for 262,144 positions.
 - **Checkpoint:** `Qwen/Qwen3.5-4B`, BF16, two shards, 9.3 GB: `cargo xtask fetch-weights --model qwen3.5-4b`. The
-  vision tower and the multi-token-prediction layer are left in the files, by name.
+  vision tower is left in the files, by name; the multi-token-prediction layer is loaded apart.
 - **Code:** [`../qwen35.rs`](../qwen35.rs) (`Qwen35` and its eager pass), [`config.rs`](config.rs),
   [`attention.rs`](attention.rs) and [`delta_net.rs`](delta_net.rs) (the two layer kinds),
   [`delta_rule.rs`](delta_rule.rs) (the delta rule composed, by the token and by blocks), [`layer.rs`](layer.rs),
   [`norm.rs`](norm.rs), [`projection.rs`](projection.rs), [`loader.rs`](loader.rs),
-  [`hybrid_cache.rs`](hybrid_cache.rs) (`HybridCache`) and [`fixed.rs`](fixed.rs) (the passes traces capture);
+  [`hybrid_cache.rs`](hybrid_cache.rs) (`HybridCache`) and [`fixed.rs`](fixed.rs) (the passes traces capture),
+  [`mtp.rs`](mtp.rs) (the guessing layer);
   [`../short_conv.rs`](../short_conv.rs) (the causal convolution and its carried inputs), [`../rope.rs`](../rope.rs).
 
 ## Use
@@ -41,6 +42,10 @@ Served on one card: `cargo run -p tt-serve --release -- --model qwen3.5-4b` ([tt
   without that mask, for the negative control.
 - **Chunks:** `Shapes::for_cache`'s are meant for models whose chunk is all products. The gates and benches use 16 and
   less; the server uses the default ones, attending to the whole cache.
+- **Guessed tokens** (`Qwen35::guess_with`, then a `TracedPipeline` of the one model): a round guesses two tokens
+  with the checkpoint's `mtp.*`, runs them and the token before them in one pass and keeps them up to the first wrong
+  one, as [Qwen4's](../qwen4/README.md) does. The layer makes one guess a pass, so that the next one's embedding can
+  come from a table in host memory; its packed weights lie beside the model's cache (`*.mtp`).
 - `MOSS_TEXT_ENCODER` with `Qwen35::text_encoder` is the 4,096-wide encoder of [MOSS-Image](../moss_image/README.md):
   no head, the last hidden states out.
 
@@ -52,6 +57,7 @@ Served on one card: `cargo run -p tt-serve --release -- --model qwen3.5-4b` ([tt
 | The card agrees with burn-flex, F32 and BF16-stored | `step260_qwen35` |
 | Traced generation is the eager one bit for bit, and unmasked padding is not | `step263_qwen35_traced` |
 | The delta rule as one op | `step325_delta_rule` |
+| Guesses are those of the whole sequence at once; rounds are the steps' | `mtp_tests.rs`, `qwen35_rounds` |
 
 ```bash
 cargo test -p tt-models --release --features weights --test qwen35_host

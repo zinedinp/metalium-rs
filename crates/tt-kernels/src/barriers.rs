@@ -59,9 +59,7 @@ mod tests;
 pub(crate) use analysis::analyse;
 #[cfg(test)]
 use analysis::unread;
-pub(crate) use checks::{
-    check_parts, landing, read_before_written, undeclared_move, L1Touches,
-};
+pub(crate) use checks::{check_parts, landing, read_before_written, undeclared_move, L1Touches};
 pub use prune::Pruned;
 pub(crate) use prune::{keep_from, prune};
 
