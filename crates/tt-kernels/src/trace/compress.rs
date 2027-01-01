@@ -4,12 +4,16 @@ use tensix_isa::dm;
 use tensix_isa::dm::op;
 use tensix_isa::dm::words;
 
-use super::capture::UnitCapture;
+use super::capture::{program_copy, UnitCapture};
 use super::encode::{chunked, chunked_len};
 use super::op_record::Composition;
+use crate::parallel::{par_take, threads_for, ENTRIES_A_THREAD};
 
 /// An entry, a record or a loop block of a list: its first entry, and how many it is.
 type Item = (usize, usize);
+
+/// The steps a loop's deltas hold, at most.
+const MAX_DELTAS: usize = dm::LOOP_DELTA_ENTRIES_MAX as usize * dm::LOOP_DELTAS_PER_ENTRY;
 
 /// A run of items said as one loop.
 struct Fold {
@@ -34,10 +38,13 @@ impl Fold {
     }
 }
 
-/// Whether `item` may stand in a loop's body.
+/// Whether `item` may stand in a loop's body: no copy of a program, whose place in GDDR the store fills in
+/// later.
 fn may_repeat(entries: &[[u32; 8]], item: Item) -> bool {
-    let w0 = entries[item.0][0];
-    dm::Mover::B.permits(w0) && !dm::loop_forbidden_in_body(w0)
+    let first = &entries[item.0];
+    dm::Mover::B.permits(first[0])
+        && !dm::loop_forbidden_in_body(first[0])
+        && program_copy(first).is_none()
 }
 
 /// The generation a kernel's entry posts or its wait waits for.
@@ -96,7 +103,6 @@ fn best_fold(entries: &[[u32; 8]], items: &[Item]) -> Option<Fold> {
     const MAX_BODY_ITEMS: usize = 36;
     const MAX_BODY_ENTRIES: usize = 56;
     let is_gen_op = |w0: u32| matches!(w0, op::KERNEL | op::LAUNCH | op::KERNEL_WAIT);
-    let max_deltas = dm::LOOP_DELTA_ENTRIES_MAX as usize * dm::LOOP_DELTAS_PER_ENTRY;
     let max_block = dm::TRACE_CHUNK_ENTRIES as usize;
     let mut best: Option<Fold> = None;
     let mut body_len = 0usize;
@@ -111,6 +117,10 @@ fn best_fold(entries: &[[u32; 8]], items: &[Item]) -> Option<Fold> {
         body_len += last_item.1;
         if body_len > MAX_BODY_ENTRIES {
             break;
+        }
+        // Most bodies fail here, at their second turn's first item.
+        if entries[items[0].0][0] != entries[items[k].0][0] {
+            continue;
         }
         let iter0_start = items[0].0;
         let iter1_start = items[k].0;
@@ -129,7 +139,8 @@ fn best_fold(entries: &[[u32; 8]], items: &[Item]) -> Option<Fold> {
 
         // Collect per-(entry, word) deltas; `eff_steps` includes `gen_step` for matching.
         let mut eff_steps = [[0u32; 8]; MAX_BODY_ENTRIES];
-        let mut deltas: Vec<(u32, u32)> = Vec::new();
+        let mut deltas = [(0u32, 0u32); MAX_DELTAS];
+        let mut found = 0;
         let mut too_many = false;
         let mut rel_ei = 0usize;
         'collect: for &(_, span) in &items[..k] {
@@ -139,11 +150,12 @@ fn best_fold(entries: &[[u32; 8]], items: &[Item]) -> Option<Fold> {
                     let d = iter1[ei][wi].wrapping_sub(iter0[ei][wi]);
                     eff_steps[ei][wi] = d;
                     if d != 0 && !(top_gen && ei == rel_ei && wi == 1) {
-                        if deltas.len() >= max_deltas {
+                        let Some(delta) = deltas.get_mut(found) else {
                             too_many = true;
                             break 'collect;
-                        }
-                        deltas.push((dm::loop_delta_pos(ei as u32, wi as u32), d));
+                        };
+                        *delta = (dm::loop_delta_pos(ei as u32, wi as u32), d);
+                        found += 1;
                     }
                 }
             }
@@ -152,7 +164,7 @@ fn best_fold(entries: &[[u32; 8]], items: &[Item]) -> Option<Fold> {
         if too_many {
             continue;
         }
-        let delta_entries = deltas.len().div_ceil(dm::LOOP_DELTAS_PER_ENTRY);
+        let delta_entries = found.div_ceil(dm::LOOP_DELTAS_PER_ENTRY);
         let total = 1 + delta_entries + body_len;
         if total > max_block {
             continue;
@@ -162,16 +174,16 @@ fn best_fold(entries: &[[u32; 8]], items: &[Item]) -> Option<Fold> {
         if total + 16 > flat {
             continue;
         }
-        let fold = Fold {
-            saved: flat - total,
-            items: k,
-            reps,
-            body_len,
-            gen_step,
-            deltas,
-        };
-        if best.as_ref().is_none_or(|b| fold.rank() > b.rank()) {
-            best = Some(fold);
+        let rank = (flat - total, std::cmp::Reverse(body_len), reps);
+        if best.as_ref().is_none_or(|b| rank > b.rank()) {
+            best = Some(Fold {
+                saved: flat - total,
+                items: k,
+                reps,
+                body_len,
+                gen_step,
+                deltas: deltas[..found].to_vec(),
+            });
         }
     }
     best
@@ -252,6 +264,14 @@ fn compress_loops_with(
 #[cfg(test)]
 pub(crate) fn compress_loops(entries: &[[u32; 8]]) -> Vec<[u32; 8]> {
     compress_loops_with(entries, |_, _| {})
+}
+
+/// [`compress_unit_capture`] of each of `units`, several at once where there is much of them.
+pub(crate) fn compress_unit_captures(units: &mut [UnitCapture]) {
+    let sections = |uc: &UnitCapture| uc.pending_sections.iter().map(Vec::len).sum::<usize>();
+    let entries = units.iter().map(|uc| uc.stream.len() + sections(uc)).sum();
+    let threads = threads_for(entries, ENTRIES_A_THREAD).min(units.len().max(1));
+    par_take(units.iter_mut().collect(), threads, compress_unit_capture);
 }
 
 /// Compress repeating sequences in a unit capture's B-mover reader sections and top-level stream

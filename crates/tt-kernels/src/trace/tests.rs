@@ -733,6 +733,47 @@ fn a_body_of_two_blocks_folds() {
     assert_eq!(expand_all(&folded), flat);
 }
 
+/// The copies of programs, whose addresses the store fills in later, stay entries of their own, in order,
+/// found by stepping over the loops around them; and many units folded at once are each folded alone.
+#[test]
+fn copies_of_programs_are_not_folded_and_units_fold_at_once_as_alone() {
+    let read = |channel, offset, l1| {
+        let (op, port, len) = (words::MoveOp::Read, 0, 64);
+        words::Move {
+            op,
+            channel,
+            port,
+            offset,
+            l1,
+            len,
+        }
+        .encode()
+    };
+    let unit = |u: u32| {
+        let copies =
+            |from: u32| (from..from + 40).map(|k| read(PROGRAM_STORE, k, 0x1_0000 + 64 * k));
+        let tiles = (0..200 + u).map(|i| read(u % 8, 2048 * i, 0x8_0000 + 2048 * (i % 2)));
+        UnitCapture {
+            stream: copies(0).chain(tiles).chain(copies(40)).collect(),
+            ..Default::default()
+        }
+    };
+    let mut units: Vec<UnitCapture> = (0..40).map(unit).collect();
+    compress_unit_captures(&mut units);
+    for (u, got) in units.iter().enumerate() {
+        let mut alone = unit(u as u32);
+        compress_unit_capture(&mut alone);
+        assert!(got.stream == alone.stream, "unit {u}");
+        assert!(got.stream.len() < 120, "unit {u}: {}", got.stream.len());
+        let (mut at, mut found) = (0, Vec::new());
+        while at < got.stream.len() {
+            found.extend(program_copy(&got.stream[at]));
+            at += dm::entry_span(got.stream[at]);
+        }
+        assert_eq!(found, (0..80).collect::<Vec<_>>(), "unit {u}");
+    }
+}
+
 #[test]
 fn compress_unit_capture_remaps_pair_calls_and_reader_sections() {
     // Long (> 64 entries) reader section saves a 64-entry GDDR chunk fetch;

@@ -397,8 +397,9 @@ impl<T: Transport> Session<T> {
     /// one cannot be stored, those before it are given back.
     fn store_units(
         &mut self,
-        units: Vec<trace::UnitCapture>,
+        mut units: Vec<trace::UnitCapture>,
     ) -> Result<Vec<Option<trace::UnitTrace>>, TensorError> {
+        trace::compress_unit_captures(&mut units);
         // Each unit's kernel generations in the capture, taken before its regions' uploads are
         // queued.
         let generations: Vec<u32> = units

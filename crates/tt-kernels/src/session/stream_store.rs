@@ -207,7 +207,8 @@ impl<T: Transport> Session<T> {
         found.into_values().collect()
     }
 
-    /// Unit `u`'s captured stream and its packets' sections, laid out for
+    /// Unit `u`'s captured stream and its packets' sections, folded
+    /// ([`trace::compress_unit_captures`]), laid out for
     /// streaming and written to GDDR in one region, or in pieces where none fits: the stream first,
     /// then each section no live trace of the unit has stored, once
     /// ([`trace::lay_sections`]), each `PAIR_CALL` given where its sections lie.
@@ -230,7 +231,6 @@ impl<T: Transport> Session<T> {
     ) -> Result<trace::UnitTrace, TensorError> {
         use tensix_isa::dm::ENTRY_BYTES;
         debug_assert_eq!(uc.pending_sections.len(), 2 * uc.pair_calls.len());
-        trace::compress_unit_capture(&mut uc);
         let top = trace::chunked_len(&uc.stream);
         // A section some live trace has stored on the unit already is read from there.
         let live = self.traces.live(self.health.epoch);

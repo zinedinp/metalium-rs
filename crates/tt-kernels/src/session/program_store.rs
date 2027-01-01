@@ -237,7 +237,8 @@ impl<T: Transport> Session<T> {
         let mut i = 0;
         while i < uc.stream.len() {
             let e = &mut uc.stream[i];
-            let n = tensix_isa::dm::record::len(e[0]).max(1);
+            // Past a loop whole: none holds a copy.
+            let n = tensix_isa::dm::entry_span(*e);
             if let Some(k) = trace::program_copy(e) {
                 *e = copy_reads[k as usize];
                 copies.push(k);
@@ -283,10 +284,12 @@ impl<T: Transport> Session<T> {
             return Ok(());
         }
         self.units[u].check_restore(reads)?;
-        let list = trace::UnitCapture {
+        let mut list = [trace::UnitCapture {
             stream: reads.to_vec(),
             ..Default::default()
-        };
+        }];
+        trace::compress_unit_captures(&mut list);
+        let [list] = list;
         let stored = self.store_stream(u, list, 0, pending)?;
         t.restore_calls = stored.calls;
         t.program_store.extend(stored.stream);

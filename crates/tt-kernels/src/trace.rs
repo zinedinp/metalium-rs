@@ -60,7 +60,9 @@ pub(crate) use capture::{
 };
 #[cfg(test)]
 pub(crate) use compress::compress_loops;
+#[cfg(test)]
 pub(crate) use compress::compress_unit_capture;
+pub(crate) use compress::compress_unit_captures;
 pub(crate) use encode::{chunked, chunked_len, encode_region};
 pub(crate) use error::refusal;
 pub use error::TraceError;
