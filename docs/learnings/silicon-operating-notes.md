@@ -218,6 +218,12 @@ and GDDR survive the process.
   - `session::reset_thread_state` sets what bit 10 gave (`step472_vector_unit_reset`): the Vector Unit's registers and
     flag stack (`datapath::vector_unit_reset`), and its PRNG and the Matrix Unit's from seed 0. The pulse left every
     lane's PRNG at 0; the seed gives each lane its own state. `LReg[16]`, which only macros read, keeps its value.
+- **The pulse passes by a block whose clock is stopped.** Firmware bundle 19.17.1 sets every clock gater
+  (`RISCV_DEBUG_REG_CG_CTRL_EN` `0xffffffff`, hysteresis 2; zero and 16 after a chip reset), and the Matrix Unit's gater
+  clocks `SrcA`'s banks too (`vendor/tt-isa-documentation/TensixTile/ClockGating.md`). After `unwedge_tile` fed a stalled tile the unit idled, so the pulse left
+  it both banks of `SrcA`: every later product read `B` two tiles late, in the next process too, until a chip reset.
+  Half of each output block was wrong, without an error. `session::reset_tile` clears `tensix::CLOCK_GATERS` around the
+  pulse (`step274`, `step244`: `a_stalled_*`); a tile left so by an earlier process is right again after it.
 - **The Vector Unit's flag stack outlives a program cut short, and must be emptied.** Its depth is a four-bit count that
   no instruction reads. Scopes left open add up over sessions; once a push brings the count to 16 the stack reads as
   empty, and the pop then enables every lane, not those saved.
