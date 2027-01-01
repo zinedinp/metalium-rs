@@ -102,10 +102,47 @@ pub struct OnlineChain {
 
 /// One merge of [`attention_online_merge`]: a chain's pieces' states (indices into `partials`, in
 /// the chain's block order) combined in that order, `O / L` written at each head's `o`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OnlineMerge {
     pub pieces: Vec<usize>,
     pub o: Vec<usize>,
+    /// The piece whose place takes the state of them all instead, one of them, for a later merge
+    /// ([`merges_in_turn`]).
+    pub into: Option<usize>,
+}
+
+/// The fewest folds a second merge must spare, each some 27 us, to be worth an op of its own.
+const FOLDS_SPARED: usize = 3;
+
+/// `merges` as ops one after another, on `units`: where a chain has many pieces, runs of them are merged at
+/// once, each on a unit of its own, and then what those left. One unit folding a decode step's 30 pieces in
+/// turn took 804 us, longer than the pieces themselves.
+pub(crate) fn merges_in_turn(merges: Vec<OnlineMerge>, units: usize) -> Vec<Vec<OnlineMerge>> {
+    let most = units / merges.len().max(1);
+    let (mut first, mut last) = (Vec::new(), Vec::new());
+    for merge in merges {
+        let n = merge.pieces.len();
+        // The longest run, then the runs: about the root of the pieces each.
+        let folds = |runs: usize| n.div_ceil(runs) - 1 + runs - 1;
+        let runs = (2..=(n / 2).min(most)).min_by_key(|&runs| folds(runs));
+        let Some(runs) = runs.filter(|&runs| folds(runs) + FOLDS_SPARED < n) else {
+            last.push(merge);
+            continue;
+        };
+        let cut = |run: usize| run * n / runs;
+        let run = |r: usize| &merge.pieces[cut(r)..cut(r + 1)];
+        first.extend((0..runs).map(|r| OnlineMerge {
+            pieces: run(r).to_vec(),
+            o: merge.o.clone(),
+            into: Some(run(r)[0]),
+        }));
+        last.push(OnlineMerge {
+            pieces: (0..runs).map(|r| run(r)[0]).collect(),
+            ..merge
+        });
+    }
+    let turns = [first, last].into_iter();
+    turns.filter(|merges| !merges.is_empty()).collect()
 }
 
 /// Columns of [`attention_online`]'s `partials` a head's state takes: `O` (`dv`), then `L` and `M`
@@ -309,7 +346,8 @@ impl ChainJobs<'_> {
         let mut writes = Vec::new();
         if b + 1 == chain.blocks.len() {
             if let (Some(piece), Some(p)) = (chain.partial, self.partials) {
-                writes = self.write_state(chain, piece, p)?;
+                let (s, dvt) = (chain.blocks.len() % 2, self.heads.tiles()[2]);
+                writes = write_state(&self.at, s, (piece, chain.q.len(), dvt), p)?;
             }
             if chain.partial.is_none() {
                 writes.extend(write_results(&self.at, self.out, &chain.o)?);
@@ -388,30 +426,14 @@ impl ChainJobs<'_> {
         }
         chosen
     }
-
-    /// The state of piece `piece` from the parity its last combine left, each head's `O` (`dvt` tiles),
-    /// `L` and `M` (a tile each) on its tile row of `to`.
-    fn write_state(
-        &self,
-        chain: &OnlineChain,
-        piece: usize,
-        to: &DramTensor,
-    ) -> Result<Vec<Entry>> {
-        let (at, s) = (&self.at, chain.blocks.len() % 2);
-        let (state, dvt) = ([at.os[s], at.ls[s], at.mm[s]], self.heads.tiles()[2]);
-        let mut writes = Vec::new();
-        for (from, row, cols) in state_of_a_piece(state, piece, chain.q.len(), dvt) {
-            writes.extend(write_tiles(to, row, cols, from, "a piece's state")?);
-        }
-        Ok(writes)
-    }
 }
 
 /// The pieces of split chains ([`OnlineChain::partial`]) combined, each [`OnlineMerge`] on one unit:
 /// the first piece's state (`O`, `L`, `M`) read as the running state, each next piece's as a
 /// block's (`o_b`, `l_b`, `m_b`) and folded in by [`attention_online`]'s own combine steps, in the
 /// chain's block order; the last writes `O / L` at each head's `o` in `out`, in place (the rows
-/// [`attention_online`] left to the pieces). The same steps as a whole chain's, in another
+/// [`attention_online`] left to the pieces), or the state over one of the pieces ([`OnlineMerge::into`]:
+/// every merge of `merges` or none). The same steps as a whole chain's, in another
 /// association: [`Softmax::Online`]'s performance contract (ADR 0008), each block's weight through
 /// at most as many exponentials and roundings as along the whole chain.
 pub fn attention_online_merge(
@@ -436,6 +458,8 @@ pub fn attention_online_merge(
                 || m.o.len() != g
                 || m.o.iter().any(|&r| !tile_row(r, out.rows))
                 || m.pieces.iter().any(|&p| (p + 1) * g * 32 > partials.rows)
+                || m.into.is_some_and(|p| !m.pieces.contains(&p))
+                || m.into.is_some() != merges[0].into.is_some()
         })
     {
         return Err(shape_error(format!(
@@ -486,9 +510,16 @@ pub fn attention_online_merge(
             }
             let mut writes = Vec::new();
             if j == folds.max(1) {
-                let r = result[folds % 2];
-                chosen.extend(&steps[r..r + 2]);
-                writes = write_results(&at, out, &merge.o)?;
+                let s = folds % 2;
+                match merge.into {
+                    Some(piece) => {
+                        writes = write_state(&at, s, (piece, g, dvt), partials)?;
+                    }
+                    None => {
+                        chosen.extend(&steps[result[s]..result[s] + 2]);
+                        writes = write_results(&at, out, &merge.o)?;
+                    }
+                }
             }
             let mut job = Job::new();
             let kernels = chosen.into_iter().cloned();
@@ -499,7 +530,10 @@ pub fn attention_online_merge(
         lists.push(jobs);
     }
     ONLINE_MERGES.fetch_add(merges.len(), std::sync::atomic::Ordering::Relaxed);
-    let desc = crate::graph::OpDesc::new("attention_online merge", [partials, out], [out]);
+    let desc = match merges.iter().any(|m| m.into.is_some()) {
+        true => crate::graph::OpDesc::new("attention_online merge", [partials], [partials]),
+        false => crate::graph::OpDesc::new("attention_online merge", [partials, out], [out]),
+    };
     Ok((in_rounds(lists, units), desc))
 }
 
@@ -532,6 +566,22 @@ fn state_of_a_piece(
     })
 }
 
+/// The running state of parity `s`, each of `g` heads' `O` (`dvt` tiles), `L` and `M` (a tile each), written
+/// over piece `piece` of `to`.
+fn write_state(
+    at: &Slots,
+    s: usize,
+    (piece, g, dvt): (usize, usize, usize),
+    to: &DramTensor,
+) -> Result<Vec<Entry>> {
+    let state = [at.os[s], at.ls[s], at.mm[s]];
+    let mut writes = Vec::with_capacity(9 * g);
+    for (from, row, cols) in state_of_a_piece(state, piece, g, dvt) {
+        writes.extend(write_tiles(to, row, cols, from, "a piece's state")?);
+    }
+    Ok(writes)
+}
+
 /// Each head's `O / L`, which the last kernel leaves in the scores' slots, written at its rows of `out`.
 fn write_results(at: &Slots, out: &DramTensor, rows: &[usize]) -> Result<Vec<Entry>> {
     let dvt = out.cols / 32;
@@ -541,4 +591,48 @@ fn write_results(at: &Slots, out: &DramTensor, rows: &[usize]) -> Result<Vec<Ent
         writes.extend(write_tiles(out, [row, 0], [32, out.cols], from, what)?);
     }
     Ok(writes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every piece is folded once, in its chain's order, whatever the pieces and the units: each run into
+    /// its first piece, and the runs into the result; and a few pieces stay one merge.
+    #[test]
+    fn many_pieces_are_merged_in_runs_and_then_the_runs() {
+        let chain = |c: usize, n: usize| OnlineMerge {
+            pieces: (c * 40..c * 40 + n).collect(),
+            o: vec![c],
+            into: None,
+        };
+        for (n, units) in [(30, 120), (7, 120), (9, 120), (30, 16), (30, 4), (2, 120)] {
+            let merges: Vec<_> = (0..4).map(|c| chain(c, n)).collect();
+            let turns = merges_in_turn(merges.clone(), units);
+            let last = turns.last().unwrap();
+            assert_eq!(last.len(), 4, "a result a chain");
+            let mut folds = 0;
+            for turn in &turns {
+                assert!(turn.len() <= units.max(4), "{n} pieces on {units} units");
+                folds += turn.iter().map(|m| m.pieces.len() - 1).max().unwrap();
+            }
+            for (merge, chain) in last.iter().zip(&merges) {
+                let runs = |p: &usize| {
+                    let first = turns[..turns.len() - 1].iter().flatten();
+                    let mut of = first.filter(|m| m.into == Some(*p));
+                    of.next().map_or_else(|| vec![*p], |m| m.pieces.clone())
+                };
+                let all: Vec<usize> = merge.pieces.iter().flat_map(runs).collect();
+                assert_eq!(all, chain.pieces, "{n} pieces on {units} units");
+                assert_eq!((&merge.o, merge.into), (&chain.o, None));
+            }
+            let want = match (n, units) {
+                (30, 120) => 9,
+                (30, 16) => 10,
+                (9, 120) => 4,
+                _ => n - 1,
+            };
+            assert_eq!(folds, want, "{n} pieces on {units} units");
+        }
+    }
 }

@@ -25,8 +25,11 @@ use super::Qwen35;
 use crate::load::{load_safetensors_shards, Layout, LoadError, Loaded, ShardNames};
 use crate::nn::{linear, project_into, CenteredNorm, ToF32};
 
-/// The tokens guessed a round, as for Qwen4 ([`crate::qwen4::mtp::GUESSES`]).
-pub const GUESSES: usize = 2;
+/// The tokens guessed a round. A step of a 27B of this shape takes 90 ms on one card (32,768 positions) and a
+/// guess 7, so more of them pay than for Qwen4. Greedy, tokens a second for code and for prose: 11.1 without,
+/// 20.5 and 17.4 by two guesses, 27.1 and 19.8 by three, 31.1 and 20.8 by four. With five, a key/value head's
+/// query rows would be a second tile row.
+pub const GUESSES: usize = 4;
 
 /// The multi-token-prediction layer; the token table and the head are the model's.
 #[derive(Module, Debug)]

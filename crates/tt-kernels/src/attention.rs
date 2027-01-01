@@ -38,6 +38,7 @@ mod plan;
 mod probe;
 mod rows;
 
+pub(crate) use online::merges_in_turn;
 pub use online::{
     attention_online, attention_online_merge, online_fits, online_merges, online_partial_cols,
     OnlineChain, OnlineHeads, OnlineMerge, TrimFault,

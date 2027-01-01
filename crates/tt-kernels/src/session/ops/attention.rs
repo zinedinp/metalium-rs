@@ -193,6 +193,7 @@ impl<T: Transport> Session<T> {
                     merges.push(crate::attention::OnlineMerge {
                         pieces,
                         o: c.o.clone(),
+                        into: None,
                     });
                 }
                 (std::borrow::Cow::Owned(cut), merges)
@@ -223,12 +224,16 @@ impl<T: Transport> Session<T> {
                 )
             });
             let out = self.execute_on(work?, units, budget)?;
-            if let Some(p) = &partials {
+            let turns = crate::attention::merges_in_turn(merges, units);
+            for (p, merges) in partials
+                .iter()
+                .flat_map(|p| turns.iter().map(move |m| (p, m)))
+            {
                 let merge_units = merges.len().min(units).max(1);
                 let merged = crate::attention::attention_online_merge(
                     p,
                     &out,
-                    &merges,
+                    merges,
                     g,
                     of.k.elem,
                     heads,
