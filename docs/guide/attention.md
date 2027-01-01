@@ -128,6 +128,10 @@ makes the largest chunk smaller as the cache grows. Each length is a trace, so i
 `with_steps` and `with_prefixes` choose fewer. A decoder whose attention wants whole blocks says so in `length_block`,
 and the lengths are rounded up.
 
+A chunk's online attention over a shorter length reads the cache's first positions where they lie (`FixedWrite::whole`).
+The composition, which a decode step over fewer than 32,768 keys takes, first copies them out of a block-float cache as
+F32.
+
 ## Long contexts
 
 What bounds a context, in the order it is usually met:

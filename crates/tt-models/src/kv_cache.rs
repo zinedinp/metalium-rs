@@ -87,6 +87,18 @@ impl CacheLayout {
         }
     }
 
+    /// A cache of this layout as `[n, kv_heads, len, head_dim]`, a view. `None` for one laid by block.
+    fn by_head<B: Backend>(self, cache: Tensor<B, 4>) -> Option<Tensor<B, 4>> {
+        match self {
+            CacheLayout::HeadMajor { .. } => Some(cache),
+            CacheLayout::PositionMajor { kv_heads, head_dim } => {
+                let [n, _, len, _] = cache.dims();
+                Some(cache.reshape([n, len, kv_heads, head_dim]).swap_dims(1, 2))
+            }
+            CacheLayout::Blocks { .. } => None,
+        }
+    }
+
     /// [`CacheLayout::Blocks`] where `block` positions of a head are one tile, else
     /// [`Self::for_heads`]: for a cache long enough that its attention chooses blocks of `block`.
     pub fn for_chosen_blocks(kv_heads: usize, head_dim: usize, block: usize) -> Self {
@@ -601,12 +613,16 @@ impl<B: Backend> FixedWrite<B> {
         } else {
             cache
         };
-        match self.layout() {
-            CacheLayout::HeadMajor { .. } | CacheLayout::Blocks { .. } => cache,
-            CacheLayout::PositionMajor { kv_heads, head_dim } => {
-                cache.reshape([n, len, kv_heads, head_dim]).swap_dims(1, 2)
-            }
-        }
+        self.layout()
+            .by_head(cache)
+            .expect("the blocks are taken above")
+    }
+
+    /// `cache` whole, head-major as [`Self::attended`] gives it: a view for an op that reads its first
+    /// positions where they lie (`burn_tt::attention_online`). `None` for a cache laid by block,
+    /// which no op reads as rows.
+    pub fn whole(&self, cache: &Tensor<B, 4>) -> Option<Tensor<B, 4>> {
+        self.layout().by_head(cache.clone())
     }
 
     /// The positions each query must not attend to, of those it reads: an attention mask.

@@ -257,6 +257,27 @@ impl<B: Backend> GatedAttention<B> {
                 .reshape([n, t, heads * d]);
             self.project_out(context * sigmoid(gate))
         };
+        // From `online` rows ([`ONLINE_ROWS`], `usize::MAX` for never), a chunk's rows (whole tile rows a
+        // head) as one op on the card, its key blocks combined as they come
+        // (`burn_tt::attention_online`, the performance contract; the cache read as it lies). `None`
+        // (another backend, the reference contract, a shape it refuses, by name) composes.
+        let scale = (d as f64).powf(-0.5);
+        let in_one =
+            |q: &Tensor<B, 4>, [k, v]: [&Tensor<B, 4>; 2], mask: &Tensor<B, 4, Bool>, rows| {
+                let block = crate::attention_sinks::flash_block(mask.dims()[3]);
+                burn_tt::attention_online(q, k, v, mask, scale, block, rows)
+            };
+        let whole_rows = t >= online && t % 32 == 0;
+        // The cache whole, where the pass attends to its first positions only: cutting a block-float
+        // cache to them would copy them out as F32.
+        if let (Reads::Prefix(mask), true) = (&reads, whole_rows) {
+            let whole = [new_k, new_v].map(|cache| write.whole(cache));
+            if let [Some(k), Some(v)] = &whole {
+                if let Some(out) = in_one(&q, [k, v], mask, t) {
+                    return (out_of(out, gate), new);
+                }
+            }
+        }
         let one;
         let (keys, values, mask) = match &reads {
             Reads::Prefix(mask) => (
@@ -279,22 +300,13 @@ impl<B: Backend> GatedAttention<B> {
             }
             Reads::Chosen(chosen, ids) => {
                 let kv = [new_k.clone(), new_v.clone()];
-                let scale = (d as f64).powf(-0.5);
                 let out = burn_tt::attention_chosen(q, kv, ids, chosen.skips(), scale);
                 return (out_of(out, gate), new);
             }
         };
-        // From `online` rows ([`ONLINE_ROWS`], `usize::MAX` for never), a chunk's rows (whole tile rows a head) as one op on the card, its key blocks
-        // combined as they come (`burn_tt::attention_online`, the performance contract; the cache
-        // read as it lies). `None` (another backend, the reference contract, a shape it refuses, by
-        // name) composes.
-        let len = keys.dims()[2];
-        let fast = (t >= online && t % 32 == 0)
-            .then(|| {
-                let block = crate::attention_sinks::flash_block(len);
-                let scale = (d as f64).powf(-0.5);
-                burn_tt::attention_online(&q, &keys, &values, mask, scale, block, t)
-            })
+        let len = mask.dims()[3];
+        let fast = whole_rows
+            .then(|| in_one(&q, [&keys, &values], mask, t))
             .flatten();
         // One token's step (`online` a tile row or less): a key/value head's query heads, one row
         // each and one mask row for all, are the first rows of one tile row, so its keys are read
@@ -304,10 +316,7 @@ impl<B: Backend> GatedAttention<B> {
             step.then(|| {
                 let rest = Tensor::zeros([n, kv_heads, 32 - groups, d], (&q.device(), q.dtype()));
                 let rows = Tensor::cat(vec![q.clone(), rest], 2);
-                let block = crate::attention_sinks::flash_block(len);
-                let scale = (d as f64).powf(-0.5);
-                burn_tt::attention_online(&rows, &keys, &values, mask, scale, block, 32)
-                    .map(|out| out.narrow(2, 0, groups))
+                in_one(&rows, [&keys, &values], mask, 32).map(|out| out.narrow(2, 0, groups))
             })
             .flatten()
         });

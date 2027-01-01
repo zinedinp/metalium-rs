@@ -158,12 +158,13 @@ pub(crate) fn attention_online_rows(
         return refuse("not the fast matmul mode, an F32 query, or one device");
     }
     let [b, kv, m, d] = [qs[0], qs[1], qs[2], qs[3]];
-    let (l, dv) = (ks[2], vs[3]);
+    // The mask's columns are the keys read: a cache's rows past them lie unread.
+    let (l, dv) = (ms[3], vs[3]);
     if ks[..2] != [b, kv]
-        || vs[..3] != [b, kv, l]
+        || vs[..3] != ks[..3]
         || ks[3] != d
         || ms[..2] != [1, 1]
-        || ms[3] != l
+        || l > ks[2]
         || ![1, t].contains(&ms[2])
         || t == 0
         || t % 32 != 0

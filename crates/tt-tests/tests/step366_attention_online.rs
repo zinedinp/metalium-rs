@@ -61,6 +61,7 @@ fn weight_error(gap: f64, k: usize, r: usize) -> f64 {
     hi - w
 }
 
+#[derive(Clone)]
 struct Case {
     what: String,
     kv: usize,
@@ -306,6 +307,39 @@ fn a_chunks_rows_are_their_blocks_combined_within_the_bound() {
                 named.iter().any(|w| w.starts_with("online attention")),
                 "the refusal was not named: {named:?}"
             );
+        });
+    });
+}
+
+/// A cache longer than what is attended to: the mask's columns say how many of its rows are read. The
+/// op, and its composition, are bit for bit what they are over those rows alone, whatever lies past
+/// them (here NaN, which any read of them would spread).
+#[test]
+fn a_longer_cache_is_read_to_the_masks_end_only() {
+    with_device(config(), |d| {
+        burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
+            let c = case(&d, 2, 4, 64, 128, 64, 60, false, 5);
+            let folded = |k: &Tensor<TtBackend, 4>, v: &Tensor<TtBackend, 4>| {
+                let (k, v, mask) = (k.clone(), v.clone(), c.mask.clone());
+                burn_tt::attention_online_folded(c.q.clone(), k, v, mask, c.scale(), c.t)
+            };
+            let longer = |x: &Tensor<TtBackend, 4>| {
+                let past = Tensor::full([1, c.kv, 192, c.dim], f32::NAN, &d);
+                Tensor::cat(vec![x.clone(), past], 2)
+            };
+            let (k, v) = (longer(&c.k), longer(&c.v));
+            let same = |got: &[f32], want: &[f32], what: &str| {
+                let apart = got
+                    .iter()
+                    .zip(want)
+                    .position(|(g, w)| g.to_bits() != w.to_bits());
+                assert_eq!(apart, None, "{what}, {}", c.what);
+            };
+            same(&host(folded(&k, &v)), &host(folded(&c.k, &c.v)), "composed");
+            let (want, _) = online(&c, &c.mask);
+            let (got, jobs) = online(&Case { k, v, ..c.clone() }, &c.mask);
+            assert!(jobs > 0, "the op did not run");
+            same(&got, &want, "as one op");
         });
     });
 }

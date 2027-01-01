@@ -263,7 +263,9 @@ pub fn attention_partials<B: burn_backend::Backend>(
 /// `m = groups t` query rows folded, `t` whole tile rows), `k`/`v` `[b, kv, l, d]`/`[b, kv, l, dv]`
 /// (F32, or BF16 read as they lie), `mask` `[1, 1, 1, l]` (one row for every row) or `[1, 1, t, l]`
 /// (each head's row `r` its row `r`, a chunk's causal ends), blocks of `lb` keys:
-/// `softmax(q k^T scale, masked) v`, `[b, kv, m, dv]`, its blocks combined as they come (a running
+/// `softmax(q k^T scale, masked) v`, `[b, kv, m, dv]`. The keys and values may hold more rows than the
+/// mask has columns, a cache longer than what is attended to: only the first `l` are read, where
+/// they lie, with no copy of them. Its blocks are combined as they come (a running
 /// maximum and sum, `tt_kernels::attention::Softmax::Online`). The performance contract's: not
 /// bit for bit [`attention_online_folded`], within the bound its gate derives. `None` on another
 /// backend, with attention as one op turned off, or where the card's op does not take the shapes:
@@ -282,9 +284,16 @@ pub fn attention_online<B: burn_backend::Backend>(
         return None;
     }
     let [b, kv, m, _] = q.dims();
-    let [l, dv] = [k.dims()[2], v.dims()[3]];
-    let rows = mask.dims()[2];
-    if t == 0 || t % 32 != 0 || m % t != 0 || lb == 0 || l % lb != 0 || ![1, t].contains(&rows) {
+    let [_, _, rows, l] = mask.dims();
+    let dv = v.dims()[3];
+    if t == 0
+        || t % 32 != 0
+        || m % t != 0
+        || lb == 0
+        || l % lb != 0
+        || l > k.dims()[2]
+        || ![1, t].contains(&rows)
+    {
         fallback_named(format!(
             "online attention: {t} rows a head, blocks of {lb}, a mask of {rows} rows, queries {:?}, keys {:?}",
             q.dims(),
@@ -344,7 +353,12 @@ pub fn attention_online_folded<B: burn_backend::Backend>(
     t: usize,
 ) -> Tensor<B, 4> {
     let [b, kv, m, _] = q.dims();
-    let [l, dv] = [k.dims()[2], v.dims()[3]];
+    let [l, dv] = [mask.dims()[3], v.dims()[3]];
+    let first = |x: Tensor<B, 4>| match x.dims()[2] == l {
+        true => x,
+        false => x.narrow(2, 0, l),
+    };
+    let (k, v) = (first(k), first(v));
     let groups = m / t;
     let s = q
         .matmul(k.cast(DType::F32).swap_dims(2, 3))

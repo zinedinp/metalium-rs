@@ -138,6 +138,52 @@ fn through_fusion_a_block_float_cache_generates_traced_as_eager() {
     });
 }
 
+/// A chunk's own trace for the first positions of a longer block-float cache ([`Shapes::with_prefixes`]):
+/// the online attention reads them where they lie, in the blocks it reads them in over the whole cache,
+/// so the logits are the whole cache's, bit for bit.
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier: cargo xtask silicon --release --filter qwen35_block_float_kv"
+)]
+fn a_chunk_over_a_longer_caches_first_positions_is_the_one_over_all() {
+    use tt_models::generate::TracedGenerator;
+    const BLOCK: usize = tt_models::attention_sinks::FLASH_BLOCK;
+    assert_eq!(tt_models::attention_sinks::flash_block(2 * BLOCK), BLOCK);
+    let prompt = ladder_support::prompt(70, CONFIG.vocab);
+    let config = Config {
+        tiles: Some(burn_tt::TileChoice::All),
+        ..Config::default()
+    };
+    with_device(config, |d| {
+        let model = Qwen35::<burn_tt::Tt>::new(&CONFIG, &d).for_inference(
+            Numerics::Performance,
+            WeightOptions {
+                kv_block_float: Some(BfpFormat::Bfp8),
+                online_attention: true,
+                ..WeightOptions::default()
+            },
+        );
+        let logits = |prefixes: &[usize]| {
+            let shapes = Shapes::new(2 * BLOCK, &[32])
+                .with_prefixes(prefixes)
+                .one_decode();
+            let g = TracedGenerator::<_, burn_tt::Tt>::new(&model, &shapes, &d).unwrap();
+            let chunks = (g.footprint().unwrap().iter())
+                .flat_map(|set| set.traces.iter().map(|(key, _)| key.clone()))
+                .filter(|key| key.contains("Chunk"))
+                .count();
+            assert_eq!(chunks, prefixes.len() + 1, "a trace a length");
+            g.generate(&prompt, 4).unwrap()
+        };
+        let (whole, first) = (logits(&[]), logits(&[BLOCK]));
+        assert_eq!(first.tokens, whole.tokens);
+        for (a, b) in first.logits.iter().zip(&whole.logits) {
+            assert_eq!(ladder_support::bits(a), ladder_support::bits(b));
+        }
+    });
+}
+
 /// Draws every weight now: a clone of a parameter not yet read draws its own.
 struct Drawn;
 
