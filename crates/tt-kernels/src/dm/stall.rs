@@ -17,6 +17,14 @@ use super::DataMover;
 /// deadline (a second), long against a list's run.
 pub const PEER_WATCH: Duration = Duration::from_millis(20);
 
+/// How long a wait for a queue looks at it without a pause: what is timed to the microsecond (a measured
+/// product's trace) is over by then.
+const SPIN: Duration = Duration::from_millis(10);
+
+/// What a longer wait sleeps between two looks: about a thousandth of a decode step, and the host's core
+/// is free for the rest of it.
+const PAUSE: Duration = Duration::from_micros(100);
+
 /// [`DataMover::drain_watching`]'s question: has another unit's queue stopped on a refusal?
 pub type PeerQuestion<'a, T> = dyn FnMut(&mut Device<T>) -> bool + 'a;
 
@@ -52,7 +60,8 @@ impl<N: NocId> DataMover<N> {
         if (first.wrapping_sub(number) as i32) >= 0 {
             return Ok(());
         }
-        let (mut last, mut since, mut ticks) = (first, Instant::now(), 0u64);
+        let began = Instant::now();
+        let (mut last, mut since, mut ticks) = (first, began, 0u64);
         let (mut watched, mut watched_ticks) = (Instant::now(), 0u64);
         let mut trace_progress = d.read32(w, self.tile, self.mover.at(dm::TRACE_PROGRESS))?;
         loop {
@@ -107,6 +116,9 @@ impl<N: NocId> DataMover<N> {
             }
             d.tick(CYCLES_PER_POLL);
             ticks += u64::from(CYCLES_PER_POLL);
+            if !simulated && began.elapsed() > SPIN {
+                std::thread::sleep(PAUSE);
+            }
         }
     }
 

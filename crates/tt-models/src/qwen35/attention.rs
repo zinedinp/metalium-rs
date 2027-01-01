@@ -300,17 +300,33 @@ impl<B: Backend> GatedAttention<B> {
         let fast = whole_rows
             .then(|| in_one(&q, [&keys, &values], mask, t))
             .flatten();
-        // One token's step (`online` a tile row or less): a key/value head's query heads, one row
-        // each and one mask row for all, are the first rows of one tile row, so its keys are read
-        // once for all of them and shared over the units.
+        // A step of one token or a few (`online` a tile row or less): a key/value head's query heads, a
+        // row a token each, are the first rows of one tile row, so its keys are read once for all of them
+        // and shared over the units.
         let fast = fast.or_else(|| {
-            let step = t == 1 && online <= 32 && groups <= 32 && len >= ONLINE_STEP_KEYS;
-            step.then(|| {
-                let rest = Tensor::zeros([n, kv_heads, 32 - groups, d], (&q.device(), q.dtype()));
-                let rows = Tensor::cat(vec![q.clone(), rest], 2);
-                in_one(&rows, [&keys, &values], mask, 32).map(|out| out.narrow(2, 0, groups))
-            })
-            .flatten()
+            let rows = groups * t;
+            if online > 32 || rows > 32 || len < ONLINE_STEP_KEYS {
+                return None;
+            }
+            // The rows left of the tile row.
+            let filled = |rows: usize| (rows < 32).then_some(32 - rows);
+            let q_rows = match filled(rows) {
+                Some(rest) => {
+                    let rest = Tensor::zeros([n, kv_heads, rest, d], (&q.device(), q.dtype()));
+                    Tensor::cat(vec![q.clone(), rest], 2)
+                }
+                None => q.clone(),
+            };
+            // One token's mask row is every row's; of several, each head's rows are the tokens'.
+            let mask = match (t, filled(rows)) {
+                (1, _) => mask.clone(),
+                (_, None) => mask.clone().repeat_dim(2, groups),
+                (_, Some(rest)) => {
+                    let first = mask.clone().narrow(2, 0, 1).repeat_dim(2, rest);
+                    Tensor::cat(vec![mask.clone().repeat_dim(2, groups), first], 2)
+                }
+            };
+            in_one(&q_rows, [&keys, &values], &mask, 32).map(|out| out.narrow(2, 0, rows))
         });
         let out = fast.unwrap_or_else(|| {
             // The mask over every folded row: a query head's `t` rows each, the same for each head.
@@ -342,8 +358,8 @@ pub(crate) enum Reads<'a, B: Backend> {
 /// 1,024 rows, 256 chains: 16.66 ms against composed 19.72, `1797882482`); a shorter chunk composes.
 pub(crate) const ONLINE_ROWS: usize = 512;
 
-/// The fewest keys a decode step attends to as the online attention, where a model runs it for
-/// every chunk (`WeightOptions::online_attention`). A 27B's step, composed against online: 80.8 and
+/// The fewest keys a decode step or a round of guesses attends to as the online attention, where a model
+/// runs it for every chunk (`WeightOptions::online_attention`). A 27B's step, composed against online: 80.8 and
 /// 87.2 ms at 8,192 keys, 91.9 and 92.2 at 32,768, 108 and 98.5 at 65,536, 215 and 112 at 131,072.
 /// From 32,768 its traces are the smaller ones too.
 pub(crate) const ONLINE_STEP_KEYS: usize = 32_768;
