@@ -29,6 +29,8 @@ pub struct HybridCache<B: Backend> {
     pub(super) rope: Rope<B>,
     /// `0..max_len`: a chunk's rows, compared with its last.
     positions: Tensor<B, 1, Int>,
+    /// [`GatedDeltaNet::qk_scale`]: a round's.
+    qk_scale: Tensor<B, 1>,
     pub(super) max_len: usize,
     /// With a guesser ([`Qwen35::set_guesser`](super::Qwen35::set_guesser)).
     pub(super) guessing: Option<Guessing<B>>,
@@ -138,6 +140,7 @@ impl<B: Backend> HybridCache<B> {
             recurrent,
             rope: cfg.rope(0, max_len, table, device),
             positions: Tensor::arange(0..max_len as i64, device),
+            qk_scale: GatedDeltaNet::<B>::qk_scale(cfg, device),
             max_len,
             guessing: None,
         }
@@ -292,6 +295,7 @@ impl<B: Backend> HybridCache<B> {
                 .expand([32, 32])
                 .greater(last.clone().reshape([1, 1]).expand([32, 32])),
             last,
+            qk_scale: self.qk_scale.clone(),
         })
     }
 

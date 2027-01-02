@@ -227,6 +227,8 @@ pub(crate) struct Refused<B: Backend> {
     pub(super) conv_rows: crate::short_conv::Carry<B>,
     /// `[32, 32]`: set in the rows past the last kept.
     pub(super) tile: Tensor<B, 2, Bool>,
+    /// [`GatedDeltaNet::qk_scale`], every DeltaNet's.
+    pub(super) qk_scale: Tensor<B, 1>,
 }
 
 impl<B: Backend> Refused<B> {

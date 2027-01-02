@@ -51,9 +51,6 @@ pub struct GatedDeltaNet<B: Backend> {
     /// (`burn_tt::rms_norm_grouped`), where a norm over `k_dim` lays the heads out as rows.
     q_scale_heads: Option<Param<Tensor<B, 1>>>,
     k_scale_heads: Option<Param<Tensor<B, 1>>>,
-    /// Both side by side, `[2 key_dim]`: a round's queries and keys normed as one op, as they lie in the
-    /// projection's rows.
-    qk_scale_heads: Option<Param<Tensor<B, 1>>>,
     norm: GatedNorm<B>,
     out_proj: Linear<B>,
     /// The dtype its products read their activations in, rounded once where they are made;
@@ -89,7 +86,6 @@ impl<B: Backend> GatedDeltaNet<B> {
             k_scale: None,
             q_scale_heads: None,
             k_scale_heads: None,
-            qk_scale_heads: None,
             // As PyTorch initialises them: `Conv1d`'s uniform bound for `conv_kernel` inputs a
             // channel, and `A` uniform in `[0.01, 16]` (here its logarithm).
             conv1d: Param::from_tensor(Tensor::random(
@@ -202,7 +198,6 @@ impl<B: Backend> GatedDeltaNet<B> {
     pub fn heads_as_rows(mut self) -> Self {
         self.q_scale_heads = None;
         self.k_scale_heads = None;
-        self.qk_scale_heads = None;
         self.norm.weight_heads = None;
         self
     }
@@ -244,6 +239,19 @@ impl<B: Backend> GatedDeltaNet<B> {
         self.in_proj = Some(linear(cfg.hidden, width, device));
     }
 
+    /// The scales that make an RMS norm over `k_dim` the L2 norm of the queries and of the keys.
+    fn norm_scales(cfg: &Qwen35Config) -> [f64; 2] {
+        let kd = cfg.linear_k_dim as f64;
+        [1.0 / kd, kd.powf(-0.5)]
+    }
+
+    /// [`Self::norm_scales`] over the queries' columns and then the keys', `[2 key_dim]`: a round norms both as
+    /// one op, as they lie in the projection's rows.
+    pub(super) fn qk_scale(cfg: &Qwen35Config, device: &B::Device) -> Tensor<B, 1> {
+        let side = |v| Tensor::full([cfg.key_dim()], v, (device, DType::F32));
+        Tensor::cat(Self::norm_scales(cfg).map(side).into(), 0)
+    }
+
     /// The constants a step would otherwise make again ([`Qwen35::prepared`]).
     pub(crate) fn prepare(&mut self, cfg: &Qwen35Config) {
         if let (Some(qkv), Some(z), Some(b), Some(a)) = (
@@ -264,7 +272,7 @@ impl<B: Backend> GatedDeltaNet<B> {
         let kd = cfg.linear_k_dim;
         let device = self.a_log.val().device();
         let row = |n: usize, v: f64| Param::from_tensor(Tensor::full([n], v, &device));
-        let (q, k) = (1.0 / kd as f64, (kd as f64).powf(-0.5));
+        let [q, k] = Self::norm_scales(cfg);
         if self.q_scale.is_none() {
             self.q_scale = Some(row(kd, q));
             self.k_scale = Some(row(kd, k));
@@ -273,10 +281,6 @@ impl<B: Backend> GatedDeltaNet<B> {
             let key_dim = cfg.key_dim();
             self.q_scale_heads = Some(row(key_dim, q));
             self.k_scale_heads = Some(row(key_dim, k));
-        }
-        if self.qk_scale_heads.is_none() {
-            let sides = [q, k].map(|v| row(cfg.key_dim(), v).val());
-            self.qk_scale_heads = Some(Param::from_tensor(Tensor::cat(sides.into(), 0)));
         }
         if self.norm.weight_heads.is_none() {
             let (vh, vd) = (cfg.linear_v_heads, cfg.linear_v_dim);
@@ -539,10 +543,11 @@ impl<B: Backend> GatedDeltaNet<B> {
         // would hold up every op queued after them.
         let q_scale = (kd as f64).powf(-0.5);
         // A round's rule reads them among the columns of one tensor, any other a tensor each.
-        let both = match (rows, &self.qk_scale_heads) {
-            (Rows::Round(..), Some(w)) => {
+        let both = match rows {
+            Rows::Round(_, refused) if self.q_scale_heads.is_some() => {
                 let x = mixed.clone().slice([0..n, 0..t, 0..2 * key_dim]);
-                burn_tt::rms_norm_grouped(&x.cast(DType::F32), &w.val(), kd, 1e-6 / kd as f64)
+                let (x, scale) = (x.cast(DType::F32), &refused.qk_scale);
+                burn_tt::rms_norm_grouped(&x, scale, kd, 1e-6 / kd as f64)
             }
             _ => None,
         };
