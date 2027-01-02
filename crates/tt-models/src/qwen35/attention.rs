@@ -12,6 +12,7 @@ use super::config::Qwen35Config;
 use super::layer::FixedAt;
 use super::projection::concat;
 use crate::chosen_keys::{ChosenKeys, BY_ROW};
+use crate::kv_cache::FixedWrite;
 use crate::nn::{
     linear, project_into, read_to, repeat_kv, split_columns, write_at, CenteredNorm, KeyValues,
 };
@@ -257,35 +258,41 @@ impl<B: Backend> GatedAttention<B> {
         let in_one =
             |q: &Tensor<B, 4>, [k, v]: [&Tensor<B, 4>; 2], mask: &Tensor<B, 4, Bool>, rows| {
                 let block = crate::attention_sinks::flash_block(mask.dims()[3]);
+                // VERSUCH T12
+                let block = match std::env::var("T12_LB") {
+                    Ok(lb) if rows > 32 => lb.parse().unwrap(),
+                    _ => block,
+                };
                 burn_tt::attention_online(q, k, v, mask, scale, block, rows)
             };
         let whole_rows = t >= online && t % 32 == 0;
         // The cache whole, where the pass attends to its first positions only: cutting a block-float
         // cache to them would copy them out as F32.
-        if let (Reads::Prefix(mask), true) = (&reads, whole_rows) {
+        let first = match &reads {
+            Reads::Earlier => Some(Mask::Earlier(write)),
+            Reads::Prefix(mask) => Some(Mask::Of(mask.clone())),
+            Reads::Chosen(..) => None,
+        };
+        if let (Some(mask), true) = (&first, whole_rows) {
             let whole = [new_k, new_v].map(|cache| write.whole(cache));
             if let [Some(k), Some(v)] = &whole {
-                if let Some(out) = in_one(&q, [k, v], mask, t) {
+                if let Some(out) = in_one(&q, [k, v], &mask.by_token(), t) {
                     return (out_of(out, gate), new);
                 }
             }
         }
-        let one;
         let (keys, values, mask) = match &reads {
-            Reads::Prefix(mask) => (
+            Reads::Earlier | Reads::Prefix(_) => (
                 write.attended(new_k.clone()),
                 write.attended(new_v.clone()),
-                mask,
+                first.expect("a prefix's mask"),
             ),
             // The written cache's rows: a query's own block holds its own keys.
-            Reads::Chosen(chosen, ids) if t == 1 => {
-                one = chosen.skip();
-                (
-                    chosen.gather(write.layout(), new_k.clone(), ids),
-                    chosen.gather(write.layout(), new_v.clone(), ids),
-                    &one,
-                )
-            }
+            Reads::Chosen(chosen, ids) if t == 1 => (
+                chosen.gather(write.layout(), new_k.clone(), ids),
+                chosen.gather(write.layout(), new_v.clone(), ids),
+                Mask::Of(chosen.skip()),
+            ),
             Reads::Chosen(chosen, ids) if t <= BY_ROW => {
                 let out = chosen.attend_by_row(write.layout(), q, [new_k, new_v], ids);
                 return (out_of(out, gate), new);
@@ -296,9 +303,9 @@ impl<B: Backend> GatedAttention<B> {
                 return (out_of(out, gate), new);
             }
         };
-        let len = mask.dims()[3];
+        let len = mask.keys();
         let fast = whole_rows
-            .then(|| in_one(&q, [&keys, &values], mask, t))
+            .then(|| in_one(&q, [&keys, &values], &mask.by_token(), t))
             .flatten();
         // A step of one token or a few (`online` a tile row or less): a key/value head's query heads, a
         // row a token each, are the first rows of one tile row, so its keys are read once for all of them
@@ -319,20 +326,20 @@ impl<B: Backend> GatedAttention<B> {
             };
             // One token's mask row is every row's; of several, each head's rows are the tokens'.
             let mask = match (t, filled(rows)) {
-                (1, _) => mask.clone(),
-                (_, None) => mask.clone().repeat_dim(2, groups),
-                (_, Some(rest)) => {
-                    let first = mask.clone().narrow(2, 0, 1).repeat_dim(2, rest);
-                    Tensor::cat(vec![mask.clone().repeat_dim(2, groups), first], 2)
-                }
+                (1, _) => mask.by_token(),
+                (t, rest) => mask.by_head([groups, t], rest.unwrap_or(0)),
             };
             in_one(&q_rows, [&keys, &values], &mask, 32).map(|out| out.narrow(2, 0, rows))
         });
         let out = fast.unwrap_or_else(|| {
             // The mask over every folded row: a query head's `t` rows each, the same for each head.
-            let mask = match mask.dims()[2] {
-                rows if rows == t && groups > 1 && t > 1 => mask.clone().repeat_dim(2, groups),
-                _ => mask.clone(),
+            let mask = match mask.rows() {
+                // A chunk's is too large to keep for the layers after.
+                rows if rows == t && groups > 1 && t > 32 => {
+                    Mask::Of(mask.by_token()).by_head([groups, t], 0)
+                }
+                rows if rows == t && groups > 1 && t > 1 => mask.by_head([groups, t], 0),
+                _ => mask.by_token(),
             };
             crate::chosen_keys::composed(q, keys, values, mask)
         });
@@ -342,6 +349,8 @@ impl<B: Backend> GatedAttention<B> {
 
 /// What of a layer's written cache a fixed-shape pass's queries attend to.
 pub(crate) enum Reads<'a, B: Backend> {
+    /// The positions the write reads, each query's up to its own.
+    Earlier,
     /// The positions the write reads but those the mask (`[1, 1, groups t, len]`, or
     /// `[1, 1, 1, len]` for one token) sets.
     Prefix(Tensor<B, 4, Bool>),
@@ -349,6 +358,71 @@ pub(crate) enum Reads<'a, B: Backend> {
     /// gathered, a chunk's each read by the attention itself (`burn_tt::attention_chosen`, a cache
     /// laid by block).
     Chosen(&'a ChosenKeys<B>, Tensor<B, 2, Int>),
+}
+
+/// A pass's mask: its write's, or a layer's own.
+enum Mask<'a, B: Backend> {
+    /// The write's: folded as asked once, and the same for every layer.
+    Earlier(&'a FixedWrite<B>),
+    /// As [`Reads::Prefix`]'s.
+    Of(Tensor<B, 4, Bool>),
+}
+
+impl<B: Backend> Mask<'_, B> {
+    fn rows(&self) -> usize {
+        match self {
+            Mask::Earlier(write) => write.later_than().queries(),
+            Mask::Of(mask) => mask.dims()[2],
+        }
+    }
+
+    fn keys(&self) -> usize {
+        match self {
+            Mask::Earlier(write) => write.len(),
+            Mask::Of(mask) => mask.dims()[3],
+        }
+    }
+
+    /// A row a token.
+    fn by_token(&self) -> Tensor<B, 4, Bool> {
+        match self {
+            Mask::Earlier(write) => write.later(),
+            Mask::Of(mask) => mask.clone(),
+        }
+    }
+
+    /// The `tokens` rows once for each of `heads`, then `rest` rows more as the first.
+    fn by_head(&self, [heads, tokens]: [usize; 2], rest: usize) -> Tensor<B, 4, Bool> {
+        match self {
+            Mask::Earlier(write) => write.later_than().by(&token_by_row([heads, tokens], rest)),
+            Mask::Of(mask) => {
+                let all = mask.clone().repeat_dim(2, heads);
+                match rest {
+                    0 => all,
+                    _ => {
+                        let first = mask.clone().narrow(2, 0, 1).repeat_dim(2, rest);
+                        Tensor::cat(vec![all, first], 2)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The token each row is of where `tokens` rows a head lie one after another for each of `heads`, then `rest` rows
+/// more as the first.
+fn token_by_row([heads, tokens]: [usize; 2], rest: usize) -> Vec<usize> {
+    let rows = (0..heads * tokens).map(|row| row % tokens);
+    rows.chain(std::iter::repeat_n(0, rest)).collect()
+}
+
+/// [`token_by_row`] of a round of `tokens` over `len` positions, where it is attended as one tile row a
+/// key/value head ([`GatedAttention::forward_fixed`]).
+pub(super) fn round_rows(cfg: &Qwen35Config, tokens: usize, len: usize) -> Option<Vec<usize>> {
+    let heads = cfg.heads / cfg.kv_heads;
+    let rows = heads * tokens;
+    (tokens > 1 && rows <= 32 && len >= ONLINE_STEP_KEYS)
+        .then(|| token_by_row([heads, tokens], 32 - rows))
 }
 
 /// The fewest chunk rows a head [`GatedAttention::forward_fixed`] runs as the online attention

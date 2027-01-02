@@ -11,7 +11,8 @@
 //! - The two-stage form (`delta_blocks::delta_blocks_split`) gives the one-stage op's bits, outputs
 //!   and state, eager and replayed; with its wide stage's decay masks skipped it does not.
 //! - Rows short of a block (a decode step's one) give the bits of the same rows closed by zeros, whatever
-//!   the operands' tiles hold past them; a false claim that they hold zeros does not.
+//!   the operands' tiles hold past them, NaNs included.
+//! - A round (`Session::delta_blocks_round_with`) gives the bits of the two calls it stands for.
 //! - Negative control: `probe_delta_wy_raw(true)` changes outputs meaningfully; invalid shapes
 //!   and L1 overflows refuse cleanly.
 //! - Silicon Qwen4 shape (`T=1024, kh=16, vh=32, kd=128, vd=128`, 120 units).
@@ -405,36 +406,44 @@ fn two_stages_without_the_decay_masks_are_caught() {
     check_split([64, 2, 4, 64, 64], 64, 5, true, "skip_decay");
 }
 
+/// What a tile may hold past a tensor's rows: numbers, infinities and NaNs.
+fn stale(rows: &mut [f32]) {
+    for (i, x) in rows.iter_mut().enumerate() {
+        match i % 5 {
+            0 => *x = f32::NAN,
+            1 => *x = f32::INFINITY,
+            _ => {}
+        }
+    }
+}
+
+fn bits(v: Vec<f32>) -> Vec<u32> {
+    v.into_iter().map(f32::to_bits).collect()
+}
+
 /// The first `t` rows of `dims`' blocks by the op given `t` rows, against the op given whole blocks
 /// whose rest is zeros: the bits of the `t` outputs and of the state. The short operands' tiles hold
-/// other numbers past row `t`; with `lie` they claim zeros there.
-fn check_short(dims: [usize; 5], units: usize, lie: bool) {
+/// [`stale`] rows past row `t`. The control: one of those rows taken for a token.
+fn check_short(dims: [usize; 5], units: usize) {
     let [t, kh, vh, kd, vd] = dims;
     let whole = t.next_multiple_of(32);
     let data = raw_data([whole, kh, vh, kd, vd], whole, 31);
     let cols = [vd, kh * kd, kh * kd, vh * vd, vh, vh];
     with_session(units, |sess| {
-        let mut run = |short: bool| {
+        // The operands' first `live` rows tokens, `rows` given.
+        let mut run = |rows: usize, live: usize| {
             let tensors: Vec<_> = (0..6)
                 .map(|i| {
                     let (mut v, c) = (data[i].clone(), cols[i]);
                     if i == 0 {
                         return sess.upload(&v, vh * kd, c).unwrap();
                     }
-                    if !short {
-                        v[t * c..].fill(0.0);
+                    match rows == whole {
+                        true => v[live * c..].fill(0.0),
+                        false => stale(&mut v[live * c..]),
                     }
                     let x = sess.upload(&v, whole, c).unwrap();
-                    match short {
-                        true => {
-                            let x = x.into_tiles(t, c).unwrap();
-                            if lie {
-                                x.set_pad(tt_kernels::tensor::Pad::Zero);
-                            }
-                            x
-                        }
-                        false => x,
-                    }
+                    x.into_tiles(rows, c).unwrap()
                 })
                 .collect();
             let (out, state) = sess
@@ -446,21 +455,20 @@ fn check_short(dims: [usize; 5], units: usize, lie: bool) {
                     1 << 40,
                 )
                 .unwrap();
-            assert_eq!(
-                [out.rows, out.cols],
-                [if short { t } else { whole }, vh * vd]
-            );
-            let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+            assert_eq!([out.rows, out.cols], [rows, vh * vd]);
             let mut o = bits(sess.download(&out).unwrap());
             o.truncate(t * vh * vd);
             (o, bits(sess.download(&state.unwrap()).unwrap()))
         };
-        let (short, closed) = (run(true), run(false));
+        let short = run(t, t);
         assert!(short.0.iter().any(|&b| b != 0));
-        assert_eq!(
-            short == closed,
-            !lie,
-            "{dims:?}: rows short of a block, their claim false {lie}"
+        assert!(
+            short == run(whole, t),
+            "{dims:?}: rows short of a block are rows closed by zeros"
+        );
+        assert!(
+            short != run(whole, t + 1),
+            "{dims:?}: a row more is another state"
         );
     });
 }
@@ -468,13 +476,135 @@ fn check_short(dims: [usize; 5], units: usize, lie: bool) {
 #[test]
 fn rows_short_of_a_block_are_rows_closed_by_zeros() {
     for t in [1, 3, 31, 33] {
-        check_short([t, 2, 4, 64, 64], 8, false);
+        check_short([t, 2, 4, 64, 64], 8);
     }
 }
 
+/// `held` tokens before, of which `kept` are kept, and `t` next ones, as one op against the two calls it
+/// stands for, bit for bit: outputs and state, the state in a tensor of its own, then over the old one in a
+/// replayed trace. The held tokens lie in one tensor, `g` and `beta` across its tiles; the next ones' `V` in
+/// a wider one. Every tile holds [`stale`] rows past its tokens. The control: another count kept.
+fn check_round([held, kept, t]: [usize; 3], dims @ [kh, vh, kd, vd]: [usize; 4], units: usize) {
+    use tt_kernels::delta_blocks::{Columns, Held, Round};
+    use tt_kernels::tensor::Elem;
+    let [kw, vw] = [kh * kd, vh * vd];
+    let how = || (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into();
+    let of = |rows, seed| raw_data([rows, kh, vh, kd, vd], rows, seed);
+    let (first, next) = (of(held, 71), of(t, 72));
+    // `x`'s rows as they lie in a tile row, its columns from `at` of `wide`.
+    let laid = |parts: &[(&Vec<f32>, usize)], rows: usize, wide: usize| {
+        let mut out = vec![0.5f32; 32 * wide];
+        for &(x, at) in parts {
+            let cols = x.len() / rows;
+            for r in 0..rows {
+                out[r * wide + at..][..cols].copy_from_slice(&x[r * cols..][..cols]);
+            }
+        }
+        stale(&mut out[rows * wide..]);
+        out
+    };
+    let columns = [32, 32 + kw, 32 + kw + vw, 32 + kw + vw + vh];
+    let wide = columns[3] + vh;
+    let label = format!("{held} held, {kept} kept, {t} next, {dims:?}");
+    with_session(units, |s| {
+        let mut up = |x: &[f32], rows: usize, cols: usize| {
+            s.upload(x, 32, cols)
+                .unwrap()
+                .into_tiles(rows, cols)
+                .unwrap()
+        };
+        let [_, _, k, v, g, beta] = &first;
+        let parts = [
+            (k, columns[0]),
+            (v, columns[1]),
+            (g, columns[2]),
+            (beta, columns[3]),
+        ];
+        let before = up(&laid(&parts, held, wide), held, wide);
+        let [_, q, k, v, g, beta] = &next;
+        let tokens = [(q, kw), (k, kw), (g, vh), (beta, vh)]
+            .map(|(x, cols)| up(&laid(&[(x, 0)], t, cols), t, cols));
+        let v_wide = up(&laid(&[(v, 64)], t, 64 + vw), t, 64 + vw);
+        let v_alone = up(&laid(&[(v, 0)], t, vw), t, vw);
+        let [q, k, g, beta] = &tokens;
+        let refused = |s: &mut Session<_>, kept: usize| {
+            let rows = Vec::from_iter((0..1024).map(|i| u32::from(i / 32 >= kept)));
+            s.upload_bits(&rows, 32, 32, Elem::Bool).unwrap()
+        };
+        let state = s.upload(&first[0], vh * kd, vd).unwrap();
+        // The two calls.
+        let settled = {
+            let masked = |x: &Vec<f32>| {
+                let (mut x, cols) = (x.clone(), x.len() / held);
+                x[kept * cols..].fill(0.0);
+                x
+            };
+            let up = |s: &mut Session<_>, x: &[f32]| s.upload(x, held, x.len() / held).unwrap();
+            let [_, q, k, v, g, beta] = &first;
+            let of = [q, k, v].map(|x| up(s, x));
+            let gates = [g, beta].map(|x| up(s, &masked(x)));
+            let all = [&state, &of[0], &of[1], &of[2], &gates[0], &gates[1]];
+            let (_, next) = s
+                .delta_blocks_raw_with(all, None, dims, how(), 1 << 40)
+                .unwrap();
+            next.unwrap()
+        };
+        let all = [&settled, q, k, &v_alone, g, beta];
+        let (out, _) = s
+            .delta_blocks_raw_with(all, None, dims, how(), 1 << 40)
+            .unwrap();
+        let want = [&out, &settled].map(|x| bits(s.download(x).unwrap()));
+
+        let tiles = [refused(s, kept), refused(s, (kept + 1) % (held + 1))];
+        let round = |refused| Round {
+            s: &state,
+            held: Held {
+                rows: &before,
+                live: held,
+                columns,
+                refused,
+            },
+            next: [
+                Columns(q, 0),
+                Columns(k, 0),
+                Columns(&v_wide, 64),
+                Columns(g, 0),
+                Columns(beta, 0),
+            ],
+            s_out: None,
+            dims,
+            how: how(),
+        };
+        let mut run = |refused| {
+            let (out, state) = s.delta_blocks_round_with(&round(refused), 1 << 40).unwrap();
+            [&out, &state.unwrap()].map(|x| bits(s.download(x).unwrap()))
+        };
+        assert!(run(&tiles[0]) == want, "{label}: eager");
+        assert!(run(&tiles[1]) != want, "{label}: another count kept");
+
+        s.begin_trace().unwrap();
+        let in_place = Round {
+            s_out: Some(&state),
+            ..round(&tiles[0])
+        };
+        let (out, fresh) = s.delta_blocks_round_with(&in_place, 1 << 40).unwrap();
+        assert!(fresh.is_none());
+        let trace = s.end_trace().unwrap();
+        let old = s.upload(&first[0], vh * kd, vd).unwrap();
+        s.copy_into(&old, &state).unwrap();
+        s.replay(trace).unwrap();
+        s.sync().unwrap();
+        let got = [&out, &state].map(|x| bits(s.download(x).unwrap()));
+        assert!(got == want, "{label}: replayed");
+        s.release_trace(trace).unwrap();
+    });
+}
+
 #[test]
-fn a_false_claim_of_zeros_past_the_rows_is_caught() {
-    check_short([3, 2, 4, 64, 64], 8, true);
+fn a_round_is_the_two_calls_it_stands_for() {
+    check_round([5, 2, 5], [2, 4, 64, 64], 8);
+    check_round([5, 0, 1], [1, 6, 32, 64], 3);
+    check_round([3, 3, 32], [2, 4, 64, 64], 4);
 }
 
 #[test]

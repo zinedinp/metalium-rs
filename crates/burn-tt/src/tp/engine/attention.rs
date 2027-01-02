@@ -3,8 +3,8 @@
 use crate::error::TtError;
 use crate::server::engine::AttentionOps;
 use crate::server::{
-    AttentionOperands, BoundedAttention, BoundedSegment, BufferId, DeltaJobs, OnlineAttention,
-    PartialsAttention, PartialsOperands, RowsAttention, Update,
+    AttentionOperands, BoundedAttention, BoundedSegment, BufferId, DeltaJobs, DeltaRound,
+    OnlineAttention, PartialsAttention, PartialsOperands, RowsAttention, Update,
 };
 use crate::tp::{Placed, TpEngine};
 use tt_device::Transport;
@@ -38,6 +38,19 @@ where
         let (how, budget) = ((self.route, self.fidelity).into(), self.budget);
         let made = self.each("delta_blocks_raw", |bf, s, m| {
             bf.delta_blocks_raw(s, m.each(operands)?, update, dims, how, budget)
+        })?;
+        self.rule_made(made)
+    }
+    fn delta_blocks_round(
+        &mut self,
+        operands: [BufferId; 8],
+        update: Update,
+        round: DeltaRound,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        self.state_written(operands[0], update, "a delta rule's round")?;
+        let (how, budget) = ((self.route, self.fidelity).into(), self.budget);
+        let made = self.each("delta_blocks_round", |bf, s, m| {
+            bf.delta_blocks_round(s, m.each(operands)?, update, round, how, budget)
         })?;
         self.rule_made(made)
     }

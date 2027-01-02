@@ -8,7 +8,6 @@ use super::Qwen4;
 use crate::generate::FixedShapeCache;
 use crate::pipeline::Enter;
 use crate::qwen35::At;
-use crate::short_conv::After;
 use burn_tt::profile::section;
 
 impl<B: Backend> Qwen4<B> {
@@ -54,7 +53,7 @@ impl<B: Backend> Qwen4<B> {
         pass.state.extend(match (at, next) {
             (At::Chunk { start, .. }, Some(next)) => {
                 let x = Enter::Streams(mtp.fused(streams, next));
-                let at = At::Held { start };
+                let at = At::Held { start, kept: None };
                 (mtp.layer().layers_pass(x, None, at, len, &g.cache, true)).state
             }
             _ => g.cache.state(),
@@ -86,7 +85,10 @@ impl<B: Backend> Qwen4<B> {
         let mut at = start.clone();
         let mut guesses = Vec::new();
         for i in 1..self.held_rows {
-            let held = At::Held { start: at };
+            let held = At::Held {
+                start: at,
+                kept: None,
+            };
             let pass =
                 (mtp.layer()).layers_pass(Enter::Streams(x), None, held, len, &g.cache, false);
             g.cache.set_state(pass.state);
@@ -138,12 +140,7 @@ impl<B: Backend> Qwen4<B> {
             state[at[0]] = conv.unsqueeze_dim::<4>(1);
             state[at[1]] = s;
         }
-        if let Some(ple) = &cache.ple {
-            let held = cache.held.last().expect("the n-gram layer's inputs");
-            let mut conv = flat(ple);
-            let past = conv.dims()[1];
-            let rows = crate::short_conv::carry(cache.hybrid.positions(), &last, past);
-            After::Ending(rows).advance(&mut conv, flat(held));
+        if let Some(conv) = cache.settled_ngram(&last) {
             state[*running.last().expect("the n-gram state")] = conv.unsqueeze_dim::<4>(1);
         }
         state
@@ -161,6 +158,7 @@ impl<B: Backend> Qwen4<B> {
         len: usize,
         cache: &Qwen4Cache<B>,
     ) -> Passed<B> {
-        self.fixed(enter, rows, At::Held { start }, None, len, cache)
+        let at = At::Held { start, kept: None };
+        self.fixed(enter, rows, at, None, len, cache)
     }
 }

@@ -7,8 +7,8 @@ use crate::server::donation::{is_state, next_generation};
 use crate::server::ids::dims_of;
 use crate::server::queue::{submit, submit_many};
 use crate::server::{
-    AttentionOperands, BoundedAttention, BoundedSegment, BufferName, DeltaJobs, OnlineAttention,
-    PartialsAttention, PartialsOperands, RowsAttention, Update,
+    AttentionOperands, BoundedAttention, BoundedSegment, BufferName, DeltaJobs, DeltaRound,
+    OnlineAttention, PartialsAttention, PartialsOperands, RowsAttention, Update,
 };
 use crate::TtDevice;
 
@@ -209,6 +209,52 @@ pub(crate) fn delta_blocks_raw_in_place(
         move |engine, ids| {
             let ops = ids.each(operands)?;
             let made = engine.delta_blocks_raw(ops, Update::InPlace, dims)?;
+            Ok(made[0])
+        },
+    );
+    Ok((made, next_generation(s)))
+}
+
+/// A delta rule's round (`AttentionOps::delta_blocks_round`) of `t` tokens: what they say, `[t, vh vd]`,
+/// and the state settled (`s`'s dims).
+pub(crate) fn delta_blocks_round(
+    device: TtDevice,
+    operands: [BufferName; 8],
+    t: usize,
+    round: DeltaRound,
+) -> [(BufferName, [usize; 2]); 2] {
+    let [_, vh, _, vd] = round.dims;
+    let made = submit_many(
+        "delta_blocks_round",
+        device,
+        vec![[t, vh * vd], dims_of(operands[0])],
+        || "a delta rule's round".to_string(),
+        move |engine, ids| {
+            let ops = ids.each(operands)?;
+            engine.delta_blocks_round(ops, Update::Fresh, round)
+        },
+    );
+    [made[0], made[1]]
+}
+
+/// [`delta_blocks_round`] settling `s` in place (for state of an open capture).
+pub(crate) fn delta_blocks_round_in_place(
+    device: TtDevice,
+    operands: [BufferName; 8],
+    t: usize,
+    round: DeltaRound,
+) -> Result<((BufferName, [usize; 2]), u64), TtError> {
+    let s = operands[0];
+    is_state(s)?;
+    let [_, vh, _, vd] = round.dims;
+    let made = submit(
+        "delta_blocks_round",
+        device,
+        [t, vh * vd],
+        || "a delta rule's round, its state in place".to_string(),
+        move |engine, ids| {
+            let ops = ids.each(operands)?;
+            let made = engine.delta_blocks_round(ops, Update::InPlace, round)?;
             Ok(made[0])
         },
     );

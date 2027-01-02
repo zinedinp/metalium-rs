@@ -8,7 +8,7 @@
 
 use burn_backend::{DType, Shape, TensorMetadata};
 
-use super::card_op::{card_op, float};
+use super::card_op::{boolean, card_op, float};
 use crate::server::{BufferName, DeltaJobs};
 use crate::tensor::{DramRef, TtTensor};
 
@@ -455,4 +455,117 @@ fn wy_raw<B: burn_backend::Backend>(
         move |x| raw_on_device(x, dims, keep),
     );
     made.map(|[y, next]| (y.float(), next.float()))
+}
+
+/// The tokens of a round before that a state has not taken yet, and those it is to refuse
+/// ([`delta_wy_round`]).
+pub struct HeldTokens<'a, B: burn_backend::Backend> {
+    /// `[1, t, _]`, `t` at most 32: each token's `k`, `v`, `g` and `beta` among its columns.
+    pub rows: &'a burn_tensor::Tensor<B, 3>,
+    /// Their first columns; `k`'s and `v`'s a multiple of 32.
+    pub columns: [usize; 4],
+    /// `[32, 32]`: set in the rows of refused tokens and in those past the last.
+    pub refused: &'a burn_tensor::Tensor<B, 2, burn_tensor::Bool>,
+}
+
+/// The dims [`delta_wy_round`] takes, `[t, kh, vh, kd, vd]`, from its operands' shapes.
+fn round_dims(
+    s: [usize; 4],
+    next: [[usize; 3]; 5],
+    held: [usize; 3],
+    columns: [usize; 4],
+    refused: [usize; 2],
+) -> Option<[usize; 5]> {
+    let dims @ [t, kh, vh, kd, vd] = raw_dims(s, next)?;
+    let [k, v, g, beta] = columns;
+    let ends = [k + kh * kd, v + vh * vd, g + vh, beta + vh];
+    let ok = t <= 32
+        && held[0] == 1
+        && (1..=32).contains(&held[1])
+        && ends.iter().all(|&end| end <= held[2])
+        && k % 32 == 0
+        && v % 32 == 0
+        && refused == [32, 32];
+    ok.then_some(dims)
+}
+
+/// Two calls of [`delta_wy_raw`] as one op that reads the state once: `s` past the held tokens that are not
+/// refused (the second result), and what the next tokens `q`, `k`, `v`, `g`, `beta` say from there (the
+/// first), the state not taking them, since they may be refused in their turn. Bit for bit the two
+/// calls. `None` where it does not run, as they.
+#[allow(clippy::many_single_char_names)]
+pub fn delta_wy_round<B: burn_backend::Backend>(
+    s: &burn_tensor::Tensor<B, 4>,
+    held: &HeldTokens<'_, B>,
+    [q, k, v, g, beta]: [&burn_tensor::Tensor<B, 3>; 5],
+) -> Option<(burn_tensor::Tensor<B, 3>, burn_tensor::Tensor<B, 4>)> {
+    let next = [q, k, v, g, beta];
+    if s.dtype() != DType::F32
+        || next.iter().any(|x| x.dtype() != DType::F32)
+        || held.rows.dtype() != DType::F32
+        || !crate::switches::delta_rule_one_op()
+    {
+        return None;
+    }
+    let columns = held.columns;
+    let shapes = next.map(burn_tensor::Tensor::dims);
+    let (rows, refused) = (held.rows.dims(), held.refused.dims());
+    let dims @ [t, _, vh, _, vd] = round_dims(s.dims(), shapes, rows, columns, refused)?;
+    let made = card_op(
+        "burn-tt:delta_wy_round",
+        [
+            float(s.clone())?,
+            float(held.rows.clone())?,
+            boolean(held.refused.clone()),
+            float(q.clone())?,
+            float(k.clone())?,
+            float(v.clone())?,
+            float(g.clone())?,
+            float(beta.clone())?,
+        ],
+        [(&[1, t, vh * vd], DType::F32), (&s.dims(), DType::F32)],
+        move |x| round_on_device(x, dims, columns),
+    );
+    made.map(|[y, next]| (y.float(), next.float()))
+}
+
+/// [`delta_wy_round`] on the device's operands. `None` where the card's op does not take them as they lie
+/// (nothing queued).
+fn round_on_device(
+    x: &[TtTensor; 8],
+    [t, kh, vh, kd, vd]: [usize; 5],
+    held: [usize; 4],
+) -> Option<[TtTensor; 2]> {
+    if !runs_on(x) || !matches!(x[2].dtype(), DType::Bool(_)) {
+        return None;
+    }
+    let _op = crate::report::enter("delta rule WY round", true);
+    let [s, rows, refused] = [0, 1, 2].map(|i| super::plain_dram(&x[i]));
+    if !plain(&s, &x[0]) || !plain(&rows, &x[1]) {
+        return None;
+    }
+    let next: [_; 5] = std::array::from_fn(|i| super::short_conv::column_window(&x[3 + i]));
+    if !next.iter().all(|(d, _)| f32_rows(d)) {
+        return None;
+    }
+    let round = crate::server::DeltaRound {
+        dims: [kh, vh, kd, vd],
+        held,
+        next: next.each_ref().map(|(_, cols)| cols.map_or(0, |c| c.first)),
+    };
+    let [q, k, v, g, beta] = next.each_ref().map(|(d, _)| d.buffer.id);
+    let ids = [
+        s.buffer.id,
+        rows.buffer.id,
+        refused.buffer.id,
+        q,
+        k,
+        v,
+        g,
+        beta,
+    ];
+    let device = x[0].device;
+    let write = |()| crate::server::delta_blocks_round_in_place(device, ids, t, round);
+    let fresh = |()| crate::server::delta_blocks_round(device, ids, t, round);
+    Some(advance(&x[0], &s, [1, t, vh * vd], (), Some(write), fresh))
 }

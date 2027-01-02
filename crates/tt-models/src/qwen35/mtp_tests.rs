@@ -81,7 +81,16 @@ fn whole(model: &Qwen35<Flex>, n: usize) -> Vec<i32> {
     let (mut p, mut out) = (0, Vec::new());
     for _ in 0..GUESSES {
         let t = next.len();
-        let (pass, _) = cache.fixed_at(&cfg, &At::Held { start: at(p) }, t, LEN, true);
+        let (pass, _) = cache.fixed_at(
+            &cfg,
+            &At::Held {
+                start: at(p),
+                kept: None,
+            },
+            t,
+            LEN,
+            true,
+        );
         let (embedded, _) = model.entered(ids(&next, &FlexDevice), None, rows_of(model, &next, t));
         let (own, new) = mtp.forward_fixed(&cfg, [hidden, embedded], kv, &pass, model.fast());
         hidden = own.narrow(1, t - 1, 1);

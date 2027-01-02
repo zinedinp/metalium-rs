@@ -83,7 +83,9 @@ pub use ops::chosen::{
     block_rows, select_blocks, top_k_candidates, top_k_of_pairs, top_k_pairs, wide_top_k_ids,
     TOP_PAIRS,
 };
-pub use ops::delta_rule::{delta_rule, delta_wy, delta_wy_raw, delta_wy_raw_from, DeltaWy};
+pub use ops::delta_rule::{
+    delta_rule, delta_wy, delta_wy_raw, delta_wy_raw_from, delta_wy_round, DeltaWy, HeldTokens,
+};
 pub use ops::grouped_filter::{grouped_filter, grouped_filter_on, FILTER_GROUP};
 pub use ops::index::write_rows;
 #[doc(hidden)]
@@ -127,8 +129,8 @@ pub use server::{
 };
 #[doc(hidden)]
 pub use server::{
-    one_card_unused, AttentionOperands, BoundedAttention, DeltaJobs, Float, GroupedFilter,
-    GroupedMoe, GroupedProduct, HalfCast, IndexShape, NormBlocks, OnlineAttention,
+    one_card_unused, AttentionOperands, BoundedAttention, DeltaJobs, DeltaRound, Float,
+    GroupedFilter, GroupedMoe, GroupedProduct, HalfCast, IndexShape, NormBlocks, OnlineAttention,
     PartialsAttention, PartialsOperands, Rounding, RoutedProduct, RowsAttention, Update, Zeros,
 };
 #[doc(hidden)]

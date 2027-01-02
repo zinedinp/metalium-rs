@@ -2,8 +2,8 @@
 
 use crate::error::TtError;
 use crate::server::{
-    AttentionOperands, BoundedAttention, BoundedSegment, BufferId, DeltaJobs, DramBuffers,
-    OnlineAttention, PartialsAttention, PartialsOperands, RowsAttention, Update,
+    AttentionOperands, BoundedAttention, BoundedSegment, BufferId, DeltaJobs, DeltaRound,
+    DramBuffers, OnlineAttention, PartialsAttention, PartialsOperands, RowsAttention, Update,
 };
 use tt_kernels::attention::{OnlineHeads, Operands, Partials, Rows, Sinks};
 use tt_kernels::matmul::{Arithmetic, Fidelity};
@@ -95,6 +95,42 @@ impl DramBuffers {
         let state = update.over(&t[0]);
         let (o, fresh) = s
             .delta_blocks_raw_with(refs, state, dims, how, budget)
+            .map_err(TtError::from)?;
+        let mut made = vec![self.insert(o)];
+        made.extend(fresh.map(|f| self.insert(f)));
+        Ok(made)
+    }
+
+    pub fn delta_blocks_round<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        operands: [BufferId; 8],
+        update: Update,
+        round: DeltaRound,
+        how: Arithmetic,
+        budget: u64,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let t = operands
+            .iter()
+            .map(|&id| self.get(id).cloned())
+            .collect::<Result<Vec<_>, _>>()?;
+        let round = tt_kernels::delta_blocks::Round {
+            s: &t[0],
+            held: tt_kernels::delta_blocks::Held {
+                rows: &t[1],
+                live: t[1].rows,
+                columns: round.held,
+                refused: &t[2],
+            },
+            next: std::array::from_fn(|i| {
+                tt_kernels::delta_blocks::Columns(&t[3 + i], round.next[i])
+            }),
+            s_out: update.over(&t[0]),
+            dims: round.dims,
+            how,
+        };
+        let (o, fresh) = s
+            .delta_blocks_round_with(&round, budget)
             .map_err(TtError::from)?;
         let mut made = vec![self.insert(o)];
         made.extend(fresh.map(|f| self.insert(f)));

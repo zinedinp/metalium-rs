@@ -139,7 +139,7 @@ fn recurrence_kernels(tiles: [usize; 2], how: Arithmetic) -> Result<Arc<Vec<Step
 fn build_recurrence(keep: &Keep, tiles: [usize; 2], how: Arithmetic) -> Result<Vec<Step>> {
     let [kt, vt] = tiles;
     let at = plan_slots(tiles).ok_or_else(|| shape_error("a job does not fit L1"))?;
-    let all = kernels(tiles, how)?;
+    let all = kernels(tiles, BLOCK, how)?;
     let [_solve, ws, sub, o, _decay, outer, _add] = &all[..] else {
         return Err(shape_error("not seven kernels a block"));
     };
@@ -272,7 +272,7 @@ impl Stages<'_> {
         for item in 0..items {
             // A head's blocks in a row: a unit runs one head's programs (its column of `g`), or two.
             let block @ [h, _] = [item / rule.blocks, item % rule.blocks];
-            let steps = raw_kernels(tiles, (h % 32) as u32, self.how)?;
+            let steps = raw_kernels(tiles, ([(h % 32) as u32; 2], BLOCK), self.how)?;
             let mut gather = rule.read_block(&raw, block, &(0..rule.vd))?;
             let to = |first: usize, n: usize, slot: u32, what: &str| {
                 let [at, extent] = self.place(block, first, n);

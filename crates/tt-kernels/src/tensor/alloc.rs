@@ -137,18 +137,38 @@ struct Pool {
     /// The allocations that never take `shared`, by their place in the log.
     apart: std::collections::HashSet<usize>,
     exchanges: Exchanges,
+    /// What was given back last, oldest first, and whether it came from `shared`: taken again only where
+    /// nothing else has the room ([`RESTING`]).
+    resting: std::collections::VecDeque<(bool, Vec<Range>)>,
 }
 
+/// How many of a capture's last freed tensors rest before their slots are another's. An op that writes where
+/// one just before it read has to wait for it at a barrier, two that share nothing run at once: a round of
+/// guesses lost 26 us a layer where a head's two norms took turns in one place.
+const RESTING: usize = 8;
+
 impl Pool {
-    /// The capture's placement `serial` is given back, `at` its ranges: to the pool it came from.
+    /// The capture's placement `serial` is given back, `at` its ranges: to the pool it came from, once it
+    /// rested.
     fn give(&mut self, serial: u64, at: impl Iterator<Item = Range>) {
-        let to = match self.borrowed.remove(&serial) {
-            Some(_) => &mut self.shared,
-            None => &mut self.free,
-        };
-        at.for_each(|(i, at, bytes)| {
-            to[i].release(at, bytes);
-        });
+        let shared = self.borrowed.remove(&serial).is_some();
+        self.resting.push_back((shared, at.collect()));
+        if self.resting.len() > RESTING {
+            self.rested(1);
+        }
+    }
+
+    /// The `n` tensors that rested longest to the pools they came from.
+    fn rested(&mut self, n: usize) {
+        for (shared, at) in self.resting.drain(..n) {
+            let to = match shared {
+                true => &mut self.shared,
+                false => &mut self.free,
+            };
+            for (i, at, bytes) in at {
+                to[i].release(at, bytes);
+            }
+        }
     }
 }
 
@@ -275,6 +295,7 @@ impl DramAlloc {
             borrowed: Default::default(),
             apart,
             exchanges: Exchanges::default(),
+            resting: Default::default(),
         });
     }
 
@@ -413,9 +434,10 @@ impl DramAlloc {
     /// Stop pooling: the slots the pool still holds, which the trace keeps until it is released
     /// ([`DramAlloc::free_ranges`]).
     pub(crate) fn take_pool(&mut self) -> Pooled {
-        let Some(pool) = self.pool.take() else {
+        let Some(mut pool) = self.pool.take() else {
             return Pooled::default();
         };
+        pool.rested(pool.resting.len());
         let x = pool.exchanges;
         // One held in other traces' scratch is still borrowed: it outlives the capture.
         let freed: std::collections::HashSet<u64> = x.held.iter().map(|h| h.3).collect();
@@ -690,15 +712,19 @@ impl DramAlloc {
                 .map(Vec::len)
                 .filter(|_| self.keeping == 0);
             let place = place.filter(|k| !pool.apart.contains(k));
-            let lent = place.and_then(|k| Some((k, take_on_each(&mut pool.shared, bytes)?)));
-            if let Some((place, base)) = lent {
-                let every = base.iter().enumerate();
-                every.for_each(|(i, &at)| pool.used.add((i, at, bytes)));
-                pool.borrowed.insert(self.serial, place);
-                return Ok(self.placed(base, slots, slot_bytes, tiles));
-            }
-            if let Some(base) = take_on_each(&mut pool.free, bytes) {
-                return Ok(self.placed(base, slots, slot_bytes, tiles));
+            // What rests only before fresh slots are taken: reuse is there to save those.
+            for resting in [pool.resting.len(), 0] {
+                pool.rested(pool.resting.len() - resting);
+                let lent = place.and_then(|k| Some((k, take_on_each(&mut pool.shared, bytes)?)));
+                if let Some((place, base)) = lent {
+                    let every = base.iter().enumerate();
+                    every.for_each(|(i, &at)| pool.used.add((i, at, bytes)));
+                    pool.borrowed.insert(self.serial, place);
+                    return Ok(self.placed(base, slots, slot_bytes, tiles));
+                }
+                if let Some(base) = take_on_each(&mut pool.free, bytes) {
+                    return Ok(self.placed(base, slots, slot_bytes, tiles));
+                }
             }
         }
         let mut base = Vec::with_capacity(n);

@@ -37,8 +37,10 @@
 //! them, so a chunk's padding rows (and whatever a trace capture's own run wrote) need no mask
 //! of their own.
 
+use std::cell::RefCell;
+
 use burn::tensor::backend::Backend;
-use burn::tensor::{Bool, DType, Int, Tensor};
+use burn::tensor::{Bool, DType, Int, Tensor, TensorData};
 
 /// Every layer's keys and values, and the positions `0..max_len` a step's position is compared
 /// with.
@@ -163,14 +165,118 @@ pub enum FixedWrite<B: Backend> {
     /// `[max_len, kv_heads head_dim]` rows; head-major, head `h`'s key or value of token `i` goes
     /// to row `rows[h t + i]` (`[kv_heads t, 1]`, `h max_len + position`: made once a step, not
     /// once a layer) of its `[kv_heads max_len, head_dim]` rows. Query `i` attends to the first
-    /// `len` positions but those set in row `i` of `later` (`[1, 1, t, len]`; `None` for a write
-    /// whose query says itself what it reads, [`FixedCache::step_write_rows`]).
+    /// `len` positions but those `later` than its own (`None` for a write whose query says itself what it
+    /// reads, [`FixedCache::step_write_rows`]).
     Masked {
         layout: CacheLayout,
         rows: Tensor<B, 2, Int>,
-        later: Option<Tensor<B, 4, Bool>>,
+        later: Option<Later<B>>,
         len: usize,
     },
+}
+
+/// The positions a write's queries must not attend to, those after each one's own, as a mask made when it
+/// is first read and once for all layers.
+#[derive(Clone, Debug)]
+pub struct Later<B: Backend> {
+    /// The positions read (`[len]`), and each query's own (`[t]`).
+    read: Tensor<B, 1, Int>,
+    own: Tensor<B, 1, Int>,
+    /// The first query's position (`[1]`) and the distances of the rows that are asked for.
+    behind: Option<(Tensor<B, 1, Int>, Behind<B>)>,
+    made: RefCell<Vec<MadeMask<B>>>,
+}
+
+#[derive(Clone, Debug)]
+struct MadeMask<B: Backend> {
+    /// The query each row is of.
+    queries: Vec<usize>,
+    mask: Tensor<B, 4, Bool>,
+}
+
+/// How far each position lies behind each row's query, where the first of a stretch of queries is at position
+/// 0: what makes a mask one comparison with where the stretch starts. Kept with a cache, whose passes ask for
+/// the same rows each time.
+#[derive(Clone, Debug)]
+pub struct Behind<B: Backend> {
+    /// The query of the stretch each row is of.
+    queries: Vec<usize>,
+    /// `[queries, max_len]`.
+    far: Tensor<B, 2, Int>,
+}
+
+impl<B: Backend> Behind<B> {
+    pub fn new(queries: Vec<usize>, max_len: usize, device: &B::Device) -> Self {
+        let far = |&query: &usize| (0..max_len as i64).map(move |p| p - query as i64);
+        let far: Vec<i64> = queries.iter().flat_map(far).collect();
+        let far = Tensor::from_data(TensorData::new(far, [queries.len(), max_len]), device);
+        Self { queries, far }
+    }
+}
+
+impl<B: Backend> Later<B> {
+    fn new(read: Tensor<B, 1, Int>, own: Tensor<B, 1, Int>) -> Self {
+        Self {
+            read,
+            own,
+            behind: None,
+            made: RefCell::default(),
+        }
+    }
+
+    /// The write's queries, `t`.
+    pub(crate) fn queries(&self) -> usize {
+        self.own.dims()[0]
+    }
+
+    /// The mask a row a query, `[1, 1, t, len]`.
+    pub fn by_query(&self) -> Tensor<B, 4, Bool> {
+        self.by(&Vec::from_iter(0..self.queries()))
+    }
+
+    /// The mask whose row `i` is of query `queries[i]`, `[1, 1, queries, len]`.
+    pub fn by(&self, queries: &[usize]) -> Tensor<B, 4, Bool> {
+        let mut made = self.made.borrow_mut();
+        if let Some(m) = made.iter().find(|m| m.queries == queries) {
+            return m.mask.clone();
+        }
+        let (rows, len) = (queries.len(), self.read.dims()[0]);
+        let behind = self.behind.as_ref();
+        let mask = match behind.filter(|(_, behind)| behind.queries == queries) {
+            Some((start, behind)) => {
+                let start = start.clone().reshape([1, 1]).expand([rows, 1]);
+                let far = behind.far.clone().narrow(1, 0, len);
+                far.greater(start).reshape([1, 1, rows, len])
+            }
+            None => self.compared(queries),
+        };
+        made.push(MadeMask {
+            queries: queries.to_vec(),
+            mask: mask.clone(),
+        });
+        mask
+    }
+
+    /// [`Self::by`], each row's query compared with every position.
+    fn compared(&self, queries: &[usize]) -> Tensor<B, 4, Bool> {
+        let (own, rows, len) = (self.own.clone(), queries.len(), self.read.dims()[0]);
+        let own = if queries.iter().copied().eq(0..self.queries()) {
+            own
+        } else {
+            let ids = Vec::from_iter(queries.iter().map(|&q| q as i64));
+            let ids = Tensor::from_data(TensorData::new(ids, [rows]), &own.device());
+            own.select(0, ids)
+        };
+        let of = [1, 1, rows, len];
+        match rows {
+            1 => self.read.clone().greater(own.expand([len])).reshape(of),
+            _ => {
+                let read = self.read.clone().reshape([1, len]).expand([rows, len]);
+                let own = own.reshape([rows, 1]).expand([rows, len]);
+                read.greater(own).reshape(of)
+            }
+        }
+    }
 }
 
 impl<B: Backend> FixedCache<B> {
@@ -344,23 +450,20 @@ impl<B: Backend> FixedCache<B> {
     /// choose `len` above the position). With `len` and `max_len` multiples of 32, attention reads
     /// the cache's prefix in place.
     pub fn step_write_within(&self, position: Tensor<B, 1, Int>, len: usize) -> FixedWrite<B> {
-        let max_len = self.max_len;
         let FixedWrite::Masked { layout, rows, .. } = self.step_write_rows(position.clone(), len);
-        let at = position.clone().expand([max_len]);
-        let later = if len == max_len {
-            self.positions.clone().greater(at)
-        } else {
-            self.positions
-                .clone()
-                .narrow(0, 0, len)
-                .greater(position.expand([len]))
-        }
-        .reshape([1, 1, 1, len]);
         FixedWrite::Masked {
             layout,
             rows,
-            later: Some(later),
+            later: Some(Later::new(self.read(len), position)),
             len,
+        }
+    }
+
+    /// The cache's first `len` positions.
+    fn read(&self, len: usize) -> Tensor<B, 1, Int> {
+        match len == self.max_len {
+            true => self.positions.clone(),
+            false => self.positions.clone().narrow(0, 0, len),
         }
     }
 
@@ -421,18 +524,21 @@ impl<B: Backend> FixedCache<B> {
         self.chunk_write_masked(start, c, len, None)
     }
 
-    /// [`Self::chunk_write_within`] with its causal mask (`[1, 1, c, len]`) taken from another
-    /// cache's write of the same chunk over the same `len` positions, rather than built again: the
-    /// mask depends only on the chunk's positions and `len`, so it is the same value for value
-    /// (a model with a second cache beside its keys and values, as Qwen4's indexer keys).
+    /// [`Self::chunk_write_within`] with its causal mask taken from another cache's write (`attend`) of the
+    /// same chunk over the same `len` positions, rather than built again: the mask depends only on the
+    /// chunk's positions and `len`, so it is the same value for value (a model with a second cache beside
+    /// its keys and values, as Qwen4's indexer keys).
     pub fn chunk_write_sharing(
         &self,
         start: Tensor<B, 1, Int>,
         c: usize,
         len: usize,
-        later: Tensor<B, 4, Bool>,
+        attend: &FixedWrite<B>,
     ) -> FixedWrite<B> {
-        assert_eq!(later.dims(), [1, 1, c, len], "a shared causal mask's shape");
+        let FixedWrite::Masked { later, .. } = attend;
+        let later = later.clone().expect("a write made with a mask");
+        let of = [later.own.dims()[0], later.read.dims()[0]];
+        assert_eq!(of, [c, len], "a shared causal mask's shape");
         self.chunk_write_masked(start, c, len, Some(later)).0
     }
 
@@ -453,27 +559,15 @@ impl<B: Backend> FixedCache<B> {
         start: Tensor<B, 1, Int>,
         c: usize,
         len: usize,
-        later: Option<Tensor<B, 4, Bool>>,
+        later: Option<Later<B>>,
     ) -> (FixedWrite<B>, Tensor<B, 1, Int>) {
         let max_len = self.max_len;
         assert!(
             c <= len && len <= max_len,
             "a chunk of {c} tokens attending to {len} of {max_len} positions"
         );
-        let positions = self.positions.clone();
-        let own = start.expand([c]) + positions.clone().narrow(0, 0, c);
-        let later = later.unwrap_or_else(|| {
-            let attended = if len == max_len {
-                positions.clone()
-            } else {
-                positions.clone().narrow(0, 0, len)
-            };
-            attended
-                .reshape([1, len])
-                .expand([c, len])
-                .greater(own.clone().reshape([c, 1]).expand([c, len]))
-                .reshape([1, 1, c, len])
-        });
+        let own = start.expand([c]) + self.positions.clone().narrow(0, 0, c);
+        let later = later.unwrap_or_else(|| Later::new(self.read(len), own.clone()));
         (self.chunk_write_at(own.clone(), c, len, Some(later)), own)
     }
 
@@ -483,7 +577,7 @@ impl<B: Backend> FixedCache<B> {
         own: Tensor<B, 1, Int>,
         c: usize,
         len: usize,
-        later: Option<Tensor<B, 4, Bool>>,
+        later: Option<Later<B>>,
     ) -> FixedWrite<B> {
         let max_len = self.max_len;
         assert!(
@@ -617,8 +711,29 @@ impl<B: Backend> FixedWrite<B> {
 
     /// The positions each query must not attend to, of those it reads: an attention mask.
     pub fn later(&self) -> Tensor<B, 4, Bool> {
+        self.later_than().by_query()
+    }
+
+    /// [`Self::later`], and the same for other rows than one a query.
+    pub(crate) fn later_than(&self) -> &Later<B> {
         match self {
-            FixedWrite::Masked { later, .. } => later.clone().expect("a write made with a mask"),
+            FixedWrite::Masked { later, .. } => later.as_ref().expect("a write made with a mask"),
+        }
+    }
+
+    /// The write of a stretch of queries from `start` (`[1]`) on, its mask of `behind`'s rows made from them.
+    pub(crate) fn with_behind(mut self, start: Tensor<B, 1, Int>, behind: &Behind<B>) -> Self {
+        let FixedWrite::Masked { later, .. } = &mut self;
+        if let Some(later) = later {
+            later.behind = Some((start, behind.clone()));
+        }
+        self
+    }
+
+    /// The positions a query reads of: the cache's first so many.
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            FixedWrite::Masked { len, .. } => *len,
         }
     }
 }
@@ -703,7 +818,7 @@ mod tests {
             let s = Tensor::<B, 1, Int>::from_data([start], &d);
             let (attend, own) = kv.chunk_write_within(s.clone(), c, len);
             let (built, _) = keys.chunk_write_within(s.clone(), c, len);
-            let shared = keys.chunk_write_sharing(s, c, len, attend.later());
+            let shared = keys.chunk_write_sharing(s, c, len, &attend);
             let (
                 FixedWrite::Masked {
                     rows: r0,
@@ -719,11 +834,41 @@ mod tests {
             r0.clone()
                 .into_data()
                 .assert_eq(&r1.clone().into_data(), true);
-            let (l0, l1) = (l0.clone().unwrap(), l1.clone().unwrap());
+            let (l0, l1) = (
+                l0.clone().unwrap().by_query(),
+                l1.clone().unwrap().by_query(),
+            );
             l0.clone().into_data().assert_eq(&l1.into_data(), true);
             let counted = l0.bool_not().int().sum_dim(3).reshape([c]);
             let visible = own.add_scalar(1).clamp_max(len as i64);
             counted.into_data().assert_eq(&visible.into_data(), true);
+        }
+    }
+
+    /// A mask by distances is the one by positions, whatever its rows and the prefix read; and another
+    /// start's is not.
+    #[test]
+    fn a_mask_by_distances_is_the_one_by_positions() {
+        let d = FlexDevice;
+        let kv = FixedCache::<B>::zeros(1, 2, 8, 96, DType::F32, &d);
+        let rows = vec![0, 1, 2, 0, 1, 2, 0, 0];
+        let behind = Behind::new(rows.clone(), 96, &d);
+        let at = |start: i64| Tensor::<B, 1, Int>::from_data([start], &d);
+        for (start, len) in [(0, 96), (17, 64), (61, 64)] {
+            let write = || kv.chunk_write_within(at(start), 3, len).0;
+            let want = write().later_than().by(&rows).into_data();
+            let of = |from: i64| {
+                write()
+                    .with_behind(at(from), &behind)
+                    .later_than()
+                    .by(&rows)
+            };
+            of(start).into_data().assert_eq(&want, true);
+            assert_ne!(of(start + 1).into_data(), want);
+            let by_query = write().with_behind(at(start), &behind).later();
+            by_query
+                .into_data()
+                .assert_eq(&write().later().into_data(), true);
         }
     }
 }

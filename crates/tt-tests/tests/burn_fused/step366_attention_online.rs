@@ -60,11 +60,32 @@ struct Case {
     /// The mask the op reads, and the same rows shifted by one (the negative control).
     mask: Tensor<TtBackend, 4, Bool>,
     shifted: Tensor<TtBackend, 4, Bool>,
+    /// The pieces the op cuts a chain into, a block each; 0: its blocks are `lb` keys.
+    pieces: usize,
 }
 
 impl Case {
+    /// The keys of each of the op's blocks: `lb` each, or, where its few chains are cut over the units
+    /// (`pieces` a chain), runs as even as whole tiles make them.
+    fn runs(&self) -> Vec<[usize; 2]> {
+        let [n, tiles] = match self.pieces {
+            0 => [self.len / self.lb, self.len / 32],
+            n => [n, self.len / 32],
+        };
+        let mut next = 0;
+        let run = |i: usize| {
+            let keys = 32 * (tiles / n + usize::from(i < tiles % n));
+            next += keys;
+            [next - keys, keys]
+        };
+        (0..n).map(run).collect()
+    }
     fn nb(&self) -> usize {
-        self.len / self.lb
+        self.runs().len()
+    }
+    /// It with each chain cut into `pieces`.
+    fn cut(self, pieces: usize) -> Self {
+        Case { pieces, ..self }
     }
     fn scale(&self) -> f64 {
         (self.dim as f64).powf(-0.5)
@@ -132,6 +153,7 @@ fn case_dim(
         dim,
         lb,
         len,
+        pieces: 0,
         q: f(attention_floats(seed, kv * m * dim, false), [1, kv, m, dim]),
         k: f(attention_floats(seed + 1, kv * len * dim, false), [1, kv, len, dim]),
         v: f(attention_floats(seed + 2, kv * len * dim, false), [1, kv, len, dim]),
@@ -159,20 +181,33 @@ fn online(c: &Case, mask: &Tensor<TtBackend, 4, Bool>) -> (Vec<f32>, u64) {
 fn partials(c: &Case, d: &burn_tt::TtDevice) -> [Vec<f32>; 3] {
     let m = c.groups * c.t;
     let bias = Tensor::<TtBackend, 4>::zeros([1, c.kv, m, c.len], d);
-    tt_tests::kept::again("partial attention", || {
-        burn_tt::attention_partials(&burn_tt::PartialAttention {
-            q: c.q.clone(),
-            k: c.k.clone(),
-            v: c.v.clone(),
-            mask: c.mask.clone(),
-            bias: bias.clone(),
-            blocks: None,
-            scale: c.scale(),
-            lb: c.lb,
-            t: c.t,
+    // Each run's `[1, kv, m, nb, _]` with one block, side by side.
+    let runs: Vec<[Vec<f32>; 3]> = (c.runs().into_iter())
+        .map(|[first, keys]| {
+            tt_tests::kept::again("partial attention", || {
+                burn_tt::attention_partials(&burn_tt::PartialAttention {
+                    q: c.q.clone(),
+                    k: c.k.clone().narrow(2, first, keys),
+                    v: c.v.clone().narrow(2, first, keys),
+                    mask: c.mask.clone().narrow(3, first, keys),
+                    bias: bias.clone().narrow(3, first, keys),
+                    blocks: None,
+                    scale: c.scale(),
+                    lb: keys,
+                    t: c.t,
+                })
+                .expect("the partials as one op")
+                .map(host)
+            })
         })
-        .expect("the partials as one op")
-        .map(host)
+        .collect();
+    let heads = c.kv * c.groups;
+    std::array::from_fn(|of| {
+        let each = runs[0][of].len() / heads;
+        let part = |h: usize, run: &[Vec<f32>; 3]| run[of][h * each..(h + 1) * each].to_vec();
+        (0..heads)
+            .flat_map(|h| runs.iter().flat_map(move |run| part(h, run)))
+            .collect()
     })
 }
 
@@ -279,7 +314,7 @@ fn a_chunks_rows_are_their_blocks_combined_within_the_bound() {
             // block (192..256) masked for every row.
             check(&case(&d, 2, 4, 64, 256, 64, 120, false, 3), &d);
             // Chains of two, one mask row for every row.
-            check(&case(&d, 2, 2, 32, 256, 64, 150, true, 7), &d);
+            check(&case(&d, 2, 2, 32, 256, 64, 150, true, 7).cut(2), &d);
             // A shape the op does not take (rows not whole tiles) is refused by name, never
             // composed silently.
             let c = case(&d, 2, 2, 32, 256, 64, 150, true, 7);
@@ -373,14 +408,22 @@ fn a_steps_few_chains_are_cut_over_every_unit_within_the_bound() {
             use tt_kernels::attention::{online_merges, probe_online_merge_drop_last};
             for (c, last_seen) in [
                 // One chain on four units, two on four.
-                (case(&d, 1, 1, 32, 512, 64, 440, true, 19), true),
-                (case_dim(&d, 2, 1, 32, 512, 64, 300, true, 23, 64), true),
+                (case(&d, 1, 1, 32, 512, 64, 440, true, 19).cut(4), true),
+                (
+                    case_dim(&d, 2, 1, 32, 512, 64, 300, true, 23, 64).cut(2),
+                    true,
+                ),
                 // A piece a block.
-                (case(&d, 1, 1, 32, 256, 64, 200, true, 29), true),
+                (case(&d, 1, 1, 32, 256, 64, 200, true, 29).cut(4), true),
+                // Keys that do not go evenly into the units.
+                (case(&d, 1, 1, 32, 448, 64, 400, true, 41).cut(4), true),
                 // Pieces every key of which is masked: a cache far longer than its text.
-                (case(&d, 1, 1, 32, 512, 64, 20, true, 37), false),
+                (case(&d, 1, 1, 32, 512, 64, 20, true, 37).cut(4), false),
                 // Heads of eight tiles, as Qwen3.5's.
-                (case_dim(&d, 1, 1, 32, 1024, 256, 900, true, 31, 256), true),
+                (
+                    case_dim(&d, 1, 1, 32, 1024, 256, 900, true, 31, 256).cut(4),
+                    true,
+                ),
             ] {
                 let before = online_merges();
                 check(&c, &d);
@@ -415,7 +458,7 @@ fn the_trimmed_steps_hold_the_bound_and_their_negative_controls_do_not() {
         burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
             let cases = [
                 case(&d, 2, 4, 64, 256, 64, 120, false, 3),
-                case(&d, 2, 2, 32, 256, 64, 150, true, 7),
+                case(&d, 2, 2, 32, 256, 64, 150, true, 7).cut(2),
                 case(&d, 2, 4, 96, 256, 64, 120, false, 11),
                 case_dim(&d, 2, 4, 64, 256, 64, 120, false, 13, 64),
                 case_dim(&d, 2, 2, 96, 256, 64, 150, true, 17, 64),

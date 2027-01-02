@@ -3,7 +3,7 @@
 use crate::error::TtError;
 use crate::server::{
     unsupported, AttentionOperands, BoundedAttention, BoundedSegment, BufferId, DeltaJobs,
-    OnlineAttention, PartialsAttention, PartialsOperands, RowsAttention, Update,
+    DeltaRound, OnlineAttention, PartialsAttention, PartialsOperands, RowsAttention, Update,
 };
 
 /// Attention and the Gated DeltaNet's delta rule, each as one op.
@@ -37,6 +37,17 @@ pub trait AttentionOps {
         _operands: [BufferId; 6],
         _update: Update,
         _dims: [usize; 4],
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        Err(unsupported())
+    }
+    /// A round of tokens that may yet be refused (`Session::delta_blocks_round_with`): of
+    /// `[s, held, refused, q, k, v, g, beta]` what the last five say, and the state settled, in `s` or a
+    /// tensor of its own.
+    fn delta_blocks_round(
+        &mut self,
+        _operands: [BufferId; 8],
+        _update: Update,
+        _round: DeltaRound,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         Err(unsupported())
     }

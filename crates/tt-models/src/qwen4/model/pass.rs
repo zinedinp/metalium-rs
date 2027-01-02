@@ -13,7 +13,7 @@ use crate::chosen_keys::ChosenKeys;
 use crate::generate::FixedShapeCache;
 use crate::kv_cache::{CacheLayout, FixedWrite};
 use crate::pipeline::Enter;
-use crate::qwen35::{At, FixedAt, GatedAttention, GatedDeltaNet, Reads};
+use crate::qwen35::{At, FixedAt, GatedAttention, GatedDeltaNet, Reads, Refused};
 use crate::rope::Rope;
 use crate::short_conv::After;
 
@@ -27,6 +27,8 @@ struct Pass<'a, B: Backend> {
     len: usize,
     /// The tokens may yet be refused: the recurrent states stay and the updates are kept apart.
     holds: bool,
+    /// Of the held pass before, whose updates the recurrent states are to take first, the tokens refused.
+    refused: Option<Refused<B>>,
     /// Of an attention layer, its keys and values alone.
     keys_only: bool,
     at: FixedAt<B>,
@@ -74,6 +76,8 @@ struct Queries<B: Backend> {
 /// The n-gram layer's convolution inputs, and which of a pass's rows they advance past.
 struct Ngram<B: Backend> {
     state: Tensor<B, 3>,
+    /// Of a pass whose tokens may yet be refused, what it starts from, which stays.
+    stays: Option<Tensor<B, 3>>,
     ending: After<B>,
 }
 
@@ -90,7 +94,7 @@ struct Made<B: Backend> {
 /// The first position of a pass at `at`.
 fn first<B: Backend>(at: &At<B>) -> &Tensor<B, 1, Int> {
     match at {
-        At::Step(start) | At::Chunk { start, .. } | At::Held { start } => start,
+        At::Step(start) | At::Chunk { start, .. } | At::Held { start, .. } => start,
     }
 }
 
@@ -140,6 +144,7 @@ impl<B: Backend> Qwen4<B> {
             t,
             len,
             holds: matches!(at, At::Held { .. }),
+            refused: cache.hybrid.refused(&cfg.mixer, &at, self.held_rows),
             keys_only,
             at: at_all,
             kv,
@@ -151,7 +156,7 @@ impl<B: Backend> Qwen4<B> {
         let mut pending: Option<[Tensor<B, 3>; 2]> = None;
         for (i, layer) in self.layers.iter().enumerate() {
             if let Some(ple) = &layer.ple {
-                let Ngram { state, ending } = ngram.as_mut().expect("an n-gram state");
+                let Ngram { state, ending, .. } = ngram.as_mut().expect("an n-gram state");
                 let rows = rows.clone().expect("the host's n-gram rows");
                 let ple_section = section::<B>(&dev, "ple");
                 let delta = match pending.take() {
@@ -257,7 +262,7 @@ impl<B: Backend> Qwen4<B> {
             (_, _) if gathers => keys.chunk_write_rows(start.clone(), t, len).0,
             // The keys' and values' write's causal mask: the same chunk over the same positions, not
             // built again.
-            (_, Some(attend)) => keys.chunk_write_sharing(start.clone(), t, len, attend.later()),
+            (_, Some(attend)) => keys.chunk_write_sharing(start.clone(), t, len, attend),
             (_, None) => keys.chunk_write_within(start.clone(), t, len).0,
         };
         let keys = keys.state();
@@ -338,16 +343,25 @@ impl<B: Backend> Ngram<B> {
         Some(match at {
             At::Step(_) => Self {
                 state,
+                stays: None,
                 ending: After::Advanced,
             },
-            At::Held { .. } => Self {
-                state,
-                ending: After::Inputs,
-            },
+            At::Held { kept, .. } => {
+                let state = kept.as_ref().map_or(state, |kept| {
+                    let last = kept.clone().sub_scalar(1);
+                    cache.settled_ngram(&last).expect("the n-gram state")
+                });
+                Self {
+                    state: state.clone(),
+                    stays: Some(state),
+                    ending: After::Inputs,
+                }
+            }
             At::Chunk { start, last, mask } => {
                 let fresh = start.clone().equal_elem(0).reshape([1, 1, 1]);
                 Self {
                     state: state.mask_fill(fresh.expand([1, past, width]), 0.0),
+                    stays: None,
                     ending: match mask {
                         true => {
                             let positions = cache.hybrid.positions();
@@ -417,10 +431,18 @@ impl<B: Backend> Pass<'_, B> {
         let at = made.recurrent.len();
         let [inputs, mut s] = [at, at + 1].map(|i| self.recurrent[i].clone());
         let [_, _, past, c] = inputs.dims();
-        let mut conv = inputs.clone().reshape([1, past, c]);
+        let mut conv = inputs.reshape([1, past, c]);
         if self.holds {
-            let (y, held) = net.forward_held(m, h, &conv, &s, blocks);
-            made.recurrent.extend([inputs, s]);
+            let (y, held) = match &self.refused {
+                Some(refused) => {
+                    let before = &self.cache.held[made.held.len()];
+                    let [_, _, rows, w] = before.dims();
+                    let before = before.clone().reshape([1, rows, w]);
+                    net.forward_round(m, h, &mut conv, &mut s, (before, refused), blocks)
+                }
+                None => net.forward_held(m, h, &conv, &s, blocks),
+            };
+            made.recurrent.extend([conv.reshape([1, 1, past, c]), s]);
             made.held.push(held.unsqueeze_dim::<4>(1));
             return y;
         }
@@ -451,7 +473,7 @@ impl<B: Backend> Pass<'_, B> {
             made.kv.extend(attn.keys_fixed(m, h, cached, &self.at));
             return None;
         }
-        let reads = selected.unwrap_or_else(|| Reads::Prefix(self.at.write().later()));
+        let reads = selected.unwrap_or(Reads::Earlier);
         drop(index_section);
         let _s = section::<B>(&self.dev, "attn.core");
         let (y, new) =
@@ -516,14 +538,17 @@ impl<B: Backend> Made<B> {
             state.extend(index.keys.into_iter().skip(cache.index_layers));
             state.extend(self.pooled);
         }
-        if let Some(Ngram { state: new, .. }) = ngram {
+        if let Some(Ngram {
+            state: new, stays, ..
+        }) = ngram
+        {
             let new = new.unsqueeze_dim::<4>(1);
-            match (&cache.ple, pass.holds) {
-                (Some(old), true) => {
-                    state.push(old.clone());
+            match stays {
+                Some(old) => {
+                    state.push(old.unsqueeze_dim::<4>(1));
                     self.held.push(new);
                 }
-                _ => state.push(new),
+                None => state.push(new),
             }
         }
         state.extend(match pass.holds {

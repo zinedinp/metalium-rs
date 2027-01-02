@@ -10,12 +10,12 @@ use std::ops::Range;
 use tensix_isa::dm::TILE_SLOT;
 use tensix_isa::tile::L1Format;
 
-use super::raw_kernels::raw_kernels;
+use super::raw_kernels::{clear_dead_rows, clear_refused, raw_kernels, Part};
 use super::{fits, plan_slots, shape_error, slices, tiles_needed, write_rows, Slots, BLOCK};
 use crate::job::{push_block, read_tiles, slot, write_tiles, Entry, ListNames};
 use crate::matmul::{self, Arithmetic, SrcRoute, Staging};
 use crate::probe::Switch;
-use crate::tensor::{DramAlloc, DramTensor, Elem, Result, Work};
+use crate::tensor::{DramAlloc, DramTensor, Elem, Result, Step, Work};
 
 static RAW_PROBE_SKIP_DECAY: Switch = Switch::off();
 
@@ -49,10 +49,23 @@ pub(super) struct RawSlots {
     pub(super) kd_tmp: u32,
     pub(super) a_raw: u32,
     pub(super) p_raw: u32,
+    /// Which rows of the tokens a round settles were refused.
+    pub(super) refused: u32,
+}
+
+impl RawSlots {
+    /// The first of a block's operands a part reads, and how many slots they fill: they lie in one run,
+    /// `Q`, `K`, `V`, `g` and `beta`.
+    pub(super) fn operands(&self, [kt, vt]: [usize; 2], part: Part) -> (u32, usize) {
+        match part {
+            Part::State => (self.k_raw, kt + vt + 2),
+            Part::Both | Part::Outputs => (self.q_raw, 2 * kt + vt + 2),
+        }
+    }
 }
 
 pub(super) fn raw_tiles_needed([kt, vt]: [usize; 2]) -> usize {
-    tiles_needed([kt, vt]) + 4 * kt + vt + 10
+    tiles_needed([kt, vt]) + 4 * kt + vt + 11
 }
 
 pub(super) fn plan_raw_slots([kt, vt]: [usize; 2]) -> Option<RawSlots> {
@@ -84,6 +97,7 @@ pub(super) fn plan_raw_slots([kt, vt]: [usize; 2]) -> Option<RawSlots> {
         kd_tmp: take(kt),
         a_raw: take(1),
         p_raw: take(1),
+        refused: take(1),
     })
 }
 
@@ -159,14 +173,19 @@ fn check_raw(
     Ok(())
 }
 
+/// Columns of a tensor, from the first named.
+#[derive(Clone, Copy)]
+pub struct Columns<'a>(pub &'a DramTensor, pub usize);
+
 /// The raw rule's operands and widths, as [`check_raw`] passed them.
 pub(super) struct RawRule<'a> {
     pub(super) s: &'a DramTensor,
-    q: &'a DramTensor,
-    k: &'a DramTensor,
-    v: &'a DramTensor,
-    g: &'a DramTensor,
-    beta: &'a DramTensor,
+    /// `None` of tokens whose outputs nothing asks for.
+    q: Option<Columns<'a>>,
+    k: Columns<'a>,
+    v: Columns<'a>,
+    g: Columns<'a>,
+    beta: Columns<'a>,
     /// The value heads, how many of them share a head of `q` and `k`, and the blocks.
     pub(super) heads: usize,
     shared_by: usize,
@@ -186,11 +205,11 @@ impl<'a> RawRule<'a> {
         let ([s, q, k, v, g, beta], [kh, vh, kd, vd]) = (operands, dims);
         Ok(RawRule {
             s,
-            q,
-            k,
-            v,
-            g,
-            beta,
+            q: Some(Columns(q, 0)),
+            k: Columns(k, 0),
+            v: Columns(v, 0),
+            g: Columns(g, 0),
+            beta: Columns(beta, 0),
             heads: vh,
             shared_by: vh / kh,
             blocks: q.rows / BLOCK,
@@ -213,20 +232,32 @@ impl<'a> RawRule<'a> {
         [h, b]: [usize; 2],
         cols: &Range<usize>,
     ) -> Result<Vec<Entry>> {
-        let (kd, qk, gb) = (self.kd, h / self.shared_by * self.kd, h / 32 * 32);
-        let gates = (self.heads - gb).min(BLOCK);
+        let (kd, qk) = (self.kd, h / self.shared_by * self.kd);
         let v0 = h * self.vd + cols.start;
+        // The tile of a gate that holds the head's column, as wide as its tensor.
+        let gate = |Columns(t, first): Columns<'a>| {
+            let col = (first + h) / 32 * 32;
+            (Columns(t, 0), col, (t.cols - col).min(BLOCK))
+        };
+        let (g, beta) = (gate(self.g), gate(self.beta));
         let mut reads = Vec::with_capacity(5 * 3);
-        for (t, col, width, to, what) in [
-            (self.q, qk, kd, at.q_raw, "a block's Q"),
-            (self.k, qk, kd, at.k_raw, "a block's K"),
-            (self.v, v0, cols.len(), at.v_raw, "a block's V"),
-            (self.g, gb, gates, at.g_tile, "a block's g"),
-            (self.beta, gb, gates, at.beta_tile, "a block's beta"),
-        ] {
-            reads.extend(read_tiles(t, [b * BLOCK, col], [BLOCK, width], to, what)?);
+        let of = [
+            self.q.map(|q| (q, qk, kd, at.q_raw, "a block's Q")),
+            Some((self.k, qk, kd, at.k_raw, "a block's K")),
+            Some((self.v, v0, cols.len(), at.v_raw, "a block's V")),
+            Some((g.0, g.1, g.2, at.g_tile, "a block's g")),
+            Some((beta.0, beta.1, beta.2, at.beta_tile, "a block's beta")),
+        ];
+        for (Columns(t, first), col, width, to, what) in of.into_iter().flatten() {
+            let (from, extent) = ([b * BLOCK, first + col], [BLOCK, width]);
+            reads.extend(read_tiles(t, from, extent, to, what)?);
         }
         Ok(reads)
+    }
+
+    /// The columns of value head `h` in its tiles of `g` and `beta`.
+    fn gate_columns(&self, h: usize) -> [u32; 2] {
+        [self.g, self.beta].map(|Columns(_, first)| ((first + h) % BLOCK) as u32)
     }
 
     /// Block `b`'s outputs of head `h` in its columns `cols`, at `from`, written by token to `out`.
@@ -262,12 +293,14 @@ impl<'a> RawRule<'a> {
 /// - `v`: `[T, vh * vd_full]`
 /// - `g`, `beta`: `[T, vh]` (padding rows already masked to `0.0`)
 ///
-/// `dims` are `[kh, vh, kd, vd_full]`.
+/// `dims` are `[kh, vh, kd, vd_full]`. Of the last block the first `live` rows are tokens (all of them
+/// where it is [`BLOCK`]): what the others hold is not read, as if every operand were zeros there.
 pub fn delta_blocks_raw(
     alloc: &mut DramAlloc,
     operands: [&DramTensor; 6],
     s_out: Option<&DramTensor>,
     dims: [usize; 4],
+    live: usize,
     how: Arithmetic,
     units: usize,
 ) -> Result<(Work, Option<DramTensor>)> {
@@ -289,8 +322,14 @@ pub fn delta_blocks_raw(
     let s_out = s_out.or(fresh.as_ref()).expect("a state to write");
 
     let mut jobs = Vec::with_capacity(heads * split);
+    let (first, run) = at.operands(tiles, Part::Both);
+    let clear = (live < BLOCK)
+        .then(|| clear_dead_rows(first, run, live))
+        .transpose()?;
     for h in 0..heads {
-        let steps = raw_kernels(tiles, (h % 32) as u32, how)?;
+        let cols = rule.gate_columns(h);
+        let steps = raw_kernels(tiles, (cols, BLOCK), how)?;
+        let last = raw_kernels(tiles, (cols, live), how)?;
         for slice in 0..split {
             let cols = slice * vd..(slice + 1) * vd;
             let mut job = Vec::with_capacity(3 * steps.len() * rule.blocks);
@@ -304,12 +343,180 @@ pub fn delta_blocks_raw(
                 if b + 1 == rule.blocks {
                     writes.extend(rule.write_state(s_out, h, &cols, at.inner.s)?);
                 }
-                push_block(&mut job, LISTS, gather, steps.iter().cloned(), writes);
+                let mut of: Vec<Step> = Vec::with_capacity(1 + steps.len());
+                of.extend(clear.clone().filter(|_| b + 1 == rule.blocks));
+                let whole = b + 1 < rule.blocks;
+                of.extend(if whole { &steps } else { &last }.iter().cloned());
+                push_block(&mut job, LISTS, gather, of.into_iter(), writes);
             }
             crate::tensor::share_semaphore_init(&mut job);
             jobs.push(job);
         }
     }
     let desc = crate::graph::OpDesc::new("delta_wy_raw", operands, [&out, s_out]);
+    Ok((Work { desc, out, jobs }, fresh))
+}
+
+/// Tokens whose updates a state has not taken yet, and which of them it is to take.
+#[derive(Clone, Copy)]
+pub struct Held<'a> {
+    /// A block of rows, `K`, `V`, `g` and `beta` among its columns.
+    pub rows: &'a DramTensor,
+    /// The first of them that are tokens.
+    pub live: usize,
+    /// Their first columns; `K`'s and `V`'s a tile's first.
+    pub columns: [usize; 4],
+    /// `[32, 32]` booleans: a row set where the state is not to take the token, past the last one too.
+    pub refused: &'a DramTensor,
+}
+
+/// What [`delta_blocks_round`] settles and says.
+#[derive(Clone, Copy)]
+pub struct Round<'a> {
+    pub s: &'a DramTensor,
+    pub held: Held<'a>,
+    /// The next tokens' `[q, k, v, g, beta]`, as [`delta_blocks_raw`]'s, at most a block of rows, each
+    /// where it lies among its tensor's columns (`q`, `k` and `v` from a tile's first).
+    pub next: [Columns<'a>; 5],
+    /// Where the settled state goes; a tensor of its own if `None`.
+    pub s_out: Option<&'a DramTensor>,
+    /// `[kh, vh, kd, vd_full]`.
+    pub dims: [usize; 4],
+    pub how: Arithmetic,
+}
+
+/// Two of [`delta_blocks_raw`]'s calls as one op, the state read once: the state past the held tokens that
+/// were not refused is written, and what the next tokens (the first `live` rows of a block) say from there is
+/// the output, the state not taking them. The bits of the two calls.
+pub fn delta_blocks_round(
+    alloc: &mut DramAlloc,
+    round: &Round<'_>,
+    live: usize,
+    units: usize,
+) -> Result<(Work, Option<DramTensor>)> {
+    let &Round {
+        s,
+        held,
+        next: [q, k, v, g, beta],
+        s_out,
+        dims,
+        how,
+    } = round;
+    let [kh, vh, kd, vd_full] = dims;
+    (held.refused).expect("the tokens a round refuses", Elem::Bool)?;
+    for t in [Some(s), s_out].into_iter().flatten() {
+        t.expect("a round's state", Elem::F32)?;
+    }
+    let [k0, v0, g0, beta0] = held.columns.map(|first| Columns(held.rows, first));
+    let (key, value) = ((kh * kd, 32), (vh * vd_full, 32));
+    let of = [
+        (q, key),
+        (k, key),
+        (v, value),
+        (g, (vh, 1)),
+        (beta, (vh, 1)),
+        (k0, key),
+        (v0, value),
+        (g0, (vh, 1)),
+        (beta0, (vh, 1)),
+    ];
+    for (Columns(t, first), (width, step)) in of {
+        t.expect("a round's tokens", Elem::F32)?;
+        if t.rows != BLOCK || first % step != 0 || first + width > t.cols {
+            return Err(shape_error(format!(
+                "a round's {width} columns from {first} of [{}, {}]",
+                t.rows, t.cols
+            )));
+        }
+    }
+    let whole_heads = kh > 0 && vh > 0 && vh % kh == 0 && kd % 32 == 0 && vd_full % 32 == 0;
+    let states = [Some(s), s_out].into_iter().flatten();
+    if how.route != SrcRoute::Tf32FromFp32
+        || ![live, held.live].iter().all(|n| (1..=BLOCK).contains(n))
+        || !whole_heads
+        || states
+            .map(|t| [t.rows, t.cols])
+            .any(|t| t != [vh * kd, vd_full])
+        || [held.refused.rows, held.refused.cols] != [BLOCK, BLOCK]
+    {
+        return Err(shape_error(format!(
+            "a round of {live} tokens, {dims:?}, its state [{}, {}], route {:?}",
+            s.rows, s.cols, how.route
+        )));
+    }
+    let next = RawRule {
+        s,
+        q: Some(q),
+        k,
+        v,
+        g,
+        beta,
+        heads: vh,
+        shared_by: vh / kh,
+        blocks: 1,
+        kd,
+        vd: vd_full,
+    };
+    let settled = RawRule {
+        q: None,
+        k: k0,
+        v: v0,
+        g: g0,
+        beta: beta0,
+        ..next
+    };
+    let split = slices(vh, [kd, vd_full], units.max(1));
+    let vd = vd_full / split;
+    if !fits_raw([kd, vd]) {
+        return Err(shape_error(format!("raw [{kd}, {vd}] does not fit L1")));
+    }
+    let tiles = [kd / 32, vd / 32];
+    let at = plan_raw_slots(tiles).ok_or_else(|| shape_error("a raw job does not fit L1"))?;
+    let (first, run) = at.operands(tiles, Part::State);
+    let refuse = clear_refused(first, run, at.refused)?;
+    let (first, run) = at.operands(tiles, Part::Outputs);
+    let clear = (live < BLOCK)
+        .then(|| clear_dead_rows(first, run, live))
+        .transpose()?;
+
+    let out = DramTensor::alloc(alloc, BLOCK, vh * vd_full)?;
+    let fresh = match s_out {
+        Some(_) => None,
+        None => Some(DramTensor::alloc(alloc, s.rows, s.cols)?),
+    };
+    let s_out = s_out.or(fresh.as_ref()).expect("a state to write");
+    let mut jobs = Vec::with_capacity(vh * split);
+    for h in 0..vh {
+        let settling = raw_kernels(tiles, (settled.gate_columns(h), held.live), how)?;
+        let saying = raw_kernels(tiles, (next.gate_columns(h), live), how)?;
+        for slice in 0..split {
+            let cols = slice * vd..(slice + 1) * vd;
+            let mut job = Vec::new();
+            let mut gather = settled.read_state(h, &cols, at.inner.s)?.to_vec();
+            gather.extend(settled.read_block(&at, [h, 0], &cols)?);
+            let what = "a round's refused tokens";
+            gather.extend(read_tiles(
+                held.refused,
+                [0, 0],
+                [BLOCK; 2],
+                at.refused,
+                what,
+            )?);
+            let mut steps = vec![refuse.clone()];
+            steps.extend(Part::State.of(&settling));
+            let writes = settled.write_state(s_out, h, &cols, at.inner.s)?;
+            push_block(&mut job, LISTS, gather, steps.into_iter(), writes);
+
+            let gather = next.read_block(&at, [h, 0], &cols)?;
+            let mut steps = Vec::from_iter(clear.clone());
+            steps.extend(Part::Outputs.of(&saying));
+            let writes = next.write_block(&out, [h, 0], &cols, at.inner.o)?.to_vec();
+            push_block(&mut job, LISTS, gather, steps.into_iter(), writes);
+            crate::tensor::share_semaphore_init(&mut job);
+            jobs.push(job);
+        }
+    }
+    let reads = [s, held.rows, held.refused, q.0, k.0, v.0, g.0, beta.0];
+    let desc = crate::graph::OpDesc::new("delta_wy_round", reads, [&out, s_out]);
     Ok((Work { desc, out, jobs }, fresh))
 }

@@ -1,4 +1,6 @@
-use super::raw_kernels::{decay_masks_code, prep_g_beta_code, raw_kernels, G_SCAN_ROW};
+use super::raw_kernels::{
+    dead_rows_code, decay_masks_code, prep_g_beta_code, raw_kernels, G_SCAN_ROW,
+};
 use super::*;
 use crate::matmul::Fidelity;
 use crate::sfpu::interp::Vector;
@@ -40,7 +42,7 @@ fn prep_g_beta_and_decay_masks_match_host_formula() {
         let mut m = Vector::new();
         m.put_tile(sk::A_ROW as usize, &to_tile(&g_in));
         m.put_tile(sk::B_ROW as usize, &to_tile(&b_in));
-        m.run(&prep_g_beta_code(col, false).expand()).unwrap();
+        m.run(&prep_g_beta_code([col; 2], false).expand()).unwrap();
         let got_beta = from_tile(&m.tile(sk::B_ROW as usize));
         let got_scan = from_tile(&m.tile(G_SCAN_ROW as usize));
         let got_grow = from_tile(&m.tile(sk::OUT_ROW as usize));
@@ -119,8 +121,12 @@ fn prep_g_beta_and_decay_masks_match_host_formula() {
 
 #[test]
 fn raw_kernel_roles_fit_program_cache() {
-    let steps = raw_kernels([4, 2], 7, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into())
-        .expect("raw_kernels [4, 2]");
+    let steps = raw_kernels(
+        [4, 2],
+        ([7; 2], BLOCK),
+        (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
+    )
+    .expect("raw_kernels [4, 2]");
     for (si, step) in steps.iter().enumerate() {
         if let Step::Kernel { programs, .. } = step {
             for (ti, role) in programs.roles().iter().enumerate() {
@@ -132,6 +138,30 @@ fn raw_kernel_roles_fit_program_cache() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// Whatever a tile holds from row `live` on reads as zeros, and nothing before it changes.
+#[test]
+fn dead_rows_are_zeros_and_the_live_ones_untouched() {
+    let mut x = [0f32; 1024];
+    for (i, x) in x.iter_mut().enumerate() {
+        *x = match i % 7 {
+            0 => f32::NAN,
+            1 => f32::INFINITY,
+            2 => -0.0,
+            _ => (i as f32).sin(),
+        };
+    }
+    for live in 1..32 {
+        let mut m = Vector::new();
+        m.put_tile(sk::A_ROW as usize, &to_tile(&x));
+        m.run(&dead_rows_code(live).expand()).unwrap();
+        let got = from_tile(&m.tile(sk::OUT_ROW as usize));
+        for (i, (got, x)) in got.iter().zip(&x).enumerate() {
+            let want = if i / 32 < live { x.to_bits() } else { 0 };
+            assert_eq!(got.to_bits(), want, "live {live}, datum {i}");
         }
     }
 }

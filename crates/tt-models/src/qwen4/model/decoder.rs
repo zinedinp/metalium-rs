@@ -80,9 +80,9 @@ impl<B: Backend> StagedDecoder<B> for Qwen4<B> {
         len: usize,
         cache: &Qwen4Cache<B>,
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
-        let mut settled = cache.clone();
-        settled.set_state(self.settle_held(kept, cache));
-        self.held_pass(enter, start, rows, len, &settled).outputs()
+        let kept = Some(kept);
+        self.fixed(enter, rows, At::Held { start, kept }, None, len, cache)
+            .outputs()
     }
 
     fn guess(&self, chosen: Chosen<B>, len: usize, cache: &Qwen4Cache<B>) -> Guessed<B> {

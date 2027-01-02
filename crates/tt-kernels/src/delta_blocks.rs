@@ -67,7 +67,7 @@ mod tests;
 
 #[cfg(any(test, feature = "test-probes"))]
 pub use raw::probe_delta_wy_raw;
-pub use raw::{delta_blocks_raw, fits_raw};
+pub use raw::{delta_blocks_raw, delta_blocks_round, fits_raw, Columns, Held, Round};
 #[cfg(any(test, feature = "test-probes"))]
 pub use split::probe_delta_split;
 pub use split::{delta_blocks_split, SplitWork};
@@ -188,15 +188,22 @@ pub fn fits([kd, vd]: [usize; 2]) -> bool {
 
 /// A job's kernels: they name only L1 addresses, so every head of every call with the
 /// same tiles, route and fidelity shares them.
-fn kernels(tiles: [usize; 2], how: Arithmetic) -> Result<Arc<Vec<Step>>> {
-    static KEPT: KeptPrograms<([usize; 2], Arithmetic), Arc<Vec<Step>>> =
+///
+/// Of a block's rows the first `live` are tokens, the others zeros.
+fn kernels(tiles: [usize; 2], live: usize, how: Arithmetic) -> Result<Arc<Vec<Step>>> {
+    static KEPT: KeptPrograms<([usize; 2], usize, Arithmetic), Arc<Vec<Step>>> =
         KeptPrograms::new("delta block kernels");
-    KEPT.get_or_try_build((tiles, how), (), |keep, &(tiles, how), ()| {
-        build_kernels(keep, tiles, how).map(Arc::new)
+    KEPT.get_or_try_build((tiles, live, how), (), |keep, &(tiles, live, how), ()| {
+        build_kernels(keep, tiles, live, how).map(Arc::new)
     })
 }
 
-fn build_kernels(keep: &Keep, [kt, vt]: [usize; 2], how: Arithmetic) -> Result<Vec<Step>> {
+fn build_kernels(
+    keep: &Keep,
+    [kt, vt]: [usize; 2],
+    live: usize,
+    how: Arithmetic,
+) -> Result<Vec<Step>> {
     let at = plan_slots([kt, vt]).ok_or_else(|| shape_error("a job does not fit L1"))?;
     // The job's slots, up to its last: what the op reaches in `DATA` (as `delta_rule` notes its
     // own, so a busy unit's weight prefetch lands above them).
@@ -266,7 +273,7 @@ fn build_kernels(keep: &Keep, [kt, vt]: [usize; 2], how: Arithmetic) -> Result<V
     let tiles = kt + vt;
     let solve = Elementwise {
         operands: sk::Operands::Binary,
-        code: crate::code::Code::plain(crate::sfpu::solve::program()),
+        code: crate::code::Code::plain(crate::sfpu::solve::of_rows(live)),
         tiles,
         a: at.r,
         b: Some(at.a),
@@ -380,7 +387,7 @@ impl DeltaBlocks<'_> {
             None => Some(DramTensor::alloc(alloc, s.rows, s.cols)?),
         };
         let s_out = s_out.or(fresh.as_ref()).expect("a state to write");
-        let steps = kernels([kt, vt], how)?;
+        let steps = kernels([kt, vt], BLOCK, how)?;
         let heads = items.iter();
         let jobs = heads.map(|it| self.head(it, [&out, s_out], &at, &steps));
         let jobs = jobs.collect::<Result<Vec<Job>>>()?;

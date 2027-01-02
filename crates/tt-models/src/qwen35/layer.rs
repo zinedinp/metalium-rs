@@ -4,7 +4,7 @@ use burn::module::Module;
 use burn::nn::Linear;
 use burn::tensor::activation::silu;
 use burn::tensor::backend::Backend;
-use burn::tensor::{Bool, DType, Tensor};
+use burn::tensor::{Bool, DType, Int, Tensor};
 
 use super::attention::{GatedAttention, Reads};
 use super::config::Qwen35Config;
@@ -149,8 +149,7 @@ impl<B: Backend> Layer<B> {
                 (y, [conv.reshape([1, 1, past, c]), s])
             }
             (None, Some(attn)) => {
-                let reads = Reads::Prefix(at.write().later());
-                attn.forward_fixed(cfg, h, [a, b], at, reads, fast.online)
+                attn.forward_fixed(cfg, h, [a, b], at, Reads::Earlier, fast.online)
             }
             _ => unreachable!("a layer has one mixer"),
         };
@@ -158,20 +157,30 @@ impl<B: Backend> Layer<B> {
     }
 
     /// [`Self::forward_fixed`] of tokens that may yet be refused, for a DeltaNet's layer: the output, and
-    /// what the tokens would do to its `state`, which stays ([`GatedDeltaNet::forward_held`]).
+    /// what the tokens would do to its `state`, which stays ([`GatedDeltaNet::forward_held`]) but takes
+    /// what the round before, `settling`, kept.
     pub(super) fn forward_held(
         &self,
         cfg: &Qwen35Config,
         x: Tensor<B, 3>,
-        [conv, s]: [&Tensor<B, 4>; 2],
+        [conv, mut s]: [Tensor<B, 4>; 2],
+        settling: Option<Settling<'_, B>>,
         fast: Fast,
-    ) -> (Tensor<B, 3>, Tensor<B, 4>) {
+    ) -> (Tensor<B, 3>, Tensor<B, 4>, [Tensor<B, 4>; 2]) {
         let net = self.linear_attn.as_ref().expect("a DeltaNet");
         let h = self.input_layernorm.forward_as(x.clone(), self.operand);
         let [_, _, past, c] = conv.dims();
-        let conv = conv.clone().reshape([1, past, c]);
-        let (mixed, held) = net.forward_held(cfg, h, &conv, s, fast.blocks);
-        (self.mixed(x, mixed), held.unsqueeze_dim::<4>(1))
+        let mut conv = conv.reshape([1, past, c]);
+        let (mixed, held) = match settling {
+            Some((held, refused)) => {
+                let [_, _, t, w] = held.dims();
+                let held = held.clone().reshape([1, t, w]);
+                net.forward_round(cfg, h, &mut conv, &mut s, (held, refused), fast.blocks)
+            }
+            None => net.forward_held(cfg, h, &conv, &s, fast.blocks),
+        };
+        let state = [conv.reshape([1, 1, past, c]), s];
+        (self.mixed(x, mixed), held.unsqueeze_dim::<4>(1), state)
     }
 
     /// The stream after the layer: `x` and its mixer's output `mixed`, then the feed-forward of them.
@@ -198,6 +207,9 @@ pub(super) struct Fast {
 /// What a DeltaNet's pass leaves in its state ([`GatedDeltaNet::pass`]).
 #[derive(Clone, Copy)]
 pub(super) enum Rows<'a, B: Backend> {
+    /// Tokens that may yet be refused, after those of a round before (`[1, t, held_width]`) whose kept
+    /// ones the state takes first.
+    Round(&'a Tensor<B, 3>, &'a Refused<B>),
     /// Every row a token.
     Tokens,
     /// Padding after the tokens.
@@ -205,6 +217,33 @@ pub(super) enum Rows<'a, B: Backend> {
     /// Tokens that may yet be refused: the state stays, the updates are returned.
     Held,
 }
+
+/// A round's tokens that were not kept, for the DeltaNets that settle it ([`GatedDeltaNet::forward_round`]).
+pub(crate) struct Refused<B: Backend> {
+    /// The round's rows (`[t]`), and the last one kept (`[1]`, -1 for none).
+    pub(super) rows: Tensor<B, 1, Int>,
+    pub(super) last: Tensor<B, 1, Int>,
+    /// As [`Padding`]'s.
+    pub(super) conv_rows: crate::short_conv::Carry<B>,
+    /// `[32, 32]`: set in the rows past the last kept.
+    pub(super) tile: Tensor<B, 2, Bool>,
+}
+
+impl<B: Backend> Refused<B> {
+    /// They as padding after the kept ones.
+    pub(super) fn padding(&self, cfg: &Qwen35Config) -> Padding<B> {
+        let [t] = self.rows.dims();
+        let past = self.rows.clone().greater(self.last.clone().expand([t]));
+        Padding {
+            rows: past.reshape([1, t, 1]).expand([1, t, cfg.linear_v_heads]),
+            conv_rows: self.conv_rows.clone(),
+        }
+    }
+}
+
+/// A round before, for a DeltaNet to settle: its tokens' updates (`[1, 1, t, held_width]`), and which of
+/// them were refused.
+pub(super) type Settling<'a, B> = (&'a Tensor<B, 4>, &'a Refused<B>);
 
 /// A padded chunk's rows past the prompt, for a DeltaNet ([`GatedDeltaNet::forward`]).
 #[derive(Clone, Debug)]

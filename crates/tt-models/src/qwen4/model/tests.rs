@@ -340,6 +340,8 @@ fn a_pass_of_guesses_leaves_what_its_kept_tokens_do() {
         for p in 0..primed {
             step(&mut cache, p);
         }
+        // The same rounds, each settling the one before it in its own pass.
+        let mut joined = (cache.clone(), 0);
         let (mut p, mut worst) = (primed, 0.0f32);
         for (round, &kept) in kept_of.iter().enumerate() {
             let mut tokens = fed[p..p + T].to_vec();
@@ -348,10 +350,18 @@ fn a_pass_of_guesses_leaves_what_its_kept_tokens_do() {
             }
             let host = rows(&fed[..p], &tokens);
             let enter = Enter::Tokens(ids(&tokens));
-            let pass = model.held_pass(enter, at(p), Some(host), len, &cache);
+            let pass = model.held_pass(enter, at(p), Some(host.clone()), len, &cache);
             let (logits, state) = pass.outputs();
             cache.set_state(state);
             let logits = values(logits);
+            let (enter, before) = (Enter::Tokens(ids(&tokens)), at(joined.1));
+            let (same, state) = model.round_from(enter, at(p), before, Some(host), len, &joined.0);
+            joined.0.set_state(state);
+            assert_eq!(
+                values(same),
+                logits,
+                "round {round} settling the one before"
+            );
             let vocab = SPARSE_TOY.mixer.vocab;
             assert_eq!(logits.len(), T * vocab);
             for i in 0..kept {
@@ -359,6 +369,7 @@ fn a_pass_of_guesses_leaves_what_its_kept_tokens_do() {
                 worst = worst.max(largest_difference(got, &steps[p + i]));
             }
             let counted = kept - usize::from(short == Some(round));
+            joined.1 = counted;
             cache.set_state(model.settle_held(at(counted), &cache));
             p += kept;
         }

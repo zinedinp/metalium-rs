@@ -211,6 +211,7 @@ pub(crate) fn attention_online_rows(
                     v: bv.at,
                     row: if ms[2] == 1 { 0 } else { tr },
                     blocks: (0..nb).map(|blk| blk * lb).collect(),
+                    lb: None,
                     o: heads,
                     partial: None,
                 });

@@ -10,9 +10,9 @@ use crate::server::engine::{
 use crate::server::Engine;
 use crate::server::{
     AttentionOperands, Batch, BlockArg, BoundedAttention, BoundedSegment, BufferId, CardEngine,
-    DeltaJobs, DramBuffers, EngineSnapshot, EngineTrace, Float, GenericTraceRun, HalfCast,
-    InputPayload, MatmulArg, OnlineAttention, OutputKind, PartialsAttention, PartialsOperands,
-    Rounding, RowGroup, RowsAttention, SessionSlot, TraceRun, Update,
+    DeltaJobs, DeltaRound, DramBuffers, EngineSnapshot, EngineTrace, Float, GenericTraceRun,
+    HalfCast, InputPayload, MatmulArg, OnlineAttention, OutputKind, PartialsAttention,
+    PartialsOperands, Rounding, RowGroup, RowsAttention, SessionSlot, TraceRun, Update,
 };
 use crate::MatmulMode;
 use std::ops::DerefMut;
@@ -277,6 +277,22 @@ where
         let how = (self.route, self.fidelity).into();
         self.buffers
             .delta_blocks_raw(&mut *self.session, operands, update, dims, how, self.budget)
+    }
+    fn delta_blocks_round(
+        &mut self,
+        operands: [BufferId; 8],
+        update: Update,
+        round: DeltaRound,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let how = (self.route, self.fidelity).into();
+        self.buffers.delta_blocks_round(
+            &mut *self.session,
+            operands,
+            update,
+            round,
+            how,
+            self.budget,
+        )
     }
     fn attention_rows(
         &mut self,

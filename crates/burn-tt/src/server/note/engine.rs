@@ -15,9 +15,9 @@ use crate::server::engine::{
 };
 use crate::server::{
     unsupported, AttentionOperands, BlockArg, BoundedAttention, BoundedSegment, BufferId,
-    DeltaJobs, Engine, Float, GroupedFilter, GroupedMoe, GroupedProduct, HalfCast, IndexShape,
-    MatmulArg, NormBlocks, OnlineAttention, PartialsAttention, PartialsOperands, PowArg, Rounding,
-    RoutedProduct, RowsAttention, SortedBuffers, Update, Zeros,
+    DeltaJobs, DeltaRound, Engine, Float, GroupedFilter, GroupedMoe, GroupedProduct, HalfCast,
+    IndexShape, MatmulArg, NormBlocks, OnlineAttention, PartialsAttention, PartialsOperands,
+    PowArg, Rounding, RoutedProduct, RowsAttention, SortedBuffers, Update, Zeros,
 };
 
 /// A buffer an op made, with its `[rows, cols]`.
@@ -344,6 +344,7 @@ noted!(AttentionOps {
         operands: [BufferId; 8], update: Update, jobs: &DeltaJobs<tt_kernels::delta_blocks::Item>,
     ) -> Vec<Made>;
     delta_blocks_raw(operands: [BufferId; 6], update: Update, dims: [usize; 4]) -> Vec<Made>;
+    delta_blocks_round(operands: [BufferId; 8], update: Update, round: DeltaRound) -> Vec<Made>;
     attention_rows(
         of: AttentionOperands, sinks: Option<[BufferId; 2]>, asked: &RowsAttention,
     ) -> Made;

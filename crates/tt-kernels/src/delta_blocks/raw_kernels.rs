@@ -52,13 +52,13 @@ fn pack_one_tile(pack: &mut Vec<tensix_isa::isa::Instruction>, dst: u32, row: u3
 ///   - `OUT_ROW`: `grow` (`exp(G[i])`)
 ///   - `C_ROW`: `gamma` (`exp(G[31])`)
 ///   - `SPILL_ROW`: `tail` (`exp(G[31] - G[i])`)
-pub(crate) fn prep_g_beta_code(col: u32, skip_decay: bool) -> crate::code::Code {
+pub(crate) fn prep_g_beta_code([g_col, beta_col]: [u32; 2], skip_decay: bool) -> crate::code::Code {
     use crate::sfpu::{Format, LReg, LoopPolicy, Program};
     use sk::{A_ROW, B_ROW, C_ROW, OUT_ROW, SPILL_ROW};
     let mut p = Program::with_policy(LoopPolicy::Replay);
-    // 1. Broadcast `beta[:, col]` in `B_ROW` and `g[:, col]` in `A_ROW`.
-    p.broadcast_col(B_ROW, col);
-    p.broadcast_col(A_ROW, col);
+    // 1. Broadcast the head's column of `beta` in `B_ROW` and of `g` in `A_ROW`.
+    p.broadcast_col(B_ROW, beta_col);
+    p.broadcast_col(A_ROW, g_col);
 
     // 2. Inclusive sum scan along rows `0..32` on col-half 0 (identical across all cols).
     //    Matches `sfpu::scan::ScanOp::Sum`'s exact `transpose4` + `add` order.
@@ -238,15 +238,16 @@ pub(crate) fn decay_masks_code(skip_decay: bool) -> crate::code::Code {
     p.finish_code()
 }
 
-/// K0a (`prep_g_beta`): a block's `beta` and running gate sums, for a head in column `col` of their tiles.
-fn prep_g_beta_step(keep: &Keep, at: &RawSlots, col: u32, skip_decay: bool) -> Result<Step> {
+/// K0a (`prep_g_beta`): a block's `beta` and running gate sums, for a head in the columns `cols` of the
+/// tiles of `g` and `beta`.
+fn prep_g_beta_step(keep: &Keep, at: &RawSlots, cols: [u32; 2], skip_decay: bool) -> Result<Step> {
     let planned = sk::plan_layout(1, sk::Operands::Binary).map_err(shape_error)?;
     let mut roles = SfpuRoles::new(at.g_tile, planned.sems);
     roles.unpacks(None, |unpack| {
         unpack.unpack_tile(RAW_A_GPR, at.g_tile, sk::A_ROW);
         unpack.unpack_tile(RAW_B_GPR, at.beta_tile, sk::B_ROW);
     });
-    roles.computes(None, |math| math.code(&prep_g_beta_code(col, skip_decay)));
+    roles.computes(None, |math| math.code(&prep_g_beta_code(cols, skip_decay)));
     roles.packs(None, |pack| {
         for (to, row) in [
             (at.beta_col, sk::B_ROW),
@@ -362,19 +363,21 @@ fn transpose_kdt_step(
     Ok(Step::kernel(keep.plain([unpack, math, pack]), init, None))
 }
 
-/// The 17 kernels of [`delta_blocks_raw`] that no head's column is in.
+/// The 17 kernels of [`delta_blocks_raw`] that no head's column is in, for a block whose first `live` rows are
+/// tokens.
 ///
 /// [`delta_blocks_raw`]: super::delta_blocks_raw
 fn raw_shared_kernels(
     [kt, vt]: [usize; 2],
+    live: usize,
     how: Arithmetic,
     skip_decay: bool,
 ) -> Result<Arc<Vec<Step>>> {
-    type Key = ([usize; 2], Arithmetic, bool);
+    type Key = ([usize; 2], usize, Arithmetic, bool);
     static KEPT: KeptPrograms<Key, Arc<Vec<Step>>> = KeptPrograms::new("raw delta block kernels");
-    let key = ([kt, vt], how, skip_decay);
+    let key = ([kt, vt], live, how, skip_decay);
     KEPT.get_or_try_build(key, (), |keep, k, ()| {
-        let &([kt, vt], how, skip_decay) = k;
+        let &([kt, vt], live, how, skip_decay) = k;
         let at =
             plan_raw_slots([kt, vt]).ok_or_else(|| shape_error("a raw job does not fit L1"))?;
         crate::l1::note_planned_top(
@@ -476,40 +479,151 @@ fn raw_shared_kernels(
             planned_1.init,
         )?;
 
-        let inner = kernels([kt, vt], how)?;
+        let inner = kernels([kt, vt], live, how)?;
         let mut all = vec![masks, kbeta, rw, ru, qg, kd_tmp, ap_mm, mask_a, mask_p, kdt];
         all.extend(inner.iter().cloned());
         Ok(Arc::new(all))
     })
 }
 
-/// The kernels of a block of [`delta_blocks_raw`], in order, for a head in column `col` of the tiles
-/// of `g` and `beta`: the first is that column's own, the others [`raw_shared_kernels`].
+/// The kernels of a block of [`delta_blocks_raw`], in order, for a head in the columns `cols` of the tiles
+/// of `g` and `beta`: the first is those columns' own, the others [`raw_shared_kernels`].
 ///
 /// [`delta_blocks_raw`]: super::delta_blocks_raw
 fn build_raw_kernels(
     keep: &Keep,
     [kt, vt]: [usize; 2],
-    col: u32,
+    (cols, live): ([u32; 2], usize),
     how: Arithmetic,
     skip_decay: bool,
 ) -> Result<Vec<Step>> {
     let at = plan_raw_slots([kt, vt]).ok_or_else(|| shape_error("a raw job does not fit L1"))?;
-    let prep_g = prep_g_beta_step(keep, &at, col, skip_decay)?;
-    let shared = raw_shared_kernels([kt, vt], how, skip_decay)?;
+    let prep_g = prep_g_beta_step(keep, &at, cols, skip_decay)?;
+    let shared = raw_shared_kernels([kt, vt], live, how, skip_decay)?;
     let mut all = Vec::with_capacity(1 + shared.len());
     all.push(prep_g);
     all.extend(shared.iter().cloned());
     Ok(all)
 }
 
-pub(super) fn raw_kernels(tiles: [usize; 2], col: u32, how: Arithmetic) -> Result<Arc<Vec<Step>>> {
-    type Key = ([usize; 2], u32, Arithmetic, bool);
+///
+/// The first `live` rows of the block are tokens, the others zeros ([`clear_dead_rows`]).
+pub(super) fn raw_kernels(
+    tiles: [usize; 2],
+    (cols, live): ([u32; 2], usize),
+    how: Arithmetic,
+) -> Result<Arc<Vec<Step>>> {
+    type Key = ([usize; 2], ([u32; 2], usize), Arithmetic, bool);
     static KEPT: KeptPrograms<Key, Arc<Vec<Step>>> =
         KeptPrograms::new("raw delta block kernels by column");
-    let key = (tiles, col, how, probing_raw());
+    let key = (tiles, (cols, live), how, probing_raw());
     KEPT.get_or_try_build(key, (), |keep, k, ()| {
-        let &(tiles, col, how, skip_decay) = k;
-        build_raw_kernels(keep, tiles, col, how, skip_decay).map(Arc::new)
+        let &(tiles, head, how, skip_decay) = k;
+        build_raw_kernels(keep, tiles, head, how, skip_decay).map(Arc::new)
     })
+}
+
+/// What a block's tokens are there for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Part {
+    Both,
+    /// The state they leave; their `Q` is not read.
+    State,
+    /// What they say, the state not taking them.
+    Outputs,
+}
+
+impl Part {
+    /// The kernels of [`raw_kernels`] the part needs, in order.
+    pub(super) fn of(self, all: &[Step]) -> impl Iterator<Item = Step> + '_ {
+        // `prep_g`, `masks`, `kbeta`, `rw`, `ru`, `qg`, `kd_tmp`, `ap`, `mask_a`, `mask_p`, `kdt`, the
+        // solve, `ws`, `sub`, `o`, `decay`, `outer` and `add`.
+        const ALL: usize = 18;
+        assert_eq!(all.len(), ALL, "a raw block's kernels");
+        let skipped: &[usize] = match self {
+            Part::Both => &[],
+            Part::State => &[5, 9, 14],
+            Part::Outputs => &[6, 10, 15, 16, 17],
+        };
+        let kept = (0..ALL).filter(|i| !skipped.contains(i));
+        kept.map(|i| all[i].clone())
+    }
+}
+
+/// The math program of [`clear_dead_rows`]: a tile whose rows from `live` on are zeros.
+pub(super) fn dead_rows_code(live: usize) -> crate::code::Code {
+    use crate::sfpu::{Cond, Format, LReg, LoopPolicy, Program};
+    use sk::{A_ROW, OUT_ROW};
+    let mut p = Program::with_policy(LoopPolicy::Unrolled);
+    // At least 0 in the lane rows from `live` on of the row group it falls in (`LANE_X2` is `16 k` and up
+    // in lane row `k`).
+    p.iadd_imm(LReg::LANE_X2, -16 * (live % 4) as i32, LReg::L1);
+    for g in 0..8 {
+        let first = 4 * g;
+        for half in [0u32, 2, 16, 18] {
+            let at = 32 * (g as u32 / 4) + 4 * (g as u32 % 4) + half;
+            if first >= live {
+                p.store(LReg::ZERO, Format::Int32, OUT_ROW + at);
+                continue;
+            }
+            p.load(LReg::L0, Format::Int32, A_ROW + at);
+            if first + 4 > live {
+                p.if_(Cond::Gte0(LReg::L1), |p| p.mov(LReg::ZERO, LReg::L0));
+            }
+            p.store(LReg::L0, Format::Int32, OUT_ROW + at);
+        }
+    }
+    p.finish_code()
+}
+
+/// Zeros in the rows from `live` (1 to 31) on of the `tiles` slots from `first`.
+pub(super) fn clear_dead_rows(first: u32, tiles: usize, live: usize) -> Result<Step> {
+    static KEPT: KeptPrograms<(u32, usize, usize), Step> =
+        KeptPrograms::new("raw delta block dead rows");
+    KEPT.get_or_try_build(
+        (first, tiles, live),
+        (),
+        |keep, &(first, tiles, live), ()| {
+            let clear = laid::Elementwise {
+                operands: sk::Operands::Unary,
+                code: dead_rows_code(live),
+                tiles,
+                a: first,
+                b: None,
+                c: None,
+                out: first,
+                takes_b: laid::TakesB::Each,
+            };
+            clear.step(keep, None).map_err(shape_error)
+        },
+    )
+}
+
+/// Zeros in the rows of the `tiles` slots from `first` where the tile of booleans at `refused` is set.
+pub(super) fn clear_refused(first: u32, tiles: usize, refused: u32) -> Result<Step> {
+    static KEPT: KeptPrograms<(u32, usize, u32), Step> =
+        KeptPrograms::new("raw delta block refused rows");
+    KEPT.get_or_try_build(
+        (first, tiles, refused),
+        (),
+        |keep, &(first, tiles, refused), ()| {
+            let (kind, whole) = (
+                crate::sfpu::ops::kind_sfpu::MASK_FILL,
+                crate::sfpu::Scope::TILE,
+            );
+            let (operands, code) =
+                laid::code_of(kind, [0.0; 2], Broadcast::None, whole).map_err(shape_error)?;
+            let clear = laid::Elementwise {
+                operands,
+                code,
+                tiles,
+                a: first,
+                b: Some(refused),
+                c: None,
+                out: first,
+                takes_b: laid::TakesB::One,
+            };
+            clear.step(keep, None).map_err(shape_error)
+        },
+    )
 }

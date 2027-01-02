@@ -22,8 +22,13 @@ pub(crate) enum At<B: Backend> {
         mask: bool,
     },
     /// Tokens from `start` (`[1]`, not 0) that may yet be refused
-    /// ([`GatedDeltaNet::forward_held`](super::GatedDeltaNet::forward_held)).
-    Held { start: Tensor<B, 1, Int> },
+    /// ([`GatedDeltaNet::forward_held`](super::GatedDeltaNet::forward_held)). After a pass of such tokens
+    /// whose updates the recurrent states do not have yet, `kept` (`[1]`, 0 to all) says how many of them
+    /// those take first ([`GatedDeltaNet::forward_round`](super::GatedDeltaNet::forward_round)).
+    Held {
+        start: Tensor<B, 1, Int>,
+        kept: Option<Tensor<B, 1, Int>>,
+    },
 }
 
 impl<B: Backend> Qwen35<B> {
@@ -112,6 +117,8 @@ impl<B: Backend> Qwen35<B> {
             .as_ref()
             .map_or_else(Vec::new, super::super::kv_cache::FixedCache::state);
         let holds = matches!(at, At::Held { .. });
+        let refused = cache.refused(cfg, &at, self.held_rows);
+        let rounds = refused.as_ref().and(cache.guessing.as_ref());
         let (mut kv_new, mut rec_new) = (Vec::with_capacity(kv.len()), Vec::new());
         let mut held = Vec::new();
         let (mut kv_at, mut rec_at) = (0, 0);
@@ -124,10 +131,11 @@ impl<B: Backend> Qwen35<B> {
                 (recurrent[rec_at - 2].clone(), recurrent[rec_at - 1].clone())
             };
             if holds && layer.linear_attn.is_some() {
-                let (y, updates) = layer.forward_held(cfg, x, [&a, &b], fast);
+                let settling = rounds.map(|r| &r.held[held.len()]).zip(refused.as_ref());
+                let (y, updates, state) = layer.forward_held(cfg, x, [a, b], settling, fast);
                 x = y;
                 held.push(updates);
-                rec_new.extend([a, b]);
+                rec_new.extend(state);
                 continue;
             }
             let (y, [a, b]) = layer.forward_fixed(cfg, x, [a, b], &at_all, fast);
@@ -348,10 +356,9 @@ impl<B: Backend> FixedShapeDecoder<B> for Qwen35<B> {
         len: usize,
         cache: &HybridCache<B>,
     ) -> (Tensor<B, 2>, Vec<Tensor<B, 4>>) {
-        let mut settled = cache.clone();
-        settled.set_state(self.settle_held(kept, cache));
         let (x, _) = self.entered(tokens, None, rows);
-        self.fixed(x, At::Held { start }, None, len, &settled)
+        let kept = Some(kept);
+        self.fixed(x, At::Held { start, kept }, None, len, cache)
     }
 
     fn settled(&self, kept: Tensor<B, 1, Int>, cache: &HybridCache<B>) -> Vec<Tensor<B, 4>> {
@@ -457,7 +464,7 @@ impl<B: Backend> StagedDecoder<B> for Qwen35<B> {
         let (next, _) = self.entered(tokens, None, rows);
         let [_, t, hidden] = next.dims();
         let seen = g.seen.clone().reshape([1, t, hidden]);
-        let (at, _) = cache.fixed_at(cfg, &At::Held { start }, t, len, true);
+        let (at, _) = cache.fixed_at(cfg, &At::Held { start, kept: None }, t, len, true);
         let next = next.cast(seen.dtype());
         let (own, kv) =
             mtp.forward_fixed(cfg, [seen, next], g.kv.layer(0).into(), &at, self.fast());

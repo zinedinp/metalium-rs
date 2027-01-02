@@ -6,9 +6,9 @@ use burn::tensor::{Bool, DType, Int, Tensor};
 use super::config::Qwen35Config;
 use super::delta_net::GatedDeltaNet;
 use super::fixed::At;
-use super::layer::{FixedAt, Padding};
+use super::layer::{FixedAt, Padding, Refused};
 use crate::generate::FixedShapeCache;
-use crate::kv_cache::{CacheLayout, FixedCache};
+use crate::kv_cache::{Behind, CacheLayout, FixedCache};
 use crate::rope::Rope;
 
 /// Qwen3.5's state for fixed-shape steps ([`crate::generate::FixedShapeDecoder`]): a
@@ -45,6 +45,8 @@ pub(super) struct Guessing<B: Backend> {
     /// The normed states a guess is made from (`[1, 1, held_rows, hidden]`, F32): the rows of a held
     /// pass, or in each row a chunk's last token's, a step's one or the guesser's own last.
     pub(super) seen: Tensor<B, 4>,
+    /// What a held pass's mask is made of, where it reads one tile row a head.
+    behind: Option<Behind<B>>,
 }
 
 impl<B: Backend> Guessing<B> {
@@ -160,6 +162,8 @@ impl<B: Backend> HybridCache<B> {
                 false => FixedCache::zeros_in(1, layout, self.max_len, kv, &device),
             },
             seen: zeros(cfg.hidden),
+            behind: super::attention::round_rows(cfg, rows, self.max_len)
+                .map(|rows| Behind::new(rows, self.max_len, &device)),
         });
         self
     }
@@ -200,11 +204,16 @@ impl<B: Backend> HybridCache<B> {
                     false => kv.step_write_rows(position.clone(), len),
                 }),
             ),
-            At::Chunk { start, .. } | At::Held { start } => match &self.kv {
+            At::Chunk { start, .. } | At::Held { start, .. } => match &self.kv {
                 Some(kv) => {
                     let (write, own) = match masked {
                         true => kv.chunk_write_within(start.clone(), t, len),
                         false => kv.chunk_write_rows(start.clone(), t, len),
+                    };
+                    let behind = self.guessing.as_ref().and_then(|g| g.behind.as_ref());
+                    let write = match (at, behind) {
+                        (At::Held { .. }, Some(behind)) => write.with_behind(start.clone(), behind),
+                        _ => write,
                     };
                     (own, Some(write))
                 }
@@ -262,6 +271,28 @@ impl<B: Backend> HybridCache<B> {
                 .expand([1, t, cfg.linear_v_heads]),
             conv_rows: crate::short_conv::carry(&self.positions, last, cfg.conv_kernel - 1),
         }
+    }
+
+    /// Of the held pass of `t` tokens before one at `at`, those that were not kept; `None` with nothing of it
+    /// pending.
+    pub(crate) fn refused(&self, cfg: &Qwen35Config, at: &At<B>, t: usize) -> Option<Refused<B>> {
+        let At::Held {
+            kept: Some(kept), ..
+        } = at
+        else {
+            return None;
+        };
+        let last = kept.clone().sub_scalar(1);
+        let rows = Tensor::<B, 1, Int>::arange(0..32, &last.device());
+        Some(Refused {
+            rows: self.positions.clone().narrow(0, 0, t),
+            conv_rows: crate::short_conv::carry(&self.positions, &last, cfg.conv_kernel - 1),
+            tile: rows
+                .reshape([32, 1])
+                .expand([32, 32])
+                .greater(last.clone().reshape([1, 1]).expand([32, 32])),
+            last,
+        })
     }
 
     /// The rotary table every position's rows are selected from.

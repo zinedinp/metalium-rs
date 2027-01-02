@@ -38,11 +38,11 @@ mod plan;
 mod probe;
 mod rows;
 
-pub(crate) use online::merges_in_turn;
 pub use online::{
     attention_online, attention_online_merge, online_fits, online_merges, online_partial_cols,
     OnlineChain, OnlineHeads, OnlineMerge, TrimFault,
 };
+pub(crate) use online::{even_blocks, merges_in_turn};
 #[cfg(any(test, feature = "test-probes"))]
 pub use online::{probe_attn_trim_wrong, probe_online_merge_drop_last};
 pub use partials::{

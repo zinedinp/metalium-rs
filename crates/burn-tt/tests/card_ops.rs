@@ -18,8 +18,8 @@ use burn_tensor::{Bool, Int, Tensor, TensorData};
 use burn_tt::engine::*;
 use burn_tt::{
     attach, with_numerics, AttentionOperands, BlockArg, BlockMove, BoundedAttention, BoundedBias,
-    BoundedKeys, BoundedSegment, BufferId, ConvEpilogue, DeltaJobs, DenseRows, Elem, Float,
-    GroupedFilter, GroupedMoe, GroupedProduct, IndexShape, MatmulArg, NormBlocks, NormScale,
+    BoundedKeys, BoundedSegment, BufferId, ConvEpilogue, DeltaJobs, DeltaRound, DenseRows, Elem,
+    Float, GroupedFilter, GroupedMoe, GroupedProduct, IndexShape, MatmulArg, NormBlocks, NormScale,
     Numerics, OnlineAttention, PartialsAttention, PartialsOperands, RoutedProduct, RowsAttention,
     Tt, TtBackend, TtDevice, TtError, Update, WindowRows, Zeros,
 };
@@ -361,6 +361,12 @@ impl AttentionOps for Recorder {
     fn delta_blocks_raw(&mut self, x: [BufferId; 6], update: Update, dims: [usize; 4]) -> Made2 {
         let made = [self.dims[&x[3]], self.dims[&x[0]]];
         Ok(self.makes("delta_blocks_raw", (x, update, dims), &made))
+    }
+
+    fn delta_blocks_round(&mut self, x: [BufferId; 8], update: Update, round: DeltaRound) -> Made2 {
+        let [_, vh, _, vd] = round.dims;
+        let made = [[self.dims[&x[3]][0], vh * vd], self.dims[&x[0]]];
+        Ok(self.makes("delta_blocks_round", (x, update, round), &made))
     }
 
     fn attention_rows(

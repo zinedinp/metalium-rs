@@ -201,7 +201,7 @@ pub fn causal_conv<B: burn_backend::Backend>(
 /// else as a plain matrix ([`super::plain_dram`], which materialises a view), its window all of it.
 /// The conv and its carry read the window through the buffer's own reference
 /// (`tt_kernels::causal_conv::Cols`), so a slice costs no copy.
-fn column_window(t: &TtTensor) -> (DramRef, Option<tt_kernels::causal_conv::Cols>) {
+pub(super) fn column_window(t: &TtTensor) -> (DramRef, Option<tt_kernels::causal_conv::Cols>) {
     let shape = t.shape().to_vec();
     let window = super::block_view(t).and_then(|(v, [rows, cols])| {
         let plain = crate::views::plain_strides(&shape);

@@ -71,8 +71,8 @@ pub use fixed::UnmaskedPadding;
 pub use hybrid_cache::HybridCache;
 pub(crate) use hybrid_cache::Kept;
 use layer::Fast;
-pub(crate) use layer::FixedAt;
 pub use layer::Layer;
+pub(crate) use layer::{FixedAt, Refused};
 pub use norm::GatedNorm;
 pub use streamed::{guesser_cache, is_embed_table};
 

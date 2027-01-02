@@ -5,7 +5,7 @@ mod choices;
 mod moe;
 
 pub use attention::{
-    AttentionOperands, BoundedAttention, DeltaJobs, OnlineAttention, PartialsAttention,
+    AttentionOperands, BoundedAttention, DeltaJobs, DeltaRound, OnlineAttention, PartialsAttention,
     PartialsOperands, RowsAttention,
 };
 

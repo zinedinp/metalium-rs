@@ -172,6 +172,30 @@ impl<T: Transport> Session<T> {
                 let mut merges = Vec::new();
                 let mut piece = 0;
                 for c in &chains[whole..] {
+                    // A chain with units to spare is cut by keys, in as few blocks as fit: each costs its own
+                    // combine, and blocks dealt unevenly leave most units waiting for a few.
+                    let fits =
+                        |lb| crate::attention::online_fits([d, lb, dv], c.q.len(), of.k.elem);
+                    let even = few
+                        .then(|| crate::attention::even_blocks(c, lb, spread / extra, fits))
+                        .flatten();
+                    if let Some(runs) = even.filter(|runs| runs.len() > 1) {
+                        merges.push(crate::attention::OnlineMerge {
+                            pieces: (piece..piece + runs.len()).collect(),
+                            o: c.o.clone(),
+                            into: None,
+                        });
+                        for (blocks, keys) in runs {
+                            cut.push(crate::attention::OnlineChain {
+                                blocks,
+                                lb: Some(keys),
+                                partial: Some(piece),
+                                ..c.clone()
+                            });
+                            piece += 1;
+                        }
+                        continue;
+                    }
                     let n = (spread / extra).min(c.blocks.len());
                     if n < 2 {
                         cut.push(c.clone());
@@ -225,6 +249,13 @@ impl<T: Transport> Session<T> {
             });
             let out = self.execute_on(work?, units, budget)?;
             let turns = crate::attention::merges_in_turn(merges, units);
+            // Over the last piece's blocks: the merges' kernels are then its own, in its slots, and a unit
+            // holds them once.
+            let last = chains.last().and_then(|c| c.lb).unwrap_or(lb);
+            let merging = crate::attention::OnlineHeads {
+                dims: [d, last, dv],
+                ..*heads
+            };
             for (p, merges) in partials
                 .iter()
                 .flat_map(|p| turns.iter().map(move |m| (p, m)))
@@ -236,7 +267,7 @@ impl<T: Transport> Session<T> {
                     merges,
                     g,
                     of.k.elem,
-                    heads,
+                    &merging,
                     merge_units,
                 )
                 .and_then(|(jobs, desc)| self.submit_jobs_on(jobs, desc, merge_units, budget));

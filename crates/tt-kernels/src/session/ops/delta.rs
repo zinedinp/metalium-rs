@@ -2,11 +2,20 @@
 
 use tt_device::Transport;
 
-use crate::delta_blocks::DeltaBlocks;
+use crate::delta_blocks::{Columns, DeltaBlocks, Round};
 use crate::delta_rule::DeltaRule;
 use crate::matmul::Arithmetic;
 use crate::session::Session;
 use crate::tensor::{self, DramTensor, TensorError};
+
+/// The raw rule's operands but the state, `[q, k, v, g, beta]`, as their whole tiles.
+fn whole_blocks(operands: &[&DramTensor; 6]) -> Result<Vec<DramTensor>, TensorError> {
+    let whole = |t: &&DramTensor| {
+        let rows = t.rows.next_multiple_of(crate::delta_blocks::BLOCK);
+        t.tiles_view(rows, t.cols)
+    };
+    operands[1..].iter().map(whole).collect()
+}
 
 impl<T: Transport> Session<T> {
     /// The Gated DeltaNet's delta rule, as one op: `rule`'s output (padding undefined), and its state
@@ -78,6 +87,57 @@ impl<T: Transport> Session<T> {
         Ok((out, fresh))
     }
 
+    /// A round of tokens that may yet be refused, as one op ([`crate::delta_blocks::delta_blocks_round`]):
+    /// what its next tokens say, token-major, and the settled state where the round names no tensor for it.
+    pub fn delta_blocks_round_with(
+        &mut self,
+        round: &Round<'_>,
+        budget: u64,
+    ) -> Result<(DramTensor, Option<DramTensor>), TensorError> {
+        use crate::delta_blocks::BLOCK;
+        let ([_, vh, kd, vd], held) = (round.dims, round.held);
+        let live = round.next[0].0.rows;
+        if held.rows.rows > BLOCK || live > BLOCK || round.next.iter().any(|t| t.0.rows != live) {
+            return Err(TensorError::Shape(format!(
+                "a delta rule's round of {live} tokens after {}: at most {BLOCK} each",
+                held.rows.rows
+            )));
+        }
+        let spread = self.spread_for(vh * 3 * (kd / 32) * (vd / 32)).max(1);
+        let tokens = held.rows.tiles_view(BLOCK, held.rows.cols)?;
+        let views = round.next.iter().map(|t| t.0.tiles_view(BLOCK, t.0.cols));
+        let views = views.collect::<Result<Vec<_>, _>>()?;
+        let whole = Round {
+            held: crate::delta_blocks::Held {
+                rows: &tokens,
+                live: held.live.min(held.rows.rows),
+                ..held
+            },
+            next: std::array::from_fn(|i| Columns(&views[i], round.next[i].1)),
+            ..*round
+        };
+        let (work, fresh) = self.dram_state().and_then(|s| {
+            crate::delta_blocks::delta_blocks_round(&mut s.alloc, &whole, live, spread)
+        })?;
+        let units = spread.min(work.jobs.len()).max(1);
+        // Each block's products as `delta_blocks_raw_with` counts them: all but the outputs' of the first,
+        // all but the state's of the second.
+        let (b, jobs) = (BLOCK as u64, work.jobs.len() as u64);
+        let (kd, vd) = (kd as u64, (vh * vd) as u64 / jobs);
+        self.note_flops(
+            jobs * 2 * b * (vd * (4 * kd + b) + 2 * b * kd),
+            Some(round.how.fidelity),
+        );
+        self.note_flops(jobs * 2 * b * (b - 1) * (kd + vd), None);
+        let out = self.execute_on(work, units, budget)?;
+        out.set_pad(tensor::Pad::Undefined);
+        if let Some(t) = &fresh {
+            t.set_pad(tensor::Pad::Undefined);
+        }
+        let cols = out.cols;
+        Ok((out.into_tiles(live, cols)?, fresh))
+    }
+
     /// The fused L1-resident chunkwise delta rule starting directly from token-major
     /// `[s, q, k, v, g, beta]` and writing token-major `[T, vh * vd_full]`
     /// ([`crate::delta_blocks::delta_blocks_raw`]). `T` need not be whole blocks: the last block's
@@ -90,18 +150,21 @@ impl<T: Transport> Session<T> {
         how: Arithmetic,
         budget: u64,
     ) -> Result<(DramTensor, Option<DramTensor>), TensorError> {
-        let [kh, vh, kd, vd] = dims;
-        let _ = kh;
+        let [_, vh, kd, vd] = dims;
         let work_est = vh * 3 * (kd / 32) * (vd / 32);
         let spread = self.spread_for(work_est).max(1);
-        let nb = operands[1].rows.div_ceil(crate::delta_blocks::BLOCK);
+        let t_rows = operands[1].rows;
+        let nb = t_rows.div_ceil(crate::delta_blocks::BLOCK);
+        let split = crate::delta_blocks::slices(vh, [kd, vd], spread);
+        let job_vd = vd / split;
+        let in_two = crate::delta_blocks::split_pays(nb, vh * split, spread)
+            && crate::delta_blocks::fits_split([kd, vd], job_vd);
         // Rows short of a block: the block's rest decays by `exp(0)` and writes nothing, as zeros in
         // every operand say. The op then reads and writes whole tiles, the result's rest undefined.
-        let t_rows = operands[1].rows;
         // Operands of unlike rows are refused below.
-        if t_rows % crate::delta_blocks::BLOCK != 0
-            && operands[1..].iter().all(|t| t.rows == t_rows)
-        {
+        let short = t_rows % crate::delta_blocks::BLOCK != 0
+            && operands[1..].iter().all(|t| t.rows == t_rows);
+        if short && in_two {
             let mut copies: Vec<Option<DramTensor>> = Vec::with_capacity(5);
             for t in &operands[1..] {
                 match self.meet(t, tensor::PadNeed::Zero) {
@@ -114,20 +177,14 @@ impl<T: Transport> Session<T> {
                     }
                 }
             }
-            let whole = nb * crate::delta_blocks::BLOCK;
-            let made = (operands[1..].iter().zip(&copies))
-                .map(|(&t, met)| {
-                    let t = met.as_ref().unwrap_or(t);
-                    t.tiles_view(whole, t.cols)
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .and_then(|v| {
-                    let met = std::array::from_fn(|i| match i {
-                        0 => operands[0],
-                        _ => &v[i - 1],
-                    });
-                    self.delta_blocks_raw_with(met, s_out, dims, how, budget)
-                });
+            let met = std::array::from_fn(|i| match i {
+                0 => operands[0],
+                _ => copies[i - 1].as_ref().unwrap_or(operands[i]),
+            });
+            let made = whole_blocks(&met).and_then(|v| {
+                let of = std::array::from_fn(|i| v.get(i.wrapping_sub(1)).unwrap_or(met[0]));
+                self.delta_blocks_split(of, s_out, dims, how, spread, budget)
+            });
             for t in copies.into_iter().flatten() {
                 self.free(t)?;
             }
@@ -135,15 +192,19 @@ impl<T: Transport> Session<T> {
             let cols = out.cols;
             return Ok((out.into_tiles(t_rows, cols)?, fresh));
         }
-        let split = crate::delta_blocks::slices(vh, [kd, vd], spread);
-        let job_vd = vd / split;
-        if crate::delta_blocks::split_pays(nb, vh * split, spread)
-            && crate::delta_blocks::fits_split([kd, vd], job_vd)
-        {
+        if in_two {
             return self.delta_blocks_split(operands, s_out, dims, how, spread, budget);
         }
+        let views;
+        let (of, live) = if short {
+            views = whole_blocks(&operands)?;
+            let of = std::array::from_fn(|i| views.get(i.wrapping_sub(1)).unwrap_or(operands[0]));
+            (of, t_rows % crate::delta_blocks::BLOCK)
+        } else {
+            (operands, crate::delta_blocks::BLOCK)
+        };
         let (work, fresh) = self.dram_state().and_then(|s| {
-            crate::delta_blocks::delta_blocks_raw(&mut s.alloc, operands, s_out, dims, how, spread)
+            crate::delta_blocks::delta_blocks_raw(&mut s.alloc, of, s_out, dims, live, how, spread)
         })?;
         let units = spread.min(work.jobs.len()).max(1);
         let b = crate::delta_blocks::BLOCK as u64;
@@ -158,6 +219,10 @@ impl<T: Transport> Session<T> {
         out.set_pad(tensor::Pad::Undefined);
         if let Some(t) = &fresh {
             t.set_pad(tensor::Pad::Undefined);
+        }
+        if short {
+            let cols = out.cols;
+            return Ok((out.into_tiles(t_rows, cols)?, fresh));
         }
         Ok((out, fresh))
     }

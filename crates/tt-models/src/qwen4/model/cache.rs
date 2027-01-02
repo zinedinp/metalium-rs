@@ -1,12 +1,13 @@
 //! [`Qwen4Cache`]: what every layer keeps for the fixed-shape passes, and what it takes to make one.
 
 use burn::tensor::backend::Backend;
-use burn::tensor::{DType, Tensor};
+use burn::tensor::{DType, Int, Tensor};
 
 use super::Qwen4;
 use crate::generate::FixedShapeCache;
 use crate::kv_cache::{CacheLayout, FixedCache};
 use crate::qwen35::{GatedDeltaNet, HybridCache, Kept};
+use crate::short_conv::After;
 
 /// What a fixed-shape pass of `t` rows returns.
 pub struct Passed<B: Backend> {
@@ -153,6 +154,22 @@ impl<B: Backend> FixedShapeCache<B> for Qwen4Cache<B> {
         let own = self.own_state().len();
         let seen = self.guessing.iter().map(|_| self.state().len() - 1);
         (own - self.held.len()..own).chain(seen).collect()
+    }
+}
+
+impl<B: Backend> Qwen4Cache<B> {
+    /// The n-gram layer's state (`[1, past, width]`) past the last held pass's tokens up to row `last` (`[1]`, -1
+    /// for none of them). `None` where the n-gram layer is not here.
+    pub(super) fn settled_ngram(&self, last: &Tensor<B, 1, Int>) -> Option<Tensor<B, 3>> {
+        let flat = |t: &Tensor<B, 4>| {
+            let [_, _, rows, w] = t.dims();
+            t.clone().reshape([1, rows, w])
+        };
+        let mut conv = flat(self.ple.as_ref()?);
+        let held = self.held.last().expect("the n-gram layer's inputs");
+        let rows = crate::short_conv::carry(self.hybrid.positions(), last, conv.dims()[1]);
+        After::Ending(rows).advance(&mut conv, flat(held));
+        Some(conv)
     }
 }
 

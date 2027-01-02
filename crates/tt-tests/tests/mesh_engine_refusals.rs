@@ -7,9 +7,10 @@
 
 use burn_tt::engine::*;
 use burn_tt::{
-    AttentionOperands, BlockArg, BoundedAttention, BufferId, DeltaJobs, Elem, ElementwiseMode,
-    EngineTrace, Fidelity, Float, HalfCast, MatmulMode, MeshEngine, OnlineAttention,
-    PartialsAttention, PartialsOperands, Rounding, RowsAttention, SrcRoute, TtError, Update,
+    AttentionOperands, BlockArg, BoundedAttention, BufferId, DeltaJobs, DeltaRound, Elem,
+    ElementwiseMode, EngineTrace, Fidelity, Float, HalfCast, MatmulMode, MeshEngine,
+    OnlineAttention, PartialsAttention, PartialsOperands, Rounding, RowsAttention, SrcRoute,
+    TtError, Update,
 };
 use tensix_isa::eth::Ethernet;
 use tensix_isa::noc::{Noc0, NocCoord};
@@ -72,6 +73,9 @@ fn a_mesh_refuses_what_only_a_card_does() {
         delta_rule([NONE; 6], Update::Fresh, &DeltaJobs { items: vec![], out: [32, 32], dims: [32, 32] });
         delta_blocks([NONE; 8], Update::Fresh, &DeltaJobs { items: vec![], out: [32, 32], dims: [32, 32] });
         delta_blocks_raw([NONE; 6], Update::Fresh, [32; 4]);
+        delta_blocks_round(
+            [NONE; 8], Update::Fresh, DeltaRound { dims: [32; 4], held: [0; 4], next: [0; 5] }
+        );
         attention_rows(OPERANDS, None, &RowsAttention {
             items: vec![],
             place: Placement { q_step: [0, 0], o_step: [0, 0], out: [32, 32] },

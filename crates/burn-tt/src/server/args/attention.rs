@@ -109,3 +109,14 @@ pub struct DeltaJobs<Item> {
     /// A head's state, `[kd, vd]`.
     pub dims: [usize; 2],
 }
+
+/// A delta rule's round ([`tt_kernels::delta_blocks::delta_blocks_round`]): where its tokens lie.
+#[derive(Clone, Copy, Debug)]
+pub struct DeltaRound {
+    /// `[kh, vh, kd, vd]`.
+    pub dims: [usize; 4],
+    /// The first columns of the held tokens' `K`, `V`, `g` and `beta` in their tensor.
+    pub held: [usize; 4],
+    /// The first column of the next tokens' `[q, k, v, g, beta]`, each in its own.
+    pub next: [usize; 5],
+}

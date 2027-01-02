@@ -49,7 +49,13 @@ fn block_of(j: usize) -> (usize, u32) {
 
 /// The math program: `Y = (I + A)^-1 X` (see the module documentation).
 pub fn program() -> Vec<Instruction> {
-    with_lane_off_by(0)
+    of_rows(N)
+}
+
+/// [`program`] where the rows of `A` and `X` from `rows` (1 to 32) on are zeros: the same `Y`, in as many
+/// steps as there are other rows.
+pub fn of_rows(rows: usize) -> Vec<Instruction> {
+    with_lane_off_by(0, rows)
 }
 
 /// Gate-only negative control of [`program`]: each step's `a_ij` broadcast from the lane beside
@@ -57,11 +63,12 @@ pub fn program() -> Vec<Instruction> {
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-probes"))]
 pub fn wrong_lane_program() -> Vec<Instruction> {
-    with_lane_off_by(1)
+    with_lane_off_by(1, N)
 }
 
-/// [`program`], each step's `a_ij` broadcast from the lane `off` past column `j`'s.
-fn with_lane_off_by(off: u32) -> Vec<Instruction> {
+/// [`of_rows`], each step's `a_ij` broadcast from the lane `off` past column `j`'s.
+fn with_lane_off_by(off: u32, rows: usize) -> Vec<Instruction> {
+    assert!((1..=N).contains(&rows), "a solve of {rows} rows");
     let mut p = Program::with_policy(LoopPolicy::Unrolled);
     // `y_j` of the four eight-column blocks, and what a step computes with.
     let held = [LReg::L0, LReg::L1, LReg::L2, LReg::L3];
@@ -73,7 +80,7 @@ fn with_lane_off_by(off: u32) -> Vec<Instruction> {
             p.store(x, Format::Int32, OUT_ROW + o + half);
         }
     }
-    for j in 0..N - 1 {
+    for j in 0..rows - 1 {
         let (g0, r) = (j / 4, j % 4);
         // Each block's row `j` down all four lane rows of its own register.
         for (block, &y) in held.iter().enumerate() {
@@ -99,7 +106,7 @@ fn with_lane_off_by(off: u32) -> Vec<Instruction> {
         if r < 3 {
             p.iadd_imm(LReg::LANE_X2, -16 * (r as i32 + 1), below);
         }
-        for g in (j + 1) / 4..N / 4 {
+        for g in (j + 1) / 4..rows.div_ceil(4) {
             // `a_ij` of the group's four rows, each across its lane row.
             p.load(a, Format::Fp32, group_at(B_ROW, g, ablock));
             p.if_(Cond::Ne0(column), |p| {

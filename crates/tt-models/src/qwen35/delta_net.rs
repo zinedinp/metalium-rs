@@ -10,7 +10,7 @@ use super::config::Qwen35Config;
 use super::delta_rule::{
     delta_rule_blocks, delta_rule_composed, DeltaTokens, DELTA_BLOCK_ROWS, GROUPED_NORM_ROWS,
 };
-use super::layer::{Padding, Rows};
+use super::layer::{Padding, Refused, Rows};
 use super::norm::GatedNorm;
 use super::projection::concat;
 use crate::nn::{linear, project_into, split_columns};
@@ -313,10 +313,49 @@ impl<B: Backend> GatedDeltaNet<B> {
         (y, held.expect("a held pass's updates"))
     }
 
+    /// [`Self::forward_held`] after a round before it: `conv` and `s` first take that round's kept tokens
+    /// (`settling`: its updates, and the refused ones), as [`Self::settle`] would have them.
+    pub(crate) fn forward_round(
+        &self,
+        cfg: &Qwen35Config,
+        x: Tensor<B, 3>,
+        conv: &mut Tensor<B, 3>,
+        s: &mut Tensor<B, 4>,
+        (held, refused): (Tensor<B, 3>, &Refused<B>),
+        blocks: bool,
+    ) -> (Tensor<B, 3>, Tensor<B, 3>) {
+        let inputs = held.clone().narrow(2, 0, cfg.conv_dim());
+        self.settle_inputs(inputs, &refused.conv_rows, conv);
+        let rows = Rows::Round(&held, refused);
+        let (y, held) = self.pass(cfg, x, &mut conv.clone(), s, rows, blocks);
+        (y, held.expect("a held pass's updates"))
+    }
+
+    /// `conv` past the convolution `inputs` of a round's kept tokens, those that `rows` end at.
+    fn settle_inputs(
+        &self,
+        inputs: Tensor<B, 3>,
+        rows: &crate::short_conv::Carry<B>,
+        conv: &mut Tensor<B, 3>,
+    ) {
+        let inputs = inputs.cast(conv.dtype());
+        After::Ending(rows.clone()).advance(conv, inputs);
+    }
+
     /// The columns of a held token ([`Self::forward_held`]): its convolution inputs, key, value,
     /// log decay and write strength.
     pub(crate) fn held_width(cfg: &Qwen35Config) -> usize {
-        cfg.conv_dim() + cfg.key_dim() + cfg.value_dim() + 2 * cfg.linear_v_heads
+        cfg.conv_dim()
+            + cfg.key_dim()
+            + cfg.value_dim()
+            + Self::gate_width(cfg)
+            + cfg.linear_v_heads
+    }
+
+    /// The columns from a held token's log decay to its write strength: whole tiles, so that a head's two
+    /// lie in the same column of theirs and a unit keeps one program for the held and the next tokens.
+    fn gate_width(cfg: &Qwen35Config) -> usize {
+        cfg.linear_v_heads.next_multiple_of(32)
     }
 
     /// `conv` and `s` past the first tokens of `held` ([`Self::forward_held`]), the others given as
@@ -330,12 +369,25 @@ impl<B: Backend> GatedDeltaNet<B> {
         s: &mut Tensor<B, 4>,
         blocks: bool,
     ) {
+        let inputs = held.clone().narrow(2, 0, cfg.conv_dim());
+        self.settle_inputs(inputs, &refused.conv_rows, conv);
+        self.settle_state(cfg, held, refused, s, blocks);
+    }
+
+    /// [`Self::settle`] of the recurrent state alone.
+    fn settle_state(
+        &self,
+        cfg: &Qwen35Config,
+        held: Tensor<B, 3>,
+        refused: &Padding<B>,
+        s: &mut Tensor<B, 4>,
+        blocks: bool,
+    ) {
         let [n, t, _] = held.dims();
         let (c, kw, vw) = (cfg.conv_dim(), cfg.key_dim(), cfg.value_dim());
-        let vh = cfg.linear_v_heads;
-        let [x, k, v, g, beta] = split_columns(held, [c, kw, vw, vh, vh]);
-        let inputs = x.cast(conv.dtype());
-        After::Ending(refused.conv_rows.clone()).advance(conv, inputs);
+        let (vh, gates) = (cfg.linear_v_heads, Self::gate_width(cfg));
+        let [_, k, v, g, beta] = split_columns(held, [c, kw, vw, gates, vh]);
+        let g = g.narrow(2, 0, vh);
         let g = g.mask_fill(refused.rows.clone(), 0.0);
         let beta = beta.mask_fill(refused.rows.clone(), 0.0);
         // The rule's outputs are not read, so any queries do.
@@ -381,21 +433,37 @@ impl<B: Backend> GatedDeltaNet<B> {
         let after = match rows {
             Rows::Tokens => After::Advanced,
             Rows::Padded(p) => After::Ending(p.conv_rows.clone()),
-            Rows::Held => After::Inputs,
+            Rows::Held | Rows::Round(..) => After::Inputs,
         };
         let mixed = self.convolve(qkv, conv, &after);
         drop(conv_section);
         let prep = section("deltanet.prep");
         let updates = self.updates(cfg, &mixed, a, b, &rows);
-        let held = matches!(rows, Rows::Held).then(|| updates.held(conv));
+        let holds = matches!(rows, Rows::Held | Rows::Round(..));
+        let held = holds.then(|| updates.held(conv, Self::gate_width(cfg)));
         drop(prep);
         let rule_section = section("deltanet.rule");
         // Under `blocks`, one sequence's rows go through the fused raw WY block op, which takes any
         // number of them (a decode step's row alone too: 0.10 ms a layer against the token-at-a-time
         // op's 0.24, Qwen4 on card 1): no `wy_wide` intermediates, a token-major output fed straight
         // into the grouped norm. Where it does not run, the chunkwise or the token-at-a-time rule.
-        let raw = (blocks && mixed.dims()[0] == 1).then(|| updates.raw_rule(s, &rows));
-        if let Some(out) = raw.flatten() {
+        // A round before is settled in the same op, the state read once; where that does not run, first.
+        let one = blocks && mixed.dims()[0] == 1;
+        let (raw, rows) = match rows {
+            Rows::Round(before, refused) => {
+                let out = one
+                    .then(|| updates.raw_round(cfg, s, before, refused))
+                    .flatten();
+                if out.is_none() {
+                    let refused = refused.padding(cfg);
+                    self.settle_state(cfg, before.clone(), &refused, s, blocks);
+                }
+                (out, Rows::Held)
+            }
+            rows => (None, rows),
+        };
+        let raw = raw.or_else(|| one.then(|| updates.raw_rule(s, &rows)).flatten());
+        if let Some(out) = raw {
             drop(rule_section);
             let _out = section("deltanet.out");
             let out = out.cast(stream);
@@ -409,7 +477,7 @@ impl<B: Backend> GatedDeltaNet<B> {
         let (g, beta) = (updates.g, updates.beta);
         let out = if let Rows::Held = rows {
             // The other forms write the next state over `s` where a capture owns it.
-            delta_rule_composed(s, q, k, v, g.exp(), beta)
+            delta_rule_composed(&mut s.clone(), q, k, v, g.exp(), beta)
         } else if blocks && n * t >= DELTA_BLOCK_ROWS {
             let g = padded(g, &rows, 0.0);
             delta_rule_blocks(s, DeltaTokens { q, k, v, g, beta })
@@ -549,16 +617,44 @@ struct Updates<B: Backend> {
 fn padded<B: Backend>(x: Tensor<B, 3>, rows: &Rows<'_, B>, value: f64) -> Tensor<B, 3> {
     match rows {
         Rows::Padded(p) => x.mask_fill(p.rows.clone(), value),
-        Rows::Tokens | Rows::Held => x,
+        Rows::Tokens | Rows::Held | Rows::Round(..) => x,
     }
 }
 
 impl<B: Backend> Updates<B> {
     /// They and the convolution's `inputs` side by side, as [`GatedDeltaNet::settle`] takes them.
-    fn held(&self, inputs: &Tensor<B, 3>) -> Tensor<B, 3> {
-        let of = [&self.k, &self.v, &self.g, &self.beta].map(Tensor::clone);
-        let inputs = inputs.clone().cast(DType::F32);
-        Tensor::cat([vec![inputs], of.to_vec()].concat(), 2)
+    fn held(&self, inputs: &Tensor<B, 3>, gates: usize) -> Tensor<B, 3> {
+        let [n, t, vh] = self.g.dims();
+        let mut of = vec![inputs.clone().cast(DType::F32)];
+        of.extend([&self.k, &self.v, &self.g].map(Tensor::clone));
+        if gates > vh {
+            let between = (&self.g.device(), DType::F32);
+            of.push(Tensor::zeros([n, t, gates - vh], between));
+        }
+        of.push(self.beta.clone());
+        Tensor::cat(of, 2)
+    }
+
+    /// The rule of a round whose tokens may yet be refused, `s` past the kept tokens of the round `before`
+    /// it. `None` where the one op does not run, `s` as it was.
+    fn raw_round(
+        &self,
+        cfg: &Qwen35Config,
+        s: &mut Tensor<B, 4>,
+        before: &Tensor<B, 3>,
+        refused: &Refused<B>,
+    ) -> Option<Tensor<B, 3>> {
+        let (k, gates) = (cfg.conv_dim(), GatedDeltaNet::<B>::gate_width(cfg));
+        let (v, g) = (k + cfg.key_dim(), k + cfg.key_dim() + cfg.value_dim());
+        let held = burn_tt::HeldTokens {
+            rows: before,
+            columns: [k, v, g, g + gates],
+            refused: &refused.tile,
+        };
+        let next = [&self.q, &self.k, &self.v, &self.g, &self.beta];
+        let (out, settled) = burn_tt::delta_wy_round(s, &held, next)?;
+        *s = settled;
+        Some(out)
     }
 
     /// The rule as the fused raw WY block op, `s` advanced unless the rows are held. `None` where it
