@@ -98,7 +98,7 @@ impl HostEmbedding {
         const PAGE: usize = 4096;
         let table = std::sync::Arc::clone(self);
         let read = move || {
-            let bytes = table.vocab * table.hidden * table.dtype.size();
+            let bytes = table.vocab * table.hidden * table.dtype.bitsize() / 8;
             for page in table.map[table.offset..][..bytes].chunks(PAGE) {
                 std::hint::black_box(page[0]);
             }
