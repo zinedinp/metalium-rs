@@ -134,6 +134,7 @@ small `fork_scope` probe that asserts the refusal beside a surviving control, an
 | 128 | The five hardware counter banks, the L1 mux register, NIU counters 3, 5, 8, 50, 51 | refused; the wall clock and NIU counters 1, 2, 16-31 answer | Silicon-only (`probe_counters`). |
 | 129 | `LaneConfig`'s `DISABLE_BACKDOOR_LOAD`; `SFPPUSHC` onto a full flag stack | refused; refused | Both work on silicon as the pages say. `datapath::empty_flag_stack` needs them, so `step472_vector_unit_reset` runs it on silicon only; `vector_unit_registers`, the rest of the reset, runs here too. |
 | 130 | `Config` words 203 to 208, the instruction prefetchers' limits and enables | a write is refused (`tensix_cfg_wr32: reg=203`) | Writes and reads back as `InstructionCache.md` says (`1798271930`). Nothing of ours sets them but the thread reset, to 0. |
+| 132 | The packer's output offset, channel 1's counters times their strides | does not wrap | Wraps at 2^18 bytes: what starts 262,144 or more after `L1_Dest_addr` lands that much too low (`step369`). `pack_tiles_config` and the row layouts refuse it (`PACK_OUT_REACH_BYTES`), and a longer `PackRun` is configured again. |
 
 ## Behaviour worth knowing
 
@@ -176,7 +177,7 @@ Facts no Blackhole document states, or that disagree with one.
 | P | `LReg[8]` holds `0x3f56594b`; NaN payloads cross `Dst`, `SFPLOAD`, `SFPSTORE` and the packer intact | `step26_sfpu_isa` |
 | T | **A host write to GDDR is not visible through another port of the channel until read back through that port** | Stale batches in training; `Device::dram_write` reads back, whatever its length, through every one NoC #0 owns. `step34_batching` guards the path and does not reproduce the race. |
 | AA | **A host write to a tile's L1 is posted and unordered against other writers**; only a read back through the same path says it landed | `silicon_eth_link`: 6 failures in 60 with one end fenced, 0 with both |
-| AB | The role runner pushes a word in 2.8-3.5 cycles in batches, 7.6 one at a time; the busiest role's words set a kernel's pace until the backend binds | `silicon_perf::role_push_rate` |
+| AB | The role runner pushes a word in 2.8 cycles in runs of sixteen and ~7.6 one at a time, with runs of four for what is left; the busiest role's words set a kernel's pace until the backend binds | `silicon_perf::role_push_rate` |
 | AE | A matmul gains nothing from the `MOP`: it is bound by the backend | [failed-approaches.md](failed-approaches.md) |
 | AF | RISCV B's per-entry cost moves with code layout | `silicon_perf::mover_read_shapes`; [placement](silicon-operating-notes.md#riscv-bs-code-placement) |
 | AH | A Matrix Unit instruction starved of `Src` survives the backend pulse; four `UNPACR`s free it | `step41_unwedge`; `session::unwedge_tile` |

@@ -2,7 +2,7 @@
 //!
 //! Starts directly from token-major `(s, q, k, v, g, beta)`, computes all per-block WY wide
 //! tensors wholly inside L1 (zero GDDR round-trips for `wy_wide` or `kdt`, zero `COPY_WORDS`,
-//! zero `tt-isa`/`tt-firmware` edits), runs the exact 7 recurrence kernels of `delta_blocks`,
+//! zero `tensix-isa`/`tt-firmware` edits), runs the exact 7 recurrence kernels of `delta_blocks`,
 //! and writes `out` directly in token-major layout `[T, vh * vd_full]`.
 
 use std::ops::Range;

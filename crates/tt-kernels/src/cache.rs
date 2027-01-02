@@ -24,7 +24,7 @@ use std::time::{Duration, SystemTime};
 /// the file's lines, or what a question or choice means, change.
 pub const BLOCKS_VERSION: u32 = 1;
 
-/// This build's source identity: a hash of this crate's and `tt-isa`'s sources (`build.rs`). A
+/// This build's source identity: a hash of this crate's and `tensix-isa`'s sources (`build.rs`). A
 /// product's programs, its lists and the candidates a measurement chooses among are made by that
 /// code, which can change without the firmware images changing, so what one build measured is
 /// never read by another. Any change to those sources makes the caches miss once.

@@ -1,7 +1,7 @@
 # tt-kmd
 
 The silicon `Transport`: one Blackhole card through `/dev/tenstorrent/N` and Tenstorrent's kernel driver (the
-`tenstorrent` module, ioctl API version 2). Shippable; depends on `tt-isa`, `tt-device` and `libc`.
+`tenstorrent` module, ioctl API version 2). Shippable; depends on `tensix-isa`, `tt-device` and `libc`.
 
 ## What it provides
 

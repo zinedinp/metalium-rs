@@ -437,8 +437,10 @@ Small moves are bound by the mover's software for each request, not by bytes. Ap
 - NC streams out at most about 34 GB/s. Settling a run of multicasts once, not a request at a time
   (`dm::MCAST_RUN_ACKS`), took 40% less time, but is no longer done ([a multicast that never
   ends](#a-multicast-that-never-ends)): an entry's own requests are linked instead.
-- Large multicasts from several senders serialise even into disjoint rectangles (512 KiB: 18.6 us from one sender,
-  153.8 from eight). One 64-byte multicast a row from each of 64 units cost 250 us where GDDR took 14.
+- **Multicasts serialise where their trees meet, not otherwise.** Eight senders inside the grid took 153.8 us for what one
+  sends in 18.6. Four senders, each beside its own 4x8 rectangle, keep 55 GB/s each, against 56-59 for one alone
+  (`probe_l1_region::p3b_`, 256 KiB an entry; 64 GB/s into one tile, and 14-18 in entries of 16 KiB). So seat a sender in line with its rectangle, with no
+  other's tiles between. One 64-byte multicast a row from each of 64 units cost 250 us where GDDR took 14.
 - **A few holders beat a multicast of many small pieces.** Producers unicast to 2-4 holders and readers pull the whole
   row: as cheap as GDDR when idle, 2-3x cheaper under a stream (`Tensor::grouped_rows` holds rows a group).
 
@@ -589,6 +591,11 @@ number, so arm it with `Bank::own_mode`. Banks can be read while they count, abo
   previous address. Put `datapath::gpr_settled` between them, between two tiles too: without it one output tile in a
   run was occasionally wrong (`step246_dst_subblocks`, row 104). `ScalarUnit.md` asks for that wait
   on C0 and says that `NOP`s do not replace it. `tensix_isa::hazard` refuses a program without it (`GprNotSettled`).
+- **An unpacker's base address may be written while it runs.** An `UNPACR` takes its configuration as it leaves the Wait
+  Gate, even one still queued behind others (`UNPACR_Regular.md`, instruction scheduling). So a `WRCFG` of `REG3_Base_address` needs no
+  drain before it, one instruction after it (the `WRCFG` page), and `gpr_settled` if its GPR was just stepped
+  (`matmul::retarget::moved_bases`). `tensix_isa::hazard` allows that one word; a format, a descriptor or a switch between `SrcA` and
+  `Dst` still needs the unpacker drained. A drain between tiles also keeps the next one out of the free `Src` bank.
 - **`SETDMAREG` then `WRCFG` has no wait in our programs.** The page asks for the same one there. None has gone wrong on
   silicon: a measurement, not a guarantee. `SETDMAREG` takes one cycle, `ADDDMAREG` three or four.
 - `REPLAY` can record a body without running it, SFPU instructions and `PACR`s in one body, on the pack role
@@ -645,8 +652,8 @@ number, so arm it with `Bank::own_mode`. Banks can be read while they count, abo
   bits of the decoded FP32 product (`step232_mixed_src_formats`, `step241_one_matmul_builder`). Input and output codes
   of one unpack must match, apart from FP32's conversions.
 - **`Haloize_mode` transposes within each 16x16 face on the way into `SrcA`**: a transposed operand's face `(k, f)` is
-  the slot's face `(f, k)`. Bit for bit the plain product for FP32 and BF16 (`step201`, `step272`); not claimed for
-  BFP.
+  the slot's face `(f, k)`. Bit for bit the plain product for FP32, BF16, BFP8, BFP4 and BFP2 (`step201`, `step272`,
+  `step498`): the datums are decoded first, so a block's shared exponents do not matter.
 - **`Src` is not a raw path.** It flushes -0 and subnormals to +0 and cuts to 19 bits. Payload-preserving moves go
   through `UnpackToDst`, the movers or `XMOV`. `TRNSPSRCB` through a flat 512-datum unpack works on the same terms
   (`step87`).
@@ -751,6 +758,13 @@ it; exact integers with a wide spread do: one 1024 and seven 0.5s give 1031, not
   (`pack_face_order_from_row_major`), and row-major rows at a pitch from a face-order tile at 1.18x
   (`pack_rows_untilized`). The second is silicon-only (rows 111, 112). In a kernel with no math role T0 sets the `Dst`
   format itself: an op before it may have left `Dst` 16-bit, and T0 runs ahead of T2.
+- **A run of tiles packs from one replayed body** (`pack_tiles_config`, `pack_tile_body`): configured once, the output
+  stepped by a tile at each tile's last `PACR`, a tile costs 33 cycles against 187 for a plain pack, which writes its
+  configuration and drains each time (`step369`'s rate arms, card 1, runs `1798825755`, `1798825756`).
+- **The packer's output counters reach 2^18 bytes from `L1_Dest_addr`.** Counter times stride wraps there, with no error:
+  of a run of slots, the 65th tile on lands 262,144 bytes before its place; of rows 9,216 bytes apart, rows 29 to 31 do
+  (`1798878953`). The documentation's model does not say so, and ttsim does not wrap (row 132). `pack_tiles_config` and
+  the row layouts refuse what starts further, and `pack_run::PackRun` configures a longer run again.
 - A `PACR` mask is relative to `StartRow`, not to its group of four as the page says (row 114). `DstAccessMode` with
   the swizzle and remap bits moves even mode 0's addressing; do not use it (row 113).
 - ReLU (all seven modes) and edge masking, partial columns and -inf fill included, match raw-bit models

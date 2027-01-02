@@ -122,6 +122,7 @@ pub const SMOKE: &[&str] = &[
     "step179_nhwc_conv_pool::",
     "step494_conv_backward::",
     "step495_pool_tables::",
+    "step497_trained_ops::",
     // A native `cat` and `repeat_dim`: one row gather or one element repack, not a zero-fill
     // and a `slice_assign` a piece.
     "step180_native_cat::",
@@ -206,6 +207,10 @@ pub const SMOKE: &[&str] = &[
     "step200_row_limited_eltwise::",
     // A matmul's transposed `B` transposed by the unpacker, bit for bit the mover's.
     "step201_unpacker_transposed_b::",
+    // A matmul's transposed `A` turned in L1 by the kernel, bit for bit the mover's.
+    "step499_kernel_transposed_a::",
+    // The same of a `B` stored BFP8, BFP4 or BFP2, bit for bit its widened product.
+    "step498_transposed_bfp_b::",
     // A native repack's reads in flight together.
     "step202_repack_reads::",
     // A product's last tile row computes only its rows.
@@ -302,6 +307,9 @@ pub const SMOKE: &[&str] = &[
     // unit a rectangle reading and multicasting `B`; bit for bit the blocked product, eager, chosen
     // in a capture and replayed, among ops without barriers; misroutes caught.
     "step445_weight_stream::",
+    // A product compiled whole, each rectangle's `B` sent by a unit that computes nothing: the blocked
+    // product's bits, run and replayed; a program that would stall or jam is refused on the host.
+    "step510_compiled_gemm::",
     // F4b.2: a measured block choice; the chosen candidate runs bit for bit, a question is
     // timed once, and a capture paused to measure records what it would unpaused.
     "step245_measured_block::",
@@ -441,11 +449,12 @@ pub const SMOKE: &[&str] = &[
     // A product of a few rows reading them stacked, bit for bit the product of `A`'s own tiles.
     "step406_stacked_rows::",
     "step34_batching::several_lists_per_unit_queued",
-    "step40_burn_trace::transformer_traced_training",
+    "step40_burn_trace::a_traced_transformer_trains_as_the_eager_one",
     // A replay finds the zero padding its operations were recorded with, whatever was written in place since.
     "step40_burn_trace::a_replay_starts_from_the_padding_its_capture_relied_on",
     "step40_burn_trace::values_put_in_a_traced_buffer_bring_no_padding",
     "step24_padding::padding_written_in_place_by_a_replay_reaches_no_product",
+    "step24_padding::padding_rows_are_refilled_from_a_row_of_zeros",
     "step174_trace_footprint::",
     "step59_burn_transformer::",
     "step60_batched_blocks::",

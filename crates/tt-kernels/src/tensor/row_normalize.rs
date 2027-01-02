@@ -9,7 +9,7 @@ use super::alloc::DramAlloc;
 use super::eltwise::{eltwise_rows, f32_result_formats, result_elem};
 use super::error::{Result, TensorError};
 use super::matmul_dram::batched::block_ref;
-use super::programs::{placed_run, RowsOp, RunSlots};
+use super::programs::{placed_rms_division, placed_run, RowsOp, RunSlots};
 use super::row_statistic::{packed_statistic_programs, row_programs};
 use super::row_twins::packed_twin_writes;
 use super::work::{last_tile, runs, scratch, Chain, Job, Step, Work};
@@ -78,7 +78,13 @@ impl Applied {
     /// The kernels over `tiles` tiles.
     fn kernels(&self, tiles: usize, at: &AppliedAt) -> Result<(Step, Option<Step>)> {
         let slots = RunSlots::unary(tiles, at.a, at.applied).by_column(at.statistic);
-        let applied = placed_run(self.by_statistic, slots, self.formats())?;
+        // A row is divided by nothing but its root mean square; its clip multiplies it.
+        let applied = match self.by_statistic.kind {
+            kind_sfpu::DIV => {
+                placed_rms_division(self.by_statistic.rows, slots, self.formats().out)?
+            }
+            _ => placed_run(self.by_statistic, slots, self.formats())?,
+        };
         let scaled = match (self.by_scale, at.scale) {
             (Some(op), Some([scale, products])) => {
                 let slots = RunSlots::unary(tiles, at.applied, products).by(scale);
@@ -251,8 +257,8 @@ pub fn row_statistic_apply(
 }
 
 /// [`row_statistic_apply`] with each row split into `groups` groups of `cols / groups` columns,
-/// each with a statistic of its own: a grouped RMSNorm (`Statistic::Rms`), each group divided by
-/// its own statistic and the whole row then scaled by `gamma` (`[1, cols]`, a scale a column).
+/// each with a statistic of its own: a grouped RMSNorm (`Statistic::Rms`, each group divided by
+/// its own statistic, or `Statistic::InverseRms`, each multiplied by its own) and the whole row then scaled by `gamma` (`[1, cols]`, a scale a column).
 /// Each job takes a tile row, a group and a run of that group's tiles (`runs(group tiles, units,
 /// ..)`, `units` a group): it reads only its group's tiles, so the jobs of different groups
 /// share no reads. Bit for bit, group by group, [`sfpu_row_statistic`] of the group's columns,
@@ -333,7 +339,7 @@ pub fn row_statistic_apply_from(
     }
     let kind = match stat {
         Statistic::Rms { .. } => kind_sfpu::DIV,
-        Statistic::L2Clip { .. } => crate::kind::MUL,
+        Statistic::InverseRms { .. } | Statistic::L2Clip { .. } => crate::kind::MUL,
     };
     // The programs the separate ops run (`tile_op::eltwise_as`): the column broadcast of the
     // statistic, then `gamma` as `broadcast_of` meets it -- the same shape for one row, a row
@@ -364,7 +370,7 @@ pub fn row_statistic_apply_from(
         tiles_at,
         at,
         gather: match stat {
-            Statistic::Rms { .. } => "rms apply gather",
+            Statistic::Rms { .. } | Statistic::InverseRms { .. } => "rms apply gather",
             Statistic::L2Clip { .. } => "l2 clip gather",
         },
         first_group_only: probe == RowStatProbe::FirstGroup,

@@ -18,6 +18,7 @@
 
 mod jobs;
 mod roles;
+pub(in crate::matmul) use roles::family;
 
 use crate::matmul::{Fidelity, Slots, SrcRoute};
 use crate::probe::Switch;
@@ -75,6 +76,11 @@ pub struct Probe {
     pub cut: bool,
     /// The unpack and math roles' setup only at a subblock's first kernel.
     pub no_setup: bool,
+    /// `A`'s strips not read from GDDR: with [`Feed::Own`] and `no_read`, the kernels alone.
+    pub no_strip: bool,
+    /// Each chunk's kernel takes its first `K` tile alone: the movers, credits and handoffs, with
+    /// next to no arithmetic. A kernel that did nothing would let NC clear the credits B still waits on.
+    pub one_tile: bool,
 }
 
 impl Probe {
@@ -114,6 +120,8 @@ pub enum Feed {
     Own,
     /// Read by one unit of each rectangle of a group and multicast to its rest.
     Stream,
+    /// Read for each rectangle of a group by a unit that computes nothing, and multicast to all of it.
+    Spare,
 }
 
 /// What `[m, k, n]` tiles cut as `s` take on a card, us: a fit to cuts of Muse Glimmer 1.5's four

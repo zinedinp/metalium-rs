@@ -3,7 +3,7 @@
 Tensix kernels and everything on the host that runs them: the instruction streams for the three compute roles (unpack
 on T0, math on T1, pack on T2), the L1 planner, the chip session, tensors in GDDR, traces, and moves between chips.
 
-Shippable. Depends on `tt-isa`, `tt-device`, `tt-layout` and `tt-kmd`, never on the simulator or a firmware image: the
+Shippable. Depends on `tensix-isa`, `tt-device`, `tt-layout` and `tt-kmd`, never on the simulator or a firmware image: the
 caller passes the images in. `burn-tt` is its main user.
 
 ```rust
@@ -53,8 +53,9 @@ op](../../docs/guide/adding-an-op.md).
 |---|---|
 | `tile_op` | the tile-generic op: a domain, tile maps, a body and a deal, lowered to jobs by passes (`distribute`, `lower`, `allocate`, `channels`, `dst`, `ahead`, `reuse`, `multicast`). Matmul, reductions and the SFPU ops are built on it |
 | `job`, `laid` | what the builders of ops with several kernels a job share: lists, moves of tiles and rows, jobs in rounds; kernels over tiles a job lays in L1 itself |
+| `compiled` | programs written whole, every unit's job together, and the checks that one passes before it runs; the large dense product's generator |
 | `matmul`, `matmul_order`, `datapath` | the Matrix Unit: `Fidelity`, `SrcRoute`, `Src` staging; accumulation order read off the instruction stream; unpacker and packer setup |
-| `sfpu`, `sfpu_roles` | SFPU programs and their host interpreter (`interp`): element-wise, reductions, scans, rounding, sort, top-k, chains; the three roles of a kernel that holds tiles in `Dst` |
+| `sfpu`, `sfpu_roles`, `pack_run` | SFPU programs and their host interpreter (`interp`): element-wise, reductions, scans, rounding, sort, top-k, chains; the three roles of a kernel that holds tiles in `Dst`; a run of tiles packed from one replayed body |
 | `attention`, `attention_bounded`, `chosen_attention`, `choice_mask`, `softmax` | attention as one op, for steps, chunks and chosen keys; the mask of each query's best blocks; long softmax rows |
 | `delta_rule`, `delta_blocks`, `causal_conv`, `grouped_filter` | Gated DeltaNet's recurrence and convolution; a two-tap filter with coefficients a group of columns |
 | `moe_fused`, `hyper_fused`, `sandwich`, `wide_top_k` | fused stages of mixture-of-experts and residual blocks; wide top-k |
@@ -93,7 +94,7 @@ change here with both `cargo clippy -p tt-kernels` and the workspace's.
 | Opening, settings, resetting | `bringup`, `claim`, `settings`, `tuning`, `recovery`, `error` |
 | One tile and its queues | `unit`, `unit_queue`, `mover_bounds`, `programs`, `clears` |
 | From an op to the queues | `next_op`, `submit`, `segments`, `linking`, `enqueue`, `barrier_wait`, `deferred` |
-| The ops themselves | `ops/`, a file a family; `measure` times a product's blocks, `twins` keeps packed one-row operands |
+| The ops themselves | `ops/`, a file a family; `compiled` queues a compiled program; `measure` times a product's blocks, `twins` keeps packed one-row operands |
 | GDDR and the host's memory | `memory`, `scratch_sharing`, `host_dma`, `host_io`, `packed_io` |
 | Capturing | `capture`, `paused`, `plan` (what stays in L1), `read_ahead`, `capture_end`, `program_bytes` |
 | Storing and replaying | `trace_store`, `stream_store`, `program_store`, `traces`, `replay`, `snapshot` |

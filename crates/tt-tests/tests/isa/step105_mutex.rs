@@ -4,7 +4,7 @@
 //! status, release from the host).
 //!
 //! The oracle is the pinned Blackhole pages (`ATGETM.md`, `ATRELM.md`,
-//! `SyncUnit.md`) and nothing in `tt-isa`: the arbitration rule below is
+//! `SyncUnit.md`) and nothing in `tensix-isa`: the arbitration rule below is
 //! written from the page text, not from `tensix_isa::sync::mutex`.
 //!
 //! The threads report "I hold it" by posting a semaphore of their own, which the

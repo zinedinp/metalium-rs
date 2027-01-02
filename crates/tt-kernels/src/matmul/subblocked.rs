@@ -7,13 +7,13 @@ use super::block_stream::{
 };
 use super::form::{Arithmetic, KernelForm};
 use super::items::{finish_output, out_format};
-use super::pair_order::{pair_code, pair_order, PairCode, PairOrder, TilesPair};
-use super::prelude::math_prelude;
-use super::probes::{one_b_column, skip_reload, with_throttle_override};
+use super::pair_order::{pair_code, pair_order, PairCode, PairEnd, PairOrder, TilesPair};
+use super::prelude::{math_prelude, math_setup};
+use super::probes::{accumulated_half, pack_is_replayed, skip_reload, with_throttle_override};
 use super::reload::{no_tiles, PriorLoad};
-use super::retarget::{write_bases, A_BASE_GPR, A_STRIDE_GPR, B_BASE_GPR};
+use super::retarget::{moved_bases, write_bases, A_BASE_GPR, A_STRIDE_GPR, B_BASE_GPR};
 use super::src_route::SrcFormats;
-use super::{MatmulSemaphores, TILE_DST_ROWS};
+use super::{MatmulSemaphores, Out, TILE_DST_ROWS};
 use crate::choice::Choice;
 use crate::code::{Code, Loop};
 use crate::datapath::{config_program, pack_dest_units, tile_base_units as units};
@@ -128,7 +128,11 @@ pub(crate) fn block_stream_kernel_subblocked(
         layout,
         plan,
         half,
-        continuing: c > 0,
+        continuing: c > 0 && accumulated_half().is_none(),
+        pack_half: accumulated_half().unwrap_or(half),
+        accumulates: c > 0 && accumulated_half().is_some(),
+        setup: true,
+        replayed: pack_is_replayed(),
         rows,
         count,
         fmts,
@@ -138,22 +142,112 @@ pub(crate) fn block_stream_kernel_subblocked(
         tiles: pair.tiles(),
         pair,
     };
-    let roles = [kernel.unpack(), kernel.math(), kernel.pack()];
-    // Where a role's program does not fit its slot or the program cache, the looped kernel runs.
-    let fits = |role: &Code| {
-        role.stored().is_ok_and(|(words, _)| {
-            words.len() <= tensix_isa::mailbox::PROGRAM_MAX as usize
-                && crate::program_cache::admitted(words.len())
-        })
-    };
-    if !roles.iter().all(fits) {
+    kernel.roles()
+}
+
+/// One chunk of a block whose partial sums stay in L1, where the packer adds each chunk's to them
+/// ([`accumulating_kernel`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Accumulated {
+    /// The chunk's `[rows, K, columns]` in tiles.
+    pub tiles: [usize; 3],
+    pub a_at: u32,
+    pub b_at: u32,
+    /// The first slot of the sums, row-major, FP32.
+    pub sums_at: u32,
+    pub slots: super::Slots,
+    /// [`BlockStreamLayout::b_by_column`].
+    pub b_by_column: bool,
+    /// Whether the block starts with this chunk, which writes its sums over what lies there.
+    pub first: bool,
+    /// Whether its unpack and math roles configure their units. The kernel before one that does not has to be another
+    /// chunk of the same route, fidelity and shape of operands.
+    pub setup: bool,
+    /// For a block's last chunk, whose sums go back to `Dst` and are packed as the result over their own slots: what
+    /// it packs. It may not start before the chunk ahead of it has packed.
+    pub result: Option<Out>,
+}
+
+/// The roles of `chunk`, on semaphores that start as [`subblock_init`] says, and the family by which one may
+/// start while another still runs ([`crate::code::Programs::overlapped`]). Each chunk's sums are rounded
+/// on their own, then added: not the bits of [`block_stream_kernel_subblocked`]. `None` as there.
+pub(crate) fn accumulating_kernel(
+    chunk: &Accumulated,
+    how: Arithmetic,
+    (sems, reload): (MatmulSemaphores, super::ReloadSemaphores),
+) -> Option<(crate::code::LoopedRoles, u16)> {
+    let [rows, count, cols] = chunk.tiles;
+    let fmts = how.route.src_formats();
+    // The packer walks the whole block from one configuration.
+    let walked = rows * cols <= crate::datapath::pack_run_tiles(TILE_SLOT as u32);
+    if pair_order().resolve(fmts) != PairOrder::Tiles || !walked {
         return None;
     }
-    let [unpack, math, pack] = roles;
-    Some((
-        [unpack.ins, math.ins, pack.ins],
-        [unpack.loops, math.loops, pack.loops],
-    ))
+    let layout = BlockStreamLayout {
+        tiles: chunk.tiles,
+        a_at: [chunk.a_at; 2],
+        b_at: [chunk.b_at; 2],
+        slots: chunk.slots,
+        out: [chunk.sums_at; 2],
+        sems,
+        reload,
+        init: Vec::new(),
+        b_by_column: chunk.b_by_column,
+        a_stacked: None,
+    };
+    let plan = RowPlan::choose(cols, DstPlan::HALF);
+    let form = KernelForm {
+        out: chunk.result.unwrap_or(Out::Fp32),
+        ..KernelForm::PLAIN
+    };
+    let pair = pair_code(
+        (chunk.a_at, chunk.b_at),
+        fmts,
+        how.fidelity,
+        form.b_transposed,
+        form.live,
+    );
+    let mut widths: Vec<usize> = plan.subblocks.iter().map(|s| s.w).collect();
+    widths.dedup();
+    Subblocked {
+        layout: &layout,
+        plan: &plan,
+        half: 0,
+        continuing: chunk.result.is_some(),
+        pack_half: 0,
+        accumulates: !chunk.first && chunk.result.is_none(),
+        replayed: chunk.result.is_none(),
+        setup: chunk.setup || chunk.result.is_some(),
+        rows,
+        count,
+        fmts,
+        form,
+        mutation: DstMutation::None,
+        widths,
+        tiles: pair.tiles(),
+        pair,
+    }
+    .roles()
+    .map(|roles| (roles, super::weight_stream::family(fmts)))
+}
+
+/// The configuration of [`Subblocked::pack_replayed`]: `tiles` tiles from `first` on, added to what lies there or not.
+fn replayed_words(first: u32, tiles: usize, accumulates: bool) -> ConfigWords {
+    let mut words = ConfigWords::new();
+    let (slot, fp32) = (TILE_SLOT as u32, tensix_isa::tile::L1Format::Fp32);
+    emit::built(crate::datapath::pack_tiles_config(
+        &mut words,
+        first.into(),
+        0,
+        tiles as u32,
+        slot,
+        fp32,
+    ));
+    with_throttle_override(&mut words);
+    if accumulates {
+        emit::built(words.set(thcon::THCON_SEC0_REG1_Pack_L1_Acc, 1));
+    }
+    words
 }
 
 /// One chunk of a block, as [`block_stream_kernel_subblocked`] computes it.
@@ -163,6 +257,14 @@ struct Subblocked<'a> {
     /// The half its operands and results are in; its priors are in the other.
     half: usize,
     continuing: bool,
+    /// The half its results are packed to, and whether they are added to what it holds
+    /// (`probe_accumulate`): else `half`, overwritten.
+    pack_half: usize,
+    accumulates: bool,
+    /// Whether its tiles are packed from one replayed body ([`Subblocked::pack_replayed`]).
+    replayed: bool,
+    /// [`Accumulated::setup`]; set for every other kernel.
+    setup: bool,
     rows: usize,
     /// Its `K` tiles.
     count: usize,
@@ -203,6 +305,25 @@ fn set(p: &mut Vec<Instruction>, gpr: Gpr, value: u32) {
 }
 
 impl Subblocked<'_> {
+    /// Its role programs; `None` where one does not fit its slot or the program cache.
+    fn roles(&self) -> Option<crate::code::LoopedRoles> {
+        let roles = [self.unpack(), self.math(), self.pack()];
+        let fits = |role: &Code| {
+            role.stored().is_ok_and(|(words, _)| {
+                words.len() <= tensix_isa::mailbox::PROGRAM_MAX as usize
+                    && crate::program_cache::admitted(words.len())
+            })
+        };
+        if !roles.iter().all(fits) {
+            return None;
+        }
+        let [unpack, math, pack] = roles;
+        Some((
+            [unpack.ins, math.ins, pack.ins],
+            [unpack.loops, math.loops, pack.loops],
+        ))
+    }
+
     /// The first `Dst` row of tile `t` of a section.
     fn row_of(&self, section: usize, t: usize) -> u32 {
         let dst = self.plan.plan;
@@ -223,7 +344,10 @@ impl Subblocked<'_> {
     }
 
     fn unpack(&self) -> Code {
-        let mut code = Code::plain(self.pair.prelude.clone());
+        let mut code = Code::plain(match self.setup {
+            true => self.pair.prelude.clone(),
+            false => Vec::new(),
+        });
         self.set_unpack_gprs(&mut code.ins);
         let load = || PriorLoad::new(&self.pair.words, &self.pair.adc, self.prior());
         let priors = self.continuing.then(load);
@@ -311,47 +435,53 @@ impl Subblocked<'_> {
     }
 
     /// Both bases at a subblock's first pair, `A`'s row and `B`'s next column, which goes on by the
-    /// subblock's `width`.
+    /// subblock's `width`. In an accumulating chunk a tile of the subblock before may still be on its way
+    /// ([`moved_bases`]); after a reload none may, which writes more of the configuration than the bases.
     fn first_pair(&self, width: Gpr) -> Vec<Instruction> {
-        let mut p = vec![
-            emit::wait_for_unpacker0(Before::CONFIG),
-            emit::wait_for_unpacker1(Before::CONFIG),
+        let waits = self.continuing || !self.replayed;
+        let mut p = Vec::new();
+        if waits {
+            p.extend([
+                emit::wait_for_unpacker0(Before::CONFIG),
+                emit::wait_for_unpacker1(Before::CONFIG),
+            ]);
+        }
+        p.extend([
             emit::add_gprs(A_BASE_GPR, ZERO_GPR, A_ROW_GPR),
             emit::add_gprs(B_BASE_GPR, ZERO_GPR, B_COL_GPR),
-        ];
+        ]);
         if self.layout.b_by_column {
             p.push(emit::add_gprs(B_KROW_GPR, ZERO_GPR, B_COL_GPR));
         }
         p.push(crate::datapath::gpr_settled());
-        p.extend(write_bases());
+        match waits {
+            true => p.extend(write_bases()),
+            false => p.extend(moved_bases()),
+        }
         p.push(emit::add_gprs(B_COL_GPR, width, B_COL_GPR));
         p
     }
 
     /// A subblock's `K` steps, each `A`'s tile, then `B`'s `w`, `B`'s base a slot on between them;
-    /// then both bases on to the next step, `B`'s by `kstep`.
+    /// then both bases on to the next step, `B`'s by `kstep`. Nothing waits for an unpacker here: that would
+    /// keep the next tile out of the `Src` bank the last one leaves free ([`moved_bases`]). A reload behind
+    /// the last step is held by [`PriorLoad::tiles`]' handshake instead.
     fn k_steps(&self, w: usize, kstep: Gpr) -> Vec<Item> {
         let mut tiles = vec![self.tiles.unpack_b];
         for _ in 1..w {
-            if !one_b_column() {
-                tiles.extend([
-                    emit::wait_for_unpacker0(Before::CONFIG),
-                    emit::add_gprs(B_BASE_GPR, B_SLOT_GPR, B_BASE_GPR),
-                    // The `WRCFG` reads the sum, not the GPR's old value (card 0,
-                    // `step246`, 1793338787: the next tile unpacked from this one's base).
-                    crate::datapath::gpr_settled(),
-                    emit::write_word(
-                        B_BASE_GPR,
-                        constant!(ConfigWord::of(thcon::THCON_SEC0_REG3_Base_address)),
-                    ),
-                    tensix_isa::sfpu::nop(),
-                    emit::wait_for_config(Before::UNPACKER),
-                ]);
-            }
-            tiles.push(self.tiles.unpack_b);
+            tiles.extend([
+                emit::add_gprs(B_BASE_GPR, B_SLOT_GPR, B_BASE_GPR),
+                // The `WRCFG` reads the sum, not the GPR's old value (card 0,
+                // `step246`, 1793338787: the next tile unpacked from this one's base).
+                crate::datapath::gpr_settled(),
+                emit::write_word(
+                    B_BASE_GPR,
+                    constant!(ConfigWord::of(thcon::THCON_SEC0_REG3_Base_address)),
+                ),
+                tensix_isa::sfpu::nop(),
+                self.tiles.unpack_b,
+            ]);
         }
-        tiles.push(emit::wait_for_unpacker0(Before::CONFIG));
-        tiles.push(emit::wait_for_unpacker1(Before::CONFIG));
         let mut on = if self.layout.b_by_column {
             // Both read the `K` row's first column: neither waits on the other's sum.
             vec![
@@ -362,7 +492,7 @@ impl Subblocked<'_> {
             vec![emit::add_gprs(B_BASE_GPR, kstep, B_BASE_GPR)]
         };
         on.push(crate::datapath::gpr_settled());
-        on.extend(write_bases());
+        on.extend(moved_bases());
         let unpack_a = Item::I(self.tiles.unpack_a);
         let a_on = |q: usize| Item::I(emit::add_gprs(A_BASE_GPR, self.a_step(q), A_BASE_GPR));
         if self.layout.a_stacked.is_some() {
@@ -387,8 +517,29 @@ impl Subblocked<'_> {
     }
 
     fn math(&self) -> Code {
-        let mut code = Code::plain(math_prelude());
-        code.ins.extend(&self.pair.math_mods);
+        // The chunk before an accumulating one may still be packed from `Dst`: each of its subblocks clears its own
+        // tiles, once they are free.
+        let (overlaps, sems) = (self.replayed, self.layout.sems);
+        let mut code = Code::plain(match (self.setup, overlaps) {
+            (false, _) => Vec::new(),
+            (true, true) => math_setup(),
+            (true, false) => math_prelude(),
+        });
+        if self.setup {
+            code.ins.extend(&self.pair.math_mods);
+            code.ins.extend(&self.tiles.end_mods);
+        }
+        let subblocks: usize = (0..self.rows).map(|r| self.plan.row(r).len()).sum();
+        if overlaps && subblocks % self.plan.plan.sections() as usize != 0 {
+            // The chunk before ended in the section that this one starts in: until it is packed, the free
+            // one is the other.
+            for _ in 0..self.plan.plan.sections() {
+                code.ins.extend(sync::take(sems.free, Before::MATRIX));
+            }
+            for _ in 0..self.plan.plan.sections() {
+                code.ins.extend(sync::post_after(Unit::Matrix, sems.free));
+            }
+        }
         // A period's subblocks lowered together: the tiles order's unit is recorded once a period and
         // replayed for every pair after.
         block_rows(&mut code, self.rows, self.plan.rows_a_period(), |rows| {
@@ -427,21 +578,19 @@ impl Subblocked<'_> {
             head.extend(sync::take(self.layout.reload.loaded, Before::MATRIX));
         }
         let mut p: Vec<Item> = head.into_iter().map(Item::I).collect();
-        let mut step = Vec::new();
-        for (t, row) in self.rows_of(section, w).enumerate() {
-            step.push(Item::I(math_offset(row)));
-            step.push(Item::I(self.tiles.reset));
-            step.push(self.tiles.unit.clone());
-            // `A`'s tile stays for the subblock's next.
-            step.push(Item::I(if t + 1 < w {
-                self.tiles.release_b
-            } else {
-                self.tiles.release_both
-            }));
+        // The subblock's tiles are one after another from the section's first, and `A`'s stays for all.
+        let first = self
+            .rows_of(section, w)
+            .next()
+            .expect("a subblock has a tile");
+        p.extend([math_offset(first), self.tiles.reset].map(Item::I));
+        if self.form.out.quantized() {
+            p.push(Item::I(self.tiles.after_sfpu));
         }
+        let ends = (1..=w).map(|t| if t < w { PairEnd::KeepA } else { PairEnd::Step });
         p.push(Item::Repeat {
             times: self.count as u32,
-            body: step,
+            body: self.tiles.pairs(ends),
         });
         let out = self.form.out;
         if out.quantized() {
@@ -454,10 +603,68 @@ impl Subblocked<'_> {
         p
     }
 
+    /// [`Subblocked::pack`] with its tiles from one replayed body (`datapath::pack_tile_body`): the packer's own
+    /// counters go from tile to tile, and only a subblock's half of `Dst` is set.
+    fn pack_replayed(&self) -> Code {
+        use crate::datapath::{pack_tile_body, pack_tiles_from_first_row, pack_tiles_setup};
+        let first = self.layout.out_slot(self.pack_half, self.plan.cols(), 0, 0) + SLOT_DATA;
+        let words = replayed_words(first, self.rows * self.plan.cols(), self.accumulates);
+        let mut code = Code::plain(config_program(&words));
+        code.ins.extend(pack_tiles_setup());
+        let gpr = |section: usize| {
+            Gpr::new(PACK_ROW_GPR.index() + section as u32).expect("the GPR after `PACK_ROW_GPR`")
+        };
+        for section in 0..self.plan.plan.sections() as usize {
+            set(
+                &mut code.ins,
+                gpr(section),
+                pack_row_word(&words, self.row_of(section, 0)),
+            );
+        }
+        block_rows(&mut code, self.rows, self.plan.rows_a_period(), |rows| {
+            let mut items = Vec::new();
+            for (_, Subblock { w, .. }, section) in rows.flat_map(|r| self.plan.row(r)) {
+                items.extend(sync::take(self.layout.sems.ready, Before::PACKER).map(Item::I));
+                // The subblock before has left the packer ([`sync::post_after`]).
+                items.extend(
+                    [
+                        emit::write_word(gpr(section), constant!(ConfigWord::of(PACK_ROW))),
+                        tensix_isa::sfpu::nop(),
+                        emit::wait_for_config(Before::PACKER),
+                        pack_tiles_from_first_row(),
+                    ]
+                    .map(Item::I),
+                );
+                items.push(Item::Repeat {
+                    times: w as u32,
+                    body: pack_tile_body().into_iter().map(Item::I).collect(),
+                });
+                items.extend(
+                    sync::post_after(Unit::Packer, self.layout.sems.free)
+                        .into_iter()
+                        .map(Item::I),
+                );
+            }
+            lowered(items)
+        });
+        // Later packs read `Dst` from row 0 (as `pack_config` writes it).
+        code.ins.push(emit::wait_for_packer(Before::CONFIG));
+        set(&mut code.ins, PACK_ROW_GPR, pack_row_word(&words, 0));
+        code.ins.extend([
+            crate::datapath::gpr_settled(),
+            emit::write_word(PACK_ROW_GPR, constant!(ConfigWord::of(PACK_ROW))),
+            emit::wait_for_packer(Before::EVERYTHING),
+        ]);
+        code
+    }
+
     /// The whole configuration once, then each output's destination and `Dst` rows.
     fn pack(&self) -> Code {
+        if self.replayed && !self.form.out.quantized() {
+            return self.pack_replayed();
+        }
         let slot = units(TILE_SLOT);
-        let first = self.layout.out_slot(self.half, self.plan.cols(), 0, 0) + SLOT_DATA;
+        let first = self.layout.out_slot(self.pack_half, self.plan.cols(), 0, 0) + SLOT_DATA;
         let mut words = ConfigWords::new();
         crate::datapath::pack_config(&mut words, first);
         with_throttle_override(&mut words);
@@ -465,6 +672,9 @@ impl Subblocked<'_> {
             thcon::THCON_SEC0_REG1_Out_data_format,
             out_format(self.form.out),
         ));
+        if self.accumulates {
+            emit::built(words.set(thcon::THCON_SEC0_REG1_Pack_L1_Acc, 1));
+        }
         let mut code = Code::plain(config_program(&words));
         let p = &mut code.ins;
         set(p, SLOT_GPR, slot);
@@ -601,4 +811,42 @@ pub fn dst_subblocks() -> bool {
 /// [`dst_subblocks`] has them on: half-sync, the fewest even subblocks.
 pub(crate) fn dst_row_plan(cols: usize) -> Option<RowPlan> {
     dst_subblocks().then(|| RowPlan::choose(cols, DstPlan::HALF))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matmul::{Fidelity, SrcRoute};
+    use tensix_isa::format::TileFormat;
+
+    /// As `weight_stream`'s `what_the_roles_write_of_shared_words_agrees`, for the kernels that start while the one
+    /// before still runs: a configuration word that the unpack and the pack role both write is the same from either.
+    #[test]
+    fn the_roles_of_an_accumulating_chunk_write_shared_words_alike() {
+        let mut shared = 0;
+        let formats = [TileFormat::FP32, TileFormat::BF16, TileFormat::BFP8];
+        let pairs = formats
+            .iter()
+            .flat_map(|a| formats.iter().map(move |b| (*a, *b)));
+        for route in pairs.filter_map(|(a, b)| SrcRoute::edges(a, b)) {
+            let fmts = route.src_formats();
+            let pair = pair_code(
+                (0x10_0000, 0x12_0000),
+                fmts,
+                Fidelity::HiFi2,
+                false,
+                KernelForm::PLAIN.live,
+            );
+            for first in [true, false] {
+                let words = replayed_words(0x14_0010, 42, !first);
+                for &(at, value) in words.words() {
+                    if let Some(&(_, unpack)) = pair.words.words().iter().find(|w| w.0 == at) {
+                        assert_eq!(unpack, value, "word {at} for {route:?}");
+                        shared += 1;
+                    }
+                }
+            }
+        }
+        assert!(shared > 0, "the roles share no word: nothing was compared");
+    }
 }

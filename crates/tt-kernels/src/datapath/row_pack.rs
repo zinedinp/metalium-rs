@@ -50,6 +50,11 @@ const _: () = assert!(MAX_PACK_OUT_STRIDE_BYTES == 65_520);
 const _: () =
     assert!(pack0::PCK0_ADDR_CTRL_ZW_REG_1_Zstride.max_value() & !15 == MAX_PACK_OUT_STRIDE_BYTES);
 
+/// What the packer's output counters reach: their sum of counter times stride wraps here, 18 bits of bytes, so a
+/// tile or a row that far on or further lands this much before its place (`step369_pack_rows`,
+/// `the_output_counters_wrap_at_eighteen_bits`).
+pub const PACK_OUT_REACH_BYTES: u32 = 1 << 18;
+
 /// Why a row pack was refused, before any configuration word was written.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum PackRowsError {
@@ -67,6 +72,8 @@ pub enum PackRowsError {
     Dst { row: u32, tiles: u32 },
     /// The output runs past the end of L1.
     BeyondL1 { end: u64 },
+    /// The last tile or row starts this far from the first, past [`PACK_OUT_REACH_BYTES`].
+    BeyondCounter { offset: u64 },
 }
 
 fn pack_out_stride(bytes: u32) -> Result<(), PackRowsError> {
@@ -87,15 +94,24 @@ fn pack_dst_rows(row: u32, tiles: u32) -> Result<(), PackRowsError> {
     Ok(())
 }
 
-fn pack_out_span(l1: u64, bytes: u64) -> Result<(), PackRowsError> {
+/// The output from `l1` on, whose last tile or row, of `bytes`, starts `offset` after it by the counters.
+fn pack_out_span(l1: u64, offset: u64, bytes: u32) -> Result<(), PackRowsError> {
     if l1 < 16 || l1 % 16 != 0 {
         return Err(PackRowsError::NotAligned { l1 });
     }
-    let end = l1 + bytes;
+    let end = l1 + offset + u64::from(bytes);
     if end > tensix_isa::tensix::L1_SIZE {
         return Err(PackRowsError::BeyondL1 { end });
     }
+    if offset >= PACK_OUT_REACH_BYTES.into() {
+        return Err(PackRowsError::BeyondCounter { offset });
+    }
     Ok(())
+}
+
+/// The most tiles `stride` bytes apart that one configuration packs ([`PACK_OUT_REACH_BYTES`]).
+pub fn pack_run_tiles(stride: u32) -> usize {
+    PACK_OUT_REACH_BYTES.div_ceil(stride.max(1)) as usize
 }
 
 /// The four pack address modifiers' increments and clears; every other field of an
@@ -167,6 +183,79 @@ fn pack_adcs_from_zero() -> [Instruction; 3] {
     ]
 }
 
+/// The packer configured once for a run of [`pack_tile_body`]s: FP32 tiles from `Dst` row `dst_row` on,
+/// the first to `l1_dest`, each next one `tile_stride_bytes` on, written as `out` ([`pack_out_code`]). At most
+/// [`pack_run_tiles`] of them.
+pub fn pack_tiles_config(
+    words: &mut ConfigWords,
+    l1_dest: u64,
+    dst_row: u32,
+    tiles: u32,
+    tile_stride_bytes: u32,
+    out: L1Format,
+) -> Result<(), PackRowsError> {
+    pack_out_stride(tile_stride_bytes)?;
+    let bytes = match out {
+        L1Format::Bf16 => TILE_BYTES / 2,
+        _ => TILE_BYTES,
+    };
+    if tile_stride_bytes < bytes {
+        return Err(PackRowsError::Overlap {
+            stride: tile_stride_bytes,
+            needs: bytes,
+        });
+    }
+    let before = u64::from(tiles.max(1) - 1) * u64::from(tile_stride_bytes);
+    pack_out_span(l1_dest, before, bytes)?;
+    pack_config(words, l1_dest);
+    emit::built(words.set_all(&[
+        (thcon::THCON_SEC0_REG1_Out_data_format, pack_out_code(out)),
+        (global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, dst_row),
+        (pack0::PCK0_ADDR_CTRL_XY_REG_1_Ystride, tile_stride_bytes),
+    ]));
+    Ok(())
+}
+
+/// The pack thread's own state for [`pack_tile_body`], once a kernel, after [`pack_tiles_config`].
+pub fn pack_tiles_setup() -> Vec<Instruction> {
+    let group = PackAddrMod {
+        ysrc_incr: 4,
+        ..Default::default()
+    };
+    let next_tile = PackAddrMod {
+        ydst_incr: 1,
+        ..group
+    };
+    let mut p = vec![
+        state_id(),
+        pack_addr_mod(0, group),
+        pack_addr_mod(1, next_tile),
+    ];
+    p.extend(pack_adcs_from_zero());
+    p
+}
+
+/// One tile's sixteen `PACR`s, the same words every tile: the counters go on to the next 64 `Dst` rows and
+/// the next tile of L1. So a run of tiles is one replayed body, and nothing is configured or drained
+/// between two: a `PACR` samples its addresses as it starts (`PACR.md`, Blackhole).
+pub fn pack_tile_body() -> Vec<Instruction> {
+    let mut p = vec![pacr(Bits::MAX, Bits::ZERO, false); 15];
+    p.push(pacr(Bits::MAX, Bits::ONE, true));
+    p
+}
+
+/// `Dst` rows counted from the configured first one again, the output's counter left where it is: before
+/// the next run of [`pack_tile_body`]s from the same rows.
+pub fn pack_tiles_from_first_row() -> Instruction {
+    adc::zero(
+        Targets::PACKERS,
+        Coordinates {
+            y0: true,
+            ..Coordinates::NONE
+        },
+    )
+}
+
 /// A packer program around `body`: the previous pack drained, `words` written, the write
 /// landed before `body`'s first `PACR` ([`pack_tile_from_dst`](super::pack_tile_from_dst)'s shape).
 pub fn pack_with_config(words: &ConfigWords, body: &[Instruction]) -> Vec<Instruction> {
@@ -229,10 +318,8 @@ pub fn pack_face_order_config_as(
             needs: bytes,
         });
     }
-    pack_out_span(
-        l1_dest,
-        u64::from(tiles - 1) * u64::from(tile_stride_bytes) + u64::from(bytes),
-    )?;
+    let before = u64::from(tiles - 1) * u64::from(tile_stride_bytes);
+    pack_out_span(l1_dest, before, bytes)?;
     pack_config(words, l1_dest);
     emit::built(words.set_all(&[
         (thcon::THCON_SEC0_REG1_Out_data_format, pack_out_code(out)),
@@ -352,9 +439,11 @@ pub fn pack_rows_untilized_config(
             needs: TILE_ROW_BYTES * tiles,
         });
     }
+    let across = TILE_ROW_BYTES * (tiles - 1);
     pack_out_span(
         l1_first_row,
-        31 * u64::from(row_pitch_bytes) + u64::from(TILE_ROW_BYTES * tiles),
+        31 * u64::from(row_pitch_bytes) + u64::from(across),
+        TILE_ROW_BYTES,
     )?;
     pack_config(words, l1_first_row);
     emit::built(words.set_all(&[

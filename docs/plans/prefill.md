@@ -33,16 +33,29 @@ With the guessing layer of multi-token prediction a prefill takes about 1% longe
 - Look for a structure that removes traffic or waiting. Several of the items below are worth about 1% each.
 - Report ms, GB moved, idle units and the distance to 3 s.
 
-## Qwen4: open items
+## Qwen4: completed
 
-Times are from a 1,024-row chunk of four layers (68.98 ms, 257 ops), card clock, performance contract, card 1 (`1798786296`; it
-timed 221 ops, 59.24 ms of it). One layer in four is an attention layer. "Floor" is the least time the op's bytes and reads allow. The
-time above it bounds the gain; it is not a forecast.
+The 3 s goal is met within the agreement floors: 2,738.8 ms, top-1 94.53%, top-5 100%, PCC 0.99062
+([log](../learnings/performance-log.md#qwen4-35b-a3b-a-prefill-under-3-s-2027-01-01-cards-0-and-1)).
+
+- [x] **The route table over more units, in fewer ops** (`crates/tt-kernels/src/route.rs`): 2,999.5 -> 2,917.3 ms.
+- [x] **The attention's mask in one op** (`crates/tt-kernels/src/choice_mask.rs`): 2,917.3 -> 2,738.8 ms.
+- [x] **The fused experts' wait for room in L1**: two blocks held at a time gain nothing, dropped
+  ([failed-approaches](../learnings/failed-approaches.md)).
+- [x] **An expert's weights read once for up to eight of its pages** (`crates/tt-kernels/src/moe_fused/share.rs`): four layers
+  559.7 -> 549.4 ms.
+- [x] **The ops measured again** with both changes in: the table below.
+
+## Qwen4: what could make it faster still
+
+None of this is needed for the goal. Times are from a 1,024-row chunk of four layers (68.98 ms, 257 ops), card clock,
+performance contract, card 1 (`1798786296`; it timed 221 ops, 59.24 ms of it). One layer in four is an attention layer.
+"Floor" is the least time the op's bytes and reads allow. The time above it bounds the gain; it is not a forecast.
 
 | Op | Time | Floor | What stands out |
 |---|--:|--:|---|
 | Online attention, its attention layer | 10.03 ms | 5.58 | 2.83 GB read, of 75 MB |
-| Fused experts (`moe_grouped_fused`), a layer | 4.49 ms | 3.87 | 1.85 GB read; an expert's weights once for each of its pages |
+| Fused experts (`moe_grouped_fused`), a layer, before pages shared weights | 4.49 ms | 2.8 | 1.27-1.36 GB read: the profile's 1.85 counts unused pages, which read nothing |
 | Hyper-connection read and the inject product, each | 0.77 ms | 0.28 | units 0-31 run a job of both ops |
 | DeltaNet's gate and its output product, a layer | 0.81 ms | 0.55 | 18% of unit time idle |
 | DeltaNet's convolution and gate inputs, a layer | 0.52 ms | 0.15 | 11 kernels in a row, through GDDR |
@@ -53,9 +66,13 @@ time above it bounds the gain; it is not a forecast.
 - [ ] **The inject product inside the hyper-connection read** (`crates/tt-kernels/src/hyper_fused/read_mix.rs`). `xn @ W_inj` runs on units
   0-31 beside the read, which gives every unit as much: those units take 805 us, the middle one 573. The read's jobs hold `xn`
   already. Two reads a layer.
-- [ ] **An expert's weights read once for two of its pages** (`crates/tt-kernels/src/moe_fused.rs`). With the weights of every second page
-  left out, four layers prefill 8,192 tokens 32-33 ms sooner, of 583 and 530 (`1798780114`, `1798780225`): that is the bound. Two pages'
-  `A` are 532 KB of a unit's 896.
+- [ ] **The fused experts' blocks held two at a time, tried again** (`crates/tt-kernels/src/moe_fused.rs`). It gained nothing while the op's
+  bytes bound it. Pages of one expert now share its weights, and a unit still waits 0.42 ms an op for room in L1, 0.47 on its
+  neighbours and 0.22 for reads to land, of 4.08 (means, `1798834247`).
+- [ ] **Online attention's keys and values read in large requests** (`crates/tt-kernels/src/attention/online.rs`). Its 2.83 GB for 75 MB
+  cost the mover ~1.9 ms, at ~150 ns of its own work a tile, not GDDR's. Copies between units save little: ~0.5 ms, by
+  arithmetic. A cache laid by column takes ~32 requests a block, not 128 (~1 ms, by arithmetic), but its rows would have
+  to be written so.
 - [ ] **DeltaNet's gate inputs as one op** (`softplus(a + bias) * -exp(A_log)` and `sigmoid(b)`), or inside the delta
   rule's first stage (`crates/tt-kernels/src/delta_blocks.rs`). The convolution already ends in its `silu`.
 - [ ] **`combine_dense`'s deal** (`crates/tt-kernels/src/tensor/combine_dense.rs`). The slowest unit takes 485 us, the
@@ -91,7 +108,9 @@ Do not use the cards for these until the hold is lifted.
 
 ## Any model
 
-- [ ] **Dense `A` multicast from spare units.** Below.
+- [ ] **Dense `A` multicast from spare units.** Built as `compiled::Gemm`; below, what it gives a chunk's products.
+- [ ] **Compiled products for 1,024 rows and more.** `compiled::Gemm` runs them 1.6-2x faster than the session's schedules where `B` is BF16 or the fidelity LoFi, and level with a BFP8 `B` at HiFi2
+  ([log](../learnings/performance-log.md#dense-products-compiled-whole-fed-by-units-of-their-own-2027-01-01-card-1)). Nothing chooses them yet: the measured choice should time them.
 - [ ] **Products of short chunks.** At 128-256 rows a layer's products use 32-74 of 120 units and read `A` again 23-59
   times. Spreading them over the grid lost. Skipping the repeated reads bounds the gain at 5.8-6.0 ms a chunk on
   SmolLM2-1.7B.
@@ -107,37 +126,22 @@ Do not use the cards for these until the hold is lifted.
 
 ### Dense `A` multicast from spare units
 
-[compiled-programs.md](compiled-programs.md) (Phase 1.3, Practical Test A) targets `[2048,8192] @ [8192,2048]` and
-`[2048,2048] @ [2048,16384]` using the same dedicated reader/multicast hubs outside compute rectangles via
-`CompiledProgram`. Coordinate with that test so the multicast design and bound are not duplicated.
+A dense product of a chunk with fewer rows than units want has many column blocks and few row blocks, and every unit of a row reads the same strip of `A` from GDDR. In `compiled::Gemm` units that compute nothing
+read and multicast for those that do. On `[·,2048] @ [2048,12352]`:
 
-**The problem.** A dense product of a chunk with fewer rows than units want has many column blocks and few row blocks.
-Every unit of a row reads the same strip of `A` from GDDR.
+| Rows | `B` BF16, HiFi2 | BFP8, HiFi2 | BFP8, HiFi4 |
+|---|--:|--:|--:|
+| 256 | 25% faster | 4-5% faster | 40% slower |
+| 128 | 6% faster | 20% slower | 14% slower |
 
-**The design.** Units that compute nothing read the strips of `A` and multicast them to the units that compute. The
-existing multicast (`TT_OPERAND_REUSE=mcast`) loses because its senders also gather `B` and multiply, so their reads
-are the critical path. A sender here does nothing else.
-
-- The number of senders is the rate the product consumes `A` at, over what one unit can read and send (take 6.5 GB/s
-  until measured), rounded up.
-- Receivers are a full rectangle, as `op::WRITE_L1_MCAST` needs. A sender lies outside it.
-- Credits go both ways, and all linked programs are placed before any list is queued (`Session::place_linked` in
-  `crates/tt-kernels/src/session/unit_queue.rs`), as for pull.
-- Bits do not change.
-
-At one tile row (a decoding step) this was built and lost: a free hand-out of `A` is worth 3% there
-([failed-approaches.md](../learnings/failed-approaches.md), "A one-row product's `A` read once by idle units"). A chunk
-of 128-256 rows has not been tried.
-
-**Bound first,** with a probe on DeltaNet's input projection at 256 rows: receivers with `A` already in L1, and
-senders alone. Continue only if the product would get at least 25% faster. Then a ttsim gate against the unshared
-product, with one strip swapped as the negative control; then silicon; then a candidate in the measured choice, not a
-default of its own.
+- A model's weights are BFP8 here, so a chunk of 128-256 rows gains nothing worth its choice. Its bound, `A` handed out free, was 1.3-1.5x at HiFi4: a stream also hands out `B`, on fewer units, and that costs more than `A`'s reads.
+- What is left is `A` alone, multicast to blocks that read `B` themselves as today.
 
 ## Done when
 
-- [x] Qwen4 prefills 8,192 tokens in 3,000 ms or less, whole model, two cards, medians of a release run.
+- [x] Qwen4 prefills 8,192 tokens in 3,000 ms or less, whole model, two cards, medians of a release run: 2,738.8 ms.
 - [ ] Inkling does too, once its hold is lifted.
-- [ ] The scoreboard has both rows, and what was tried and lost has its rows in failed-approaches.
+- [x] The scoreboard has Qwen4's row, and what was tried and lost on it has its rows in failed-approaches.
+- [ ] The same for Inkling.
 
 Then this file goes, and what it taught moves to the guides.

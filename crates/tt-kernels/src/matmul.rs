@@ -23,6 +23,7 @@ mod retarget;
 mod src_route;
 mod staging;
 mod subblocked;
+mod turned;
 pub mod weight_stream;
 
 use crate::code::Programs;
@@ -81,8 +82,8 @@ pub use prelude::{
 pub(crate) use probes::program_settings;
 #[cfg(any(test, feature = "test-probes"))]
 pub use probes::{
-    probe_fp32_row_strides, probe_half_whole_srcb, probe_one_b_column, probe_skip_reload,
-    probe_throttle, probe_throttle_override,
+    probe_accumulate, probe_fp32_row_strides, probe_half_whole_srcb, probe_pack_replayed,
+    probe_skip_reload, probe_throttle, probe_throttle_override,
 };
 pub(crate) use reload::{PriorLoad, ReloadSemaphores};
 pub(crate) use resident_block::{BlockKernel, ResidentBlock};
@@ -92,8 +93,16 @@ pub use staging::{
 };
 #[cfg(any(test, feature = "test-probes"))]
 pub use subblocked::probe_dst_mutation;
-pub(crate) use subblocked::{dst_row_plan, dst_tile_blocks, subblock_init};
+pub(crate) use subblocked::{
+    accumulating_kernel, dst_row_plan, dst_tile_blocks, subblock_init, Accumulated,
+};
 pub use subblocked::{dst_subblocks, set_dst_subblocks, subblocked_built, DstMutation};
+#[cfg(any(test, feature = "test-probes"))]
+pub use turned::probe_turn_keeps_faces;
+pub use turned::set_turn_a;
+#[cfg(test)]
+pub(crate) use turned::TURN_HERE;
+pub(crate) use turned::{declare as declare_turn, turned, turns_a, Turn};
 
 /// The matmul's names for the two semaphores its math and pack roles hand
 /// `Dst` over with, as its plan assigned them. The semaphores themselves are

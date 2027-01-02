@@ -607,6 +607,7 @@ fn a_sender_s_refill_waits_for_its_send_and_not_for_that_batch_s_results() {
                 let at = slot(s);
                 scatter.push(
                     words::L1Multicast {
+                        tell: 0,
                         corners,
                         to: at,
                         from: at,
@@ -690,6 +691,7 @@ fn a_reserve_guards_only_the_sends_popped_before_it() {
     let scatter = vec![
         transfer(Action::Wait),
         words::L1Multicast {
+            tell: 0,
             corners,
             to: 0x2_0000,
             from: 0x2_0000,
@@ -1038,4 +1040,36 @@ fn a_wedged_tile_says_what_clears_it() {
         text.contains("only 3") && text.contains("(1, 2)") && text.contains("tt-smi -r"),
         "{text}"
     );
+}
+
+/// A linked op's groups are cut where the kernels' semaphores change: a list has one set of them, and each group is
+/// to make one list.
+#[test]
+fn a_linked_group_ends_where_the_semaphores_change() {
+    use crate::between_units::CreditSlot;
+    use crate::code::Programs;
+    use crate::tensor::{Job, Step};
+    use tensix_isa::sync::Semaphore;
+    let programs = Programs::once(Default::default());
+    let waits = vec![CreditSlot::new(0).wait(1)];
+    let job = |starts: [u8; 5]| -> Job {
+        starts
+            .into_iter()
+            .flat_map(|n| {
+                [
+                    Step::list("reads", waits.clone()),
+                    Step::kernel(programs.clone(), vec![(Semaphore::ALL[0], n, 15)], None),
+                    Step::list("writes", Vec::new()),
+                ]
+            })
+            .collect()
+    };
+    let chunks = |starts| -> Vec<usize> {
+        let groups = super::linked_groups(&[job(starts), job(starts)], 2).expect("whole chunks");
+        let groups = groups.expect("units that wait on each other");
+        let steps = groups[1].iter().flatten().map(Vec::len);
+        steps.map(|n| n / 3).collect()
+    };
+    assert_eq!(chunks([0; 5]), [5]);
+    assert_eq!(chunks([0, 0, 1, 0, 0]), [2, 1, 2]);
 }

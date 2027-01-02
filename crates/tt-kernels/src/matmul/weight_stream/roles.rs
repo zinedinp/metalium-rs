@@ -6,7 +6,7 @@ use crate::datapath::{config_program, pack_dest_units, tile_base_units as units}
 use crate::emit;
 use crate::loops::Item;
 use crate::matmul::items::{finish_output, out_format, out_tile};
-use crate::matmul::pair_order::{pair_code, PairCode, TilesPair};
+use crate::matmul::pair_order::{pair_code, PairCode, PairEnd, TilesPair};
 use crate::matmul::subblocked::{math_offset, pack_row_word, PACK_ROW};
 use crate::matmul::{
     math_prelude, Fidelity, LiveRows, MatmulSemaphores, Out, PriorLoad, ReloadSemaphores, Slots,
@@ -67,11 +67,15 @@ pub(super) struct ChunkCode {
 pub(super) struct Sems {
     pub(super) pack: MatmulSemaphores,
     pub(super) reload: ReloadSemaphores,
+    /// Posted by the unpack role's thread when it has read a chunk ([`tensix_isa::dataflow::overlap`]).
+    pub(super) done: sync::Semaphore,
 }
 
-/// `Dst`'s first row of a subblock's tile `(r, t)`.
-fn row_of(r: usize, t: usize) -> u32 {
-    ((r * WIDTH + t) as u32) * TILE_DST_ROWS
+/// `Dst`'s first row of a subblock's tile `(r, t)`: its tiles lie in the order a `K` step takes them
+/// ([`columns`]), so that each pair ends a tile further on.
+fn row_of(r: usize, t: usize, cols: usize) -> u32 {
+    let turn = if r % 2 == 0 { t } else { cols - 1 - t };
+    ((r * cols + turn) as u32) * TILE_DST_ROWS
 }
 
 /// The columns of a strip row in the order a `K` step takes them: there, then back.
@@ -150,14 +154,6 @@ fn set(p: &mut Vec<Instruction>, gpr: Gpr, value: u32) {
     p.extend(emit::set_gpr(gpr, value));
 }
 
-/// Unpacks held until a base just written is in place.
-fn base_landed() -> [Instruction; 2] {
-    [
-        tensix_isa::sfpu::nop(),
-        emit::wait_for_config(Before::UNPACKER),
-    ]
-}
-
 impl Chunk<'_> {
     /// A role's setup, where this chunk writes it.
     fn setup(&self, words: Vec<Instruction>) -> Vec<Instruction> {
@@ -171,7 +167,7 @@ impl Chunk<'_> {
     /// The `Dst` rows of the subblock's tiles, row-major.
     fn dst_rows(&self) -> impl Iterator<Item = u32> + '_ {
         let cols = self.c.cols;
-        (0..self.c.rows).flat_map(move |r| (0..cols).map(move |t| row_of(r, t)))
+        (0..self.c.rows).flat_map(move |r| (0..cols).map(move |t| row_of(r, t, cols)))
     }
 
     fn unpack(&self) -> Code {
@@ -199,49 +195,37 @@ impl Chunk<'_> {
             let priors = PriorLoad::new(&self.pair.words, &self.pair.adc, partial);
             p.extend(priors.tiles([PARTIAL, SLOT], self.dst_rows(), self.sems.reload));
         }
-        let step = self.unpack_step();
-        code.loops.push(Loop {
-            start: p.len() as u32,
-            len: step.len() as u32,
-            count: c.count as u32,
-        });
-        p.extend(step);
+        let body = self.unpack_step().into_iter().map(Item::I).collect();
+        let times = c.count as u32;
+        p.extend(crate::loops::lower_with(&[Item::Repeat { times, body }], false).words);
         p.push(emit::wait_for_unpacker0(Before::EVERYTHING));
         p.push(emit::wait_for_unpacker1(Before::EVERYTHING));
         code
     }
 
-    /// One `K` step: each row's `A` tile, held while the columns' `B` tiles pass, there and back.
+    /// One `K` step: each row's `A` tile, held while the columns' `B` tiles pass, there and back. The
+    /// replay buffer holds its words, so that T0 pushes one a step: pushed word by word they take longer
+    /// than the step's arithmetic at LoFi. A base is written while the unpack before it runs
+    /// ([`moved_bases`](crate::matmul::retarget::moved_bases)).
     fn unpack_step(&self) -> Vec<Instruction> {
         let c = self.c;
         const SEC_A: ConfigWord = constant!(ConfigWord::of(thcon::THCON_SEC1_REG3_Base_address));
         const SEC_B: ConfigWord = constant!(ConfigWord::of(thcon::THCON_SEC0_REG3_Base_address));
-        let mut step = vec![
-            emit::wait_for_unpacker0(Before::CONFIG),
-            emit::wait_for_unpacker1(Before::CONFIG),
-            crate::datapath::gpr_settled(),
-            emit::write_word(A_GPR[0], SEC_A),
-            emit::write_word(B_GPR[0], SEC_B),
-        ];
-        step.extend(base_landed());
+        let mut step = vec![crate::datapath::gpr_settled()];
         for (r, &gpr) in A_GPR[..c.rows].iter().enumerate() {
-            if r > 0 {
-                step.push(emit::wait_for_unpacker1(Before::CONFIG));
-                step.push(emit::write_word(gpr, SEC_A));
-                step.extend(base_landed());
-            }
-            step.push(self.tiles.unpack_a);
-            for (n, t) in columns(r, c.cols).into_iter().enumerate() {
-                // The turn: the last row's last tile is still in `SrcA`.
-                if n == 0 && r > 0 {
-                    continue;
-                }
-                if n > 0 {
-                    step.push(emit::wait_for_unpacker0(Before::CONFIG));
-                    step.push(emit::write_word(B_GPR[t], SEC_B));
-                    step.extend(base_landed());
-                }
-                step.push(self.tiles.unpack_b);
+            // The turn's tile is still in `SrcA`.
+            let mut tiles = columns(r, c.cols).into_iter().skip(usize::from(r > 0));
+            let first = tiles.next();
+            step.push(emit::write_word(gpr, SEC_A));
+            step.extend(first.map(|t| emit::write_word(B_GPR[t], SEC_B)));
+            step.extend([tensix_isa::sfpu::nop(), self.tiles.unpack_a]);
+            step.extend(first.map(|_| self.tiles.unpack_b));
+            for t in tiles {
+                step.extend([
+                    emit::write_word(B_GPR[t], SEC_B),
+                    tensix_isa::sfpu::nop(),
+                    self.tiles.unpack_b,
+                ]);
             }
         }
         for &gpr in B_GPR[..c.cols].iter().rev() {
@@ -250,6 +234,7 @@ impl Chunk<'_> {
         for &gpr in &A_GPR[..c.rows] {
             step.push(emit::add_gprs(gpr, A_STEP, gpr));
         }
+        assert!(step.len() <= tensix_isa::frontend::REPLAY_BUFFER as usize);
         step
     }
 
@@ -261,6 +246,7 @@ impl Chunk<'_> {
         let clear = setup.pop().expect("the clear");
         assert_eq!(clear, crate::datapath::CLEAR_DST);
         setup.extend(&self.pair.math_mods);
+        setup.extend(&self.tiles.end_mods);
         let mut code = Code::plain(self.setup(setup));
         if let Some(start) = c.first {
             code.ins
@@ -273,6 +259,7 @@ impl Chunk<'_> {
                 code.ins.extend(sync::take(reload.loaded, Before::MATRIX));
             }
         }
+        code.ins.push(self.tiles.reset);
         repeated(&mut code, self.math_step(), c.count);
         code.ins.push(emit::wait_for_matrix(Before::EVERYTHING));
         code.ins.push(math_offset(0));
@@ -287,20 +274,12 @@ impl Chunk<'_> {
     /// One `K` step's pairs, each handing back the tile that the next does not take.
     fn math_step(&self) -> Vec<Item> {
         let (rows, cols) = (self.c.rows, self.c.cols);
-        let mut step = Vec::new();
-        for r in 0..rows {
-            for (n, t) in columns(r, cols).into_iter().enumerate() {
-                step.push(Item::I(math_offset(row_of(r, t))));
-                step.push(Item::I(self.tiles.reset));
-                step.push(self.tiles.unit.clone());
-                step.push(Item::I(match (n + 1 == cols, r + 1 == rows) {
-                    (false, _) => self.tiles.release_b,
-                    (true, false) => self.tiles.release_a,
-                    (true, true) => self.tiles.release_both,
-                }));
-            }
-        }
-        step
+        let pairs = (0..rows).flat_map(|r| (0..cols).map(move |n| (n + 1 == cols, r + 1 == rows)));
+        self.tiles.pairs(pairs.map(|end| match end {
+            (false, _) => PairEnd::KeepA,
+            (true, false) => PairEnd::KeepB,
+            (true, true) => PairEnd::Step,
+        }))
     }
 
     fn pack(&self) -> Vec<Instruction> {
@@ -314,20 +293,7 @@ impl Chunk<'_> {
 
     /// The subblock packed as `out`, its first tile's datums at `first`.
     fn pack_tiles(&self, out: Out, first: u32) -> Vec<Instruction> {
-        let mut words = ConfigWords::new();
-        crate::datapath::pack_config(&mut words, first);
-        emit::built(words.set(thcon::THCON_SEC0_REG1_Out_data_format, out_format(out)));
-        if out == Out::Bfp8 {
-            // As `bfp::compress` packs a tile.
-            let exponents = TileFormat::BFP8.image().exponent_section_bytes();
-            emit::built(words.set_all(&[
-                (
-                    thcon::THCON_SEC0_REG1_Exp_section_size,
-                    exponents as u32 / 16,
-                ),
-                (alu::ALU_ROUNDING_MODE_Packer_srnd_en, 0),
-            ]));
-        }
+        let words = pack_words(out, first);
         let mut p = config_program(&words);
         let tile = pack_dest_units(first + SLOT_BYTES) - pack_dest_units(first);
         set(&mut p, OUT_STEP, tile);
@@ -362,6 +328,36 @@ impl Chunk<'_> {
     }
 }
 
+/// What sets the configuration words a chunk's unpack and pack roles share with the Matrix Unit: the
+/// operands' formats, and nothing of the chunk or its result
+/// (`what_the_roles_write_of_shared_words_agrees`).
+pub(in crate::matmul) fn family(fmts: SrcFormats) -> u16 {
+    let code = |format: tensix_isa::tile::L1Format| {
+        let code = format.code();
+        code.expect("the format of an operand that is unpacked") as u16
+    };
+    code(fmts.a) | (fmts.a_out as u16) << 4 | code(fmts.b) << 8 | (fmts.b_out as u16) << 12
+}
+
+/// The pack role's configuration for a subblock packed as `out`, its first tile's datums at `first`.
+fn pack_words(out: Out, first: u32) -> ConfigWords {
+    let mut words = ConfigWords::new();
+    crate::datapath::pack_config(&mut words, first);
+    emit::built(words.set(thcon::THCON_SEC0_REG1_Out_data_format, out_format(out)));
+    if out == Out::Bfp8 {
+        // As `bfp::compress` packs a tile.
+        let exponents = TileFormat::BFP8.image().exponent_section_bytes();
+        emit::built(words.set_all(&[
+            (
+                thcon::THCON_SEC0_REG1_Exp_section_size,
+                exponents as u32 / 16,
+            ),
+            (alu::ALU_ROUNDING_MODE_Packer_srnd_en, 0),
+        ]));
+    }
+    words
+}
+
 /// [`chunk_roles`] as a kernel's programs, or, with no chunk, a kernel of none ([`Probe::empty`]).
 ///
 /// [`Probe::empty`]: super::Probe::empty
@@ -375,9 +371,48 @@ pub(super) fn chunk_programs(
     static KEPT: KeptPrograms<Key, Programs> = KeptPrograms::new("weight-stream programs");
     KEPT.get_or_build((chunk, sems, route, fidelity), (), |keep, key, ()| {
         let (chunk, sems, route, fidelity) = key;
-        keep.programs(match chunk {
-            Some(code) => chunk_roles(code, sems, *route, *fidelity),
-            None => Default::default(),
-        })
+        match chunk {
+            Some(code) => {
+                let programs = keep.programs(chunk_roles(code, sems, *route, *fidelity));
+                programs.overlapped(keep, sems.done, family(route.src_formats()))
+            }
+            None => keep.programs(Default::default()),
+        }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chunk may start while the one before still runs, so while the Matrix Unit works and the packer
+    /// packs, the unpack role writes its configuration again and the pack role its own: a word that both
+    /// write has to be the same from either.
+    #[test]
+    fn what_the_roles_write_of_shared_words_agrees() {
+        let formats = [TileFormat::FP32, TileFormat::BF16, TileFormat::BFP8];
+        let mut families = std::collections::HashSet::new();
+        let mut shared = 0;
+        for (a, b) in formats
+            .iter()
+            .flat_map(|a| formats.iter().map(move |b| (*a, *b)))
+        {
+            let Some(route) = SrcRoute::edges(a, b) else {
+                continue;
+            };
+            let fmts = route.src_formats();
+            assert!(families.insert(family(fmts)), "{a:?} {b:?}");
+            let pair = pair_code((0x10_0000, 0x12_0000), fmts, Fidelity::HiFi2, false, LIVE);
+            for out in [Out::Fp32, Out::Bf16, Out::Bfp8] {
+                for &(at, value) in pack_words(out, 0x14_0010).words() {
+                    let other = pair.words.words().iter().find(|w| w.0 == at);
+                    if let Some(&(_, unpack)) = other {
+                        assert_eq!(unpack, value, "word {at} for {a:?} by {b:?} as {out:?}");
+                        shared += 1;
+                    }
+                }
+            }
+        }
+        assert!(shared > 0, "the roles share no word: nothing was compared");
+    }
 }

@@ -1,8 +1,8 @@
 //! The source identity of the code that builds a product's programs and lists (this crate's and
-//! `tt-isa`'s sources), for the caches a process keeps for the next one (`crate::cache`): a
+//! `tensix-isa`'s sources), for the caches a process keeps for the next one (`crate::cache`): a
 //! choice measured by one build is never read by another, whose programs or candidates may
 //! differ without the firmware images changing. FNV-1a over each file's path (relative to its
-//! crate) and bytes, in path order; `TT_KERNELS_SOURCE`. And the same of `tt-isa` and the files that make a
+//! crate) and bytes, in path order; `TT_KERNELS_SOURCE`. And the same of `tensix-isa` and the files that make a
 //! product's programs and jobs alone (`PRODUCT`), `TT_PRODUCT_SOURCE`: what a shortlist
 //! (`crate::shortlist`) is kept under.
 
@@ -64,7 +64,7 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 fn main() {
     let here = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo"));
-    let roots = [here.join("src"), here.join("../tt-isa/src")];
+    let roots = [here.join("src"), here.join("../../../tensix-isa/crates")];
     // A file renamed out of the list would leave a shortlist's key silently: refused here.
     for f in PRODUCT {
         assert!(roots[0].join(f).exists(), "build.rs: PRODUCT names no {f}");
@@ -72,6 +72,7 @@ fn main() {
     let mut every = Hash(0xcbf2_9ce4_8422_2325);
     let mut product = Hash(0xcbf2_9ce4_8422_2325);
     for (i, root) in roots.iter().enumerate() {
+        assert!(root.is_dir(), "build.rs: no sources at {}", root.display());
         println!("cargo:rerun-if-changed={}", root.display());
         let mut all = Vec::new();
         files(root, &mut all);

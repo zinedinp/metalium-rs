@@ -16,6 +16,16 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [A dense product whose operands go round the grid](#a-dense-product-whose-operands-go-round-the-grid-2027-01-02-card-1) | 2027-01-02 | `[2048,8192] @ [8192,2048]`: LoFi **242 TFLOPS**, BF16 HiFi2 **179**, BF16 HiFi4 69 -> **115**; `[2240,8192] @ [8192,2304]` 287 / 230 / 137 at LoFi / HiFi2 / HiFi4; lines 220 and 150 met |
+| [Dense products compiled whole, fed by units of their own](#dense-products-compiled-whole-fed-by-units-of-their-own-2027-01-01-card-1) | 2027-01-01 | `[2048,8192] @ [8192,2048]`: LoFi 101 -> **181 TFLOPS**, BF16 HiFi2 72 -> **126**; lines 220 and 150 missed: `A`'s reads stand in front of the product and a sender takes 5.6 us a chunk; 256 BF16 rows 25% faster, BFP8 at 128 rows slower |
+| [How much of `gate\|up`'s read-ahead fits in L1 under attention](#how-much-of-gateups-read-ahead-fits-in-l1-under-attention-2027-01-01-cards-0-and-1) | 2027-01-01 | room for 1.3 chunks of 22 MB, worth ~2.6 ms of Muse Glimmer's 68 ms round, under the 3 ms line; not built |
+| [A stream's chunk starts while the one before still runs](#a-streams-chunk-starts-while-the-one-before-still-runs-2027-01-01-card-1) | 2027-01-01 | no drain and no meeting of the roles between chunks: the weight stream's kernel in L1 5-6% faster at LoFi, 4% at HiFi2; Muse Glimmer's `gate\|up` 1,172 -> **1,161 us** |
+| [A role's short spans are pushed in runs of four](#a-roles-short-spans-are-pushed-in-runs-of-four-2027-01-01-card-1) | 2027-01-01 | 12 words 261 -> **209 cycles**; a small matmul's math and pack roles push 4-8% faster, its unpack role the same; +64 bytes a role image |
+| [Less SFPU work a tile, and runs of tiles packed from one replayed body](#less-sfpu-work-a-tile-and-runs-of-tiles-packed-from-one-replayed-body-2027-01-01-card-0) | 2027-01-01 | the same bits: four Qwen4 layers read 8,192 tokens in 562.2 -> **517.7 ms**; grouped norms 22-29% faster, the delta rule 16-23%; an element-wise op alone on 120 units gains nothing from the pack |
+| [Large products: T0's drain gone by default, and a pair in two words of T1's](#large-products-t0s-drain-gone-by-default-and-a-pair-in-two-words-of-t1s-2027-01-01-card-1) | 2027-01-01 | both matmul kernels: everything in L1, LoFi 176 -> 294 -> **332** TFLOPS, HiFi2 BFP8 182 -> 196; Muse Glimmer's `gate\|up` 1,213 -> 1,172 -> **1,144 us**; no model gain from the first step |
+| [Large products: T0's loop starves the Matrix Unit](#large-products-t0s-loop-starves-the-matrix-unit-not-the-hardware-2027-01-01-card-1) | 2027-01-01 | the `K` step replayed by hardware, not pushed: the stream's kernel 176 -> 295 TFLOPS at LoFi in L1, the FPU's busy share 37% -> 63%; corrects the row below |
+| [Large products: the kernel binds below the LoFi line](#large-products-the-kernel-binds-below-the-lofi-line-whatever-feeds-it-2027-01-01-card-1) | 2027-01-01 | with every move free, kernels that compute the product reach 176-185 TFLOPS at LoFi on `[2048,8192] @ [8192,2048]`, line 220; packer accumulation works; `A` handed out free is worth 1.3-2.0x at 128-256 rows |
+| [Qwen4-35B-A3B: a step's stream norms as one op, and padding from a tile of zeros](#qwen4-35b-a3b-a-steps-stream-norms-as-one-op-and-padding-from-a-tile-of-zeros-2027-01-01-card-0) | 2027-01-01 | four layers, a decode step 7.475 -> **6.932 ms**; a mean with its scalar as one op lost |
 | [Qwen4-35B-A3B: a prompt chunk's sparse mask in three ops](#qwen4-35b-a3b-a-prompt-chunks-sparse-mask-in-three-ops-2027-01-01-cards-0-and-1) | 2027-01-01 | 8,192 tokens 2,917.3 -> **2,738.8 ms**: the blocks each query chose become its mask in one op |
 | [Qwen4-35B-A3B: a prefill under 3 s](#qwen4-35b-a3b-a-prefill-under-3-s-2027-01-01-cards-0-and-1) | 2027-01-01 | 8,192 tokens 2,999.5 -> **2,917.3 ms** by a route table in fewer ops; a BF16 operand for the dense products and double-buffered experts dropped; every expert in BFP4 would take 8.4% off a prefill and 2.6% off a round |
 | [Switches between models that share the cards](#switches-between-models-that-share-the-cards-2027-01-01-cards-0-and-1) | 2027-01-01 | `tt-serve-switch`: to Qwen4 53-71 s, to Muse Glimmer 40-46 s from saved traces, and 455 s before a stopped server finished writing them; two one-card models at once as fast as alone |
@@ -381,6 +391,423 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## A dense product whose operands go round the grid (2027-01-02, card 1)
+
+`compiled::Rotated` ([matmul.md](../guide/matmul.md#a-product-that-goes-round-the-grid)): every unit multiplies and keeps its block of sums in L1 while `K` passes by a chunk at a time.
+
+**Conditions.** Release, card 1, performance contract, operands and an FP32 result in GDDR, slopes of traced copies, one run an arm; other sessions' builds held for the first table's "before" only. S is
+`[2048,8192] @ [8192,2048]`, E `[2240,8192] @ [8192,2304]`, whose blocks fill every unit. Every product exact on small integers at ragged shapes (`step510`, `1798863315`), and within 1.7e-3 of the session's here.
+
+| Product | The session's | Units that only send | First hand-offs | Three landings |
+|---|--:|--:|--:|--:|
+| S, BF16 x BFP8 LoFi | 683 us, 101 TFLOPS | 379, 181 | 317, 217 | **284.5, 242** (`1798863343`) |
+| S, BF16 x BFP8 HiFi2 | 494-508, 137 | 495-498, 138 | 349-351, 196 | **341.7, 201** (`1798863347`) |
+| S, BF16 HiFi2 | 950-960, 72 | 545, 126 | 393-401, 173 | **383.8, 179** (`1798863350`) |
+| S, BF16 HiFi4 | 992.5, 69 | - | - | **595.9, 115** (`1798863354`) |
+| E, BF16 x BFP8 LoFi | - | - | 327.4, 258 | **294.3, 287** (`1798863317`) |
+| E, BF16 x BFP8 HiFi2 | - | - | 362.7-370.6, 231 | 366.9, 230 (`1798863325`) |
+| E, BF16 x BFP8 HiFi4 | - | - | - | **616.8, 137** (`1798863334`) |
+
+All 120 units at full rate would be 664, 332 and 166 TFLOPS at LoFi, HiFi2 and HiFi4, so E runs at 43%, 69% and 83% of the Matrix Unit. Its bytes, 77.5 MB with the result, take 151 us at 512 GB/s.
+
+**What E spends**, us, with parts of its traffic left out (the same runs):
+
+| Left out | LoFi | HiFi2 | HiFi4 |
+|---|--:|--:|--:|
+| nothing | 294.3 | 366.9 | 616.8 |
+| the reads of `A`, of `B`, of both | 292.7, 292.9, 292.3 | 357.3, 364.6, 355.9 | 604.8, 607.8, 599.3 |
+| the strips' pieces, the multicasts, `B`'s chunks between units | 276.8, 271.9, 287.7 | 359.3, 364.3, 360.7 | 618.8, 612.0, 601.9 |
+| all bytes between units | 268.5 | 361.7 | 612.6 |
+| the result | 267.1 | 323.8 | 576.7 |
+| everything: kernels and credits | 196.8 | 305.9 | 561.6 |
+| ideal | 127 | 255 | 510 |
+
+- **A chunk's kernel costs 1.0-1.2 us more than its pairs**, whatever its rows, columns, `K` tiles or fidelity (`1798857869`-`1798857882`, `1798858334`-`1798858344`): 5.2 against 4.0 us at LoFi, 9.0 against
+  8.0 at HiFi2, 17.0 against 15.9 at HiFi4. That is 35 of LoFi's 70 us over the ideal.
+- **The first hand-offs took 5.3 us a step with no bytes at all**, more than a LoFi kernel: a strip's pieces, its multicast and its landing waited for each other in one chain, and `B`'s chunks went through the same
+  NC. Three landings, pieces a step sooner, and `B`'s chunks copied by the reader's own B over NoC #0 cut the chain: LoFi 327 to 294 us, 317 to 284.
+- **The result** is 20.8 MB as FP32, 41 us at 512 GB/s, and nothing else runs under it.
+- **The role that unpacks hands its slot on inside the kernel that follows** (firmware, `dataflow::hand_on`): E HiFi2 388.6 to 370.6 us, S HiFi2 369.3 to 350.5, LoFi within 1% (`1798860313`-`1798860346`). It changes nothing for a weight stream: Muse Glimmer's `gate|up` 1,130-1,143 us without and 1,132-1,150 with it,
+  `down` 667-671 and 667-670, `[2048,8192] @ [8192,2048]` in L1 197-198 and 195-199 at LoFi (A B B A, `1798866395`-`1798866451`).
+- **Neither the packer's setup, nor its drain, nor a late start of the next batch is that microsecond.** All three were taken out together: the packer configured only where a chunk changes it, no drain behind a chunk whose
+  writes hold nothing, the next batch started from inside the last one's pushes. Kernels and credits alone took 196.8 us as before, E 299.5, 366.0 and 611.6 us at LoFi, HiFi2 and HiFi4, S LoFi 287.9 and BF16 HiFi2 384.6
+  (`1798870421`-`1798870446`; gates `1798870199`).
+- **Two chunks' kernels do not overlap.** With that change and all traffic left out, `[2240,2560] @ [2560,2304]` at LoFi, profiled (`1798870516`): a step every 5.1 us, 4.9 of
+  it from a kernel's first unpack to its last pack, and the next one's first unpack right after. One step of the ten took 9.3 us, where a command list probably ends (not measured apart).
+- **Lost**: that change, the credits behind a batch's bytes, the result packed as BF16, and a block's rows and columns multicast on two NoCs at once
+  ([failed-approaches.md](failed-approaches.md#products-blocks-sharing-and-fidelity)).
+
+## Dense products compiled whole, fed by units of their own (2027-01-01, card 1)
+
+Test A of [compiled-programs.md](../plans/compiled-programs.md): `Session::compile_gemm`, a product as one checked program, the weight stream's kernel with units that
+only read and multicast (`compiled/gemm_mcast.rs`), against the session's own product.
+
+**Conditions.** Release, card 1, performance contract, BF16 `A`, operands and result in GDDR, slopes of traced copies, both ways of a product in one process, arms there and back, other sessions'
+builds held. Each product equal to the session's within the gate's bound (`step510`, 12 of 12 with `step445`, `1798843291`, `1798844465`; merged with `main`, `1798862858`, `1798862860`). Runs `1798843520`, `1798843561`, `1798843600`, `1798843604`, `1798843637`, `1798843668`,
+`1798844670`, `1798844706`, `1798844747`, `1798844752`, `1798844794`.
+
+| Product, `B` and fidelity | Session, us | Compiled, us | TFLOPS |
+|---|--:|--:|--:|
+| `[2048,8192] @ [8192,2048]`, BFP8 LoFi | 683 | **379-383** | 101 -> 181 |
+| the same, BF16 HiFi2 | 950-960 | **544-546** | 72 -> 126 |
+| the same, BFP8 HiFi2 | 494-508 | 495-498 | 138 |
+| `[2048,2048] @ [2048,16384]`, BFP8 LoFi | 1,295-1,303 | **678-682** | 106 -> 202 |
+| the same, BF16 HiFi2 | 1,906 | **954-958** | 72 -> 144 |
+| the same, BFP8 HiFi2 | 904-914 | 894-900 | 153 |
+| `[1024,2048] @ [2048,8192]`, BF16 HiFi2 | 488-490 | **293-296** | 70 -> 117 |
+| the same, BFP8 HiFi2 | 281 | 280-285 | 122 |
+| `[256,2048] @ [2048,12352]`, BF16 HiFi2 | 319 | **239** | 41 -> 54 |
+| the same, BFP8 HiFi2 / HiFi4 | 230-233 / 236-240 | 221 / 328-336 | |
+| `[128,2048] @ [2048,12352]`, BF16 HiFi2 | 207 | 195 | 31 -> 33 |
+| the same, BFP8 HiFi2 / HiFi4 | 164 / 173 | 196 / 198 | |
+
+- **Test A's lines, 220 TFLOPS at LoFi and 150 at BF16 HiFi2, are missed.** Two things bind. No subblock can finish before its unit's whole strip of `A` has come, 60-73 us in front of everything
+  else: with the strips free the product reaches 239 and 147 (`1798836778`, `1798836782`, `1798836786`). And a sender takes ~5.6 us for a chunk of ~140 KB: 2.1 of bytes at 66 GB/s, 1.5 of counts, 1.7 of reads,
+  one after another. The feed alone takes 272 us at BFP8 and 444 at BF16. With everything in L1 the kernels reach 340 and 202.
+- 24 of 120 units only send, which alone holds the product to 80% of the card.
+- **Two repairs lost.** Rings of two with longer chunks: LoFi 390-454 against 379, BF16 575-627 against 545. The later strips of `A` read while their units wait: 371-378 and 533-536, under 3%, for a second
+  schedule of reads.
+- **Prefill's products.** 256 rows of BF16 gain a quarter. With a BFP8 `B` the gain is 4-5% at HiFi2 and a loss at HiFi4, and at 128 rows a loss: the session's blocks already share those reads, and a stream's senders
+  cost units that compute.
+- The generator's time model is within ~25% on large products and almost twice too fast on short, wide ones.
+- The BFP8 HiFi2 product took 411-414 us in the probe that led to this (`1798834600`), on the same cut, against 495-498 here. The cause is not known.
+
+## How much of `gate|up`'s read-ahead fits in L1 under attention (2027-01-01, cards 0 and 1)
+
+What [glimmer-read-overlap.md](../plans/glimmer-read-overlap.md) asked before any code: what could reading `gate|up`'s later chunks under attention save, given the L1
+that attention leaves free.
+
+**Conditions.** Muse Glimmer, both cards, performance contract, rounds of 8 drafted tokens, four users, greedy, `ad3c0379`. A probe left the first chunks' reads of
+`gate|up` out, as if they had come for free (the tokens are then wrong; only the time means anything). Arms there and back, other sessions' builds held.
+
+| ms a round, chunks free | 0 | 2 | 3 | 4 |
+|---|--:|--:|--:|--:|
+| 4 layers | 19.27, 19.60 | 19.27, 19.07 | 18.84, 18.77 | 18.35, 18.57 |
+| runs | `1798843711`, `1798843885` | `1798843735`, `1798843860` | `1798843760`, `1798843835` | `1798843785`, `1798843810` |
+| 12 layers | 27.80, 27.64 | 26.93, 26.76 | 26.40, 26.55 | 25.68, 25.69 |
+| runs | `1798843909`, `1798844145` | `1798843943`, `1798844111` | `1798843977`, `1798844077` | `1798844010`, `1798844044` |
+
+- Scaled to 52 layers by the difference between 4 and 12: two chunks free save ~4.0 ms, a third 0-1.6 more, a fourth ~3 more.
+- **Room.** Attention's plan takes 541 KiB of a unit's 896, so 355 KiB are free; on 120 units, less the first chunk of `o` that is already read there (~283 KiB on each of 52 units), ~28.5 MB.
+  A chunk of `gate|up` is 22 MB over its 90 units, so 1.3 of them fit.
+- **Bound: about 2.6 ms a round** (two thirds of what two free chunks save), before the cost of bringing the bytes from the units that hold them to those that multiply them. The
+  line is 3 ms, so it was not built.
+
+## A stream's chunk starts while the one before still runs (2027-01-01, card 1)
+
+Between two chunks of a weight stream all three roles drained the coprocessor and met, so that the pipeline emptied: 1.09 us a chunk. Now T0 starts a
+chunk for all three, T0's and T1's cores do not drain, and T0's thread says by a semaphore when its unpackers have read a slot (`dataflow::overlap`). A change of the role
+firmware and of the stream's kernels; the same bits.
+
+**Conditions.** Release, performance contract, BF16 `A`, BFP8 `B`, slopes of traced copies, A B B A, other sessions not asked to hold their builds. A: `ad3c0379`
+(`1798832311`-`1798832321`, `1798832359`-`1798832369`). B: `1798832330`-`1798832355`.
+
+| us | drained and met | overlapped |
+|---|--:|--:|
+| `[2048,8192] @ [8192,2048]` in L1, LoFi | 231-235 | **216-221** |
+| the same, HiFi2 | 377-380 | **358-367** |
+| `[2048,2048] @ [2048,16384]` in L1, LoFi | 379-390 | **375-382** |
+| the same, HiFi2 | 643-646 | **618-619** |
+| Muse Glimmer's `gate\|up`, real reads | 1,171-1,174 | **1,158-1,165** |
+| the same, without the moves between units | 1,058-1,065 | **1,020-1,025** |
+| Muse Glimmer's `down`, real reads | 672-679 | 666-675 |
+| the same, without them | 592-599 | **570-576** |
+
+- It saves 0.3 us of a boundary's 1.09 us. T2 still drains at each chunk, and each chunk still sets its roles up.
+- **Cancelled at any moment** (`1798832290`): a product cancelled 1 us later each round, 205 of 210 rounds before it was done. No role stayed in a kernel, and the product
+  after each round had the right bits.
+
+## A role's short spans are pushed in runs of four (2027-01-01, card 1)
+
+A role's runner read and pushed sixteen words at a time and what was left one by one (~7.6 cycles a word). A program whose
+loops the replay buffer holds is mostly spans shorter than sixteen. The runner now takes what is left in runs of four, then
+singly. `silicon_perf::role_push_rate`, T1, release; the old arm is the same test binary with main's three role images
+(`TT_FIRMWARE_OVERRIDE`). Each arm ran twice and gave the same cycles both times. Before: `1798828600`, `1798828601`;
+after: `1798825990`, `1798825992`. No numeric contract applies: the words pushed are the same.
+
+| program | words | before, cycles | after |
+|---|--:|--:|--:|
+| `NOP`s | 4,000 | 11,443 | 11,432 |
+| `NOP`s | 12 | 261 | **209** |
+| `NOP`s | 15 | 285 | **258** |
+| matmul 1x8x1 LoFi, unpack / math / pack | 97 / 55 / 70 | 458 / 366 / 412 | 460 / **349** / **395** |
+| matmul 1x8x1 HiFi4, unpack / math / pack | 97 / 93 / 70 | 458 / 604 / 412 | 461 / **556** / **395** |
+
+- Each role image grows by 64 bytes.
+- A model's gain was not measured.
+
+## Less SFPU work a tile, and runs of tiles packed from one replayed body (2027-01-01, card 0)
+
+Performance contract. Five changes that leave every bit as it was: the sigmoid's program without the cases its operands never reach; a
+norm's reciprocals worked out once a run of tiles; a captured streamed norm's scale read as its packed row; a delta block's solve that
+spreads its matrix once, with one decay exponential a row; and a run of tiles packed by a replayed body, 5 words a tile after the first
+in place of 70. One build of `8487ce11` with the old forms behind a switch that is not kept, host clock, medians. Other sessions shared
+the host.
+
+**Four Qwen4 layers, one card**, 8,192 tokens in 1,024-row chunks, cache 9,216, blocks pinned, old, new, new, old (`1798834985`,
+`1798835028`, `1798835069`, `1798835106`), all five together. The tokens are the same. Forty layers were not run.
+
+| | Old | New |
+|---|--:|--:|
+| Prefill, seven samples a run | 560.5, 563.9 ms | 518.0, 517.5 (-7.9%) |
+| Decode step, 93 samples a run | 7.61, 7.58 | 7.47, 7.45 (-1.8%) |
+
+**Ops alone**, 120 units, traced, eight copies a replay, 33 replays, F32, us an op, old, new, new, old (`1798832614`, `1798832636`,
+`1798832647`, `1798832659`). The outputs' hashes are equal in every run.
+
+| Op | Old | New |
+|---|--:|--:|
+| `sigmoid`, 1,024 x 4,096 | 160.0, 154.0 | 124.9, 124.8 |
+| `silu_mul`, 1,024 x 4,096 | 202.3, 162.9 | 151.1, 150.5 |
+| `hyper_read_mix`, 4 x 2,048 | 489.9, 484.5 | 356.5, 356.5 |
+| `hyper_write_norm`, 4 x 2,048 | 528.1, 525.0 | 400.1, 399.6 |
+| `rms_norm_grouped`, 1,024 x 8,192 by 2,048 | 340.3, 334.8 | 238.7, 238.6 |
+| the same by 128 | 375.5, 373.6 | 290.4, 292.5 |
+| `rms_norm`, 1,024 x 8,192 | 583.7, 584.2 | 575.7, 576.7 |
+
+Of the norms' gain, with only the scale's reads old (`1798832686`) `hyper_write_norm` takes 464.5 and the norm by 2,048 285.6; with the
+reciprocals old too (`1798832677`) 519.6 and 333.9. By 128 the scale's reads change nothing (292.1) and the reciprocals give it all (365.3).
+
+**The delta rule** at Qwen4's shape, one stage / two, us (`step428_delta_wy_raw::probe_delta_split_times`; old `1798834420`, `1798834470`;
+new `1798834436`, `1798834452`; only the solve and the decays old `1798834486`):
+
+| Rows | Old | Only the solve old | New |
+|---|--:|--:|--:|
+| 32 | 111.2 / 123.5, 113.4 / 129.1 | 118.2 / 124.5 | 93.9 / 101.2, 95.4 / 102.2 |
+| 1,024 | 2,461.6 / 1,153.8, 2,459.6 / 1,152.3 | 2,347.6 / 1,122.9 | 1,899.2 / 962.0, 1,899.3 / 963.7 |
+| 2,048 | 4,883.4 / 2,221.9, 4,891.8 / 2,223.1 | 4,657.7 / 2,162.4 | 3,779.6 / 1,842.0, 3,767.1 / 1,840.7 |
+
+**The replayed pack alone**, everything else new, old, new, new, old: on 120 units (`1798834371`, `1798834376`, `1798834380`, `1798834385`)
+and on 8 (`1798834389`, `1798834397`, `1798834404`, `1798834412`), where GDDR holds the ops back less.
+
+| Op | 120 units: whole packs | replayed | 8 units: whole packs | replayed |
+|---|--:|--:|--:|--:|
+| `add`, 1,024 x 4,096 | 133.9, 134.3 | 133.5, 133.3 | 228.2, 228.2 | 218.8, 218.8 |
+| `div` | 148.3, 148.5 | 149.7, 149.0 | 1,157.4, 1,157.4 | 1,114.4, 1,114.4 |
+| `sigmoid` | 119.9, 120.4 | 126.2, 123.0 | 905.3, 905.4 | 862.8, 862.7 |
+| `silu_mul` | 149.8, 151.2 | 153.4, 150.3 | 933.4, 933.3 | 890.7, 890.6 |
+| sum of two tiles, 64 x 32,768 | 49.3, 49.6 | 48.9, 48.4 | 116.3, 116.3 | 109.4, 109.5 |
+| `softmax_rows`, 1,024 x 4,096 | 677.5, 677.1 | 661.3, 661.8 | 2,526.5, 2,526.5 | 2,454.8, 2,454.8 |
+| `rms_norm`, 1,024 x 8,192 | 583.9, 584.2 | 576.4, 576.3 | 3,484.5, 3,484.7 | 3,328.1, 3,328.3 |
+| `rms_norm_grouped`, by 2,048 | 238.0, 237.9 | 238.8, 238.2 | 1,401.4, 1,401.6 | 1,316.2, 1,316.1 |
+| the same by 128 | 299.2, 299.8 | 292.5, 293.3 | 3,168.1, 3,168.0 | 2,996.8, 2,996.7 |
+| `hyper_write_norm` | 407.6, 406.8 | 400.1, 400.3 | 1,758.8, 1,759.0 | 1,615.9, 1,615.8 |
+| `hyper_read_mix` | 363.1, 363.2 | 356.6, 356.5 | 4,197.5, 4,197.5 | 4,110.6, 4,110.5 |
+
+On 8 units every op gains, 2-8%. On 120 the softmax, the norms and the mix gain about 1-2.5%, and the element-wise ops and the norm by
+2,048 nothing. `sigmoid` alone is slower there by about 4%, in an earlier pair of arms too (117.2 against 124.8, `1798832669`,
+`1798832647`); its quartiles are 4-7 us apart, and why was not looked into.
+
+## Large products: T0's drain gone by default, and a pair in two words of T1's (2027-01-01, card 1)
+
+Two changes to both matmul kernels (the weight stream's and the blocked one), bit for bit what was there:
+
+1. **T0** rewrites `B`'s base address without draining its unpackers, and issues a `K` step from the replay buffer (the arm "replayed" of the section below, now the code).
+2. **T1** pushes two words a pair: all of a pair's `MVMUL`s but the last from one recorded body, then the last, which also hands back the source banks and
+   moves `Dst` on through address modifiers 6 and 7. Before, each pair set `Dst`'s offset, reset the counters and
+   handed the banks back in three words of its own, each a cycle the Matrix Unit waits.
+
+**Conditions.** Release, performance contract, BF16 `A`, slopes of traced copies, a quiet host. "Before" is main with the drain.
+
+| Everything in L1, TFLOPS | before | 1 | 1 and 2 |
+|---|--:|--:|--:|
+| `[2048,8192] @ [8192,2048]`, BFP8 LoFi | 176-178 | 293-297 | **328-337** |
+| the same, BFP8 HiFi2 | not run | 182-183 | **195-198** |
+| the same, BF16 HiFi2, 16 `K` tiles a chunk | not run | 170-173 | **182-183** |
+| `[2048,2048] @ [2048,16384]`, BFP8 LoFi | 205-207 | 349-352 | **372-383** |
+| the same, BFP8 HiFi2 | 202 | 213-214 | **229-231** |
+
+1 against 1 and 2: A B B A, `1798831209`-`1798831275`. "Before": the sections below.
+
+**The blocked kernel**, blocks `[4,16,4]`, `[2048,2048] @ [2048,16384]` without any gather, A B B A (`1798830607`, `1798830649`, `1798830681`, `1798830709`): LoFi 321-324 ->
+**343-346** TFLOPS, HiFi2 216-217 -> **230-231**; without its reload as well 363-364 -> 390-393 and 235 -> 252-253. From before to 1 (two A B B A pairs): LoFi 190 -> 321, BFP8
+HiFi2 190 -> 217, BF16 167 -> 217. With real reads it stays at 35: reads bind.
+
+**Muse Glimmer 1.5's chunk products with real reads**, us:
+
+| | before | 1 | 1 and 2 |
+|---|--:|--:|--:|
+| `gate\|up`, `[960,6656] @ [6656,19968]` | 1,211-1,215 | 1,168-1,178 | **1,137-1,150** |
+| the same, without the moves between units | 1,116 | 1,058-1,063 | **990-993** |
+| `down`, `[960,9984] @ [9984,6656]` | 685-689 | 673-677 | **668-671** |
+| the same, without them | not run | 595-603 | **558-560** |
+
+The moves now cost 150 us of `gate|up`'s 1,144, where they cost 97 before: the kernel no longer hides them.
+
+**A model gains nothing from 1.** Qwen4's prefill (2,738.5 ms before) and decode, and Muse Glimmer's round, are within their noise (`1798823850`-`1798823973`, `1798824352`-`1798824391`);
+their products are bound by reads, or HiFi2 and short. 2 has not been run in a model.
+
+**A rounded output takes the address modifier back.** The `SFPU`'s row loop uses modifier 7 for itself, so a subblock whose BF16 tiles are rounded before the pack left the next one's
+pairs at the wrong rows of `Dst`. Two silicon gates caught it (`1798829039`); the host's interpreter of the roles now runs a rounded output too, and fails without the
+word that writes the modifier again. Gates after it: `1798830381`, 22 of 22. With main merged in, those and MNIST's golden run, 24 of 24
+(`1798832753`). Qwen4's forty layers over two cards agree with the base model as before to every digit printed: PCC 0.990623, top-1 94.53%, top-5 100% (`1798832837`).
+
+## Large products: T0's loop starves the Matrix Unit, not the hardware (2027-01-01, card 1)
+
+This corrects the verdict of [the section below](#large-products-the-kernel-binds-below-the-lofi-line-whatever-feeds-it-2027-01-01-card-1):
+176-185 TFLOPS was the limit of our loop. tt-metal's own report (`tech_reports/GEMM_FLOPS`) has 554 TFLOPS at BFP8 LoFi and 282 at BF16 HiFi2 on 130 Blackhole
+cores with every operand in GDDR, on larger products.
+
+**Conditions.** Card 1, release, branch `feat/compiled-programs`, performance contract, BF16 `A`, slopes of traced copies. Arms there and back, within
+2% where everything is in L1. `silicon_probe_weight_stream::what_bounds_a_stream`, 96 units.
+
+**The budget.** A `K` step of a 2x4 subblock is 8 tile pairs: 128 `MVMUL`s at LoFi, one a cycle. T0 issued it as 50 words, each pushed by
+its RISC-V core; the runner's best is 2.8 cycles a word, so 140 cycles before any wait. Three forms of the step (`weight_stream::StepForm`):
+
+| Everything in L1, TFLOPS | `[2048,8192] @ [8192,2048]` LoFi | `[2048,2048] @ [2048,16384]` LoFi | the same, HiFi2 | `[2048,8192]` BF16 HiFi2 | Cycles a `K` step, LoFi |
+|---|--:|--:|--:|--:|--:|
+| 50 words pushed, the unpacker drained before each base (as built) | 176-178 | 205-207 | 202 | 161 | 288 |
+| 32 words pushed, no drain | 224-228 | 265 | 202 | 163 | 210 |
+| the same 32 words from the replay buffer, one pushed a step | **293-298** | **353-354** | 213-214 | 175-177 | **145** |
+
+Runs `1798819536`, `1798819544`, `1798819548`. The cycles are derived from chunks of 32 and 16 `K` tiles at 1.35 GHz, the pack included. A chunk boundary costs
+1.09 us (~1,470 cycles) under the replayed step.
+
+**The hardware counters** (`TT_PROFILE_COUNTERS`, `TT_WS_METER=1`, `[2048,2048] @ [2048,1536]` LoFi, shares of NC's window; `1798819994`-`1798820002`):
+
+| | FPU busy | FPU had operands | Unpacker A busy | T0 held back | us |
+|---|--:|--:|--:|--:|--:|
+| as built | 36.6% | 36.6% | 49.0% | 40.6% | 66 |
+| 32 words pushed | 46.4% | 46.4% | 60.9% | 0.1% | 52 |
+| replayed | 62.5% | 62.5% | 74.4% | 4.4% | 39 |
+
+The FPU's busy cycles are the product's `MVMUL`s (24.3 us). It works whenever it has operands, so what it lacks is T0. With no drain nothing holds T0
+back and it is still late: that part is the push loop.
+
+**With real reads and multicasts** (`1798819819`, `1798819829`) the replayed product is the session's own bit for bit, at both shapes and fidelities. At
+`[2048,8192] @ [8192,2048]` LoFi 149 -> 156-167 TFLOPS as built, 224 with the sender free, 245-249 with each unit its own unread `B`. BF16 HiFi2 stays at 105-106 as
+built: the feed binds there. `[2048,2048] @ [2048,16384]` as built varied by 30% between its two runs and is not used.
+
+**The blocked kernel has the drain too** (every gather left out, LoFi, both runs of an A B C C B A order, runs `1798820106`-`1798820213`; the temporary arms are not in the tree):
+
+| T0's `K` step | words a pair pushed | `[4,16,4]`, `[2048,2048] @ [2048,16384]` | `[6,12,7]` accumulated, `[2048,8192] @ [8192,2048]` |
+|---|--:|--:|--:|
+| as built: 33 words, over the replay buffer's 32 | 8.77 | 205-207 | 185 |
+| no drain between `B`'s tiles, padded to 33 words | 8.77 | 249 | 222-224 |
+| no drain, 30 words, replayed | 1.24 | 251-254 | 222-223 |
+
+- Here **the drain costs 20-22% and the words nothing**: something else binds at 42 cycles a pair, not identified.
+- An earlier test of the drain found under 1% in two models at HiFi2 and HiFi4, where reads or the Matrix Unit bind. This is a gain at LoFi.
+
+**What is left.** Of the 2x4 step's 145 cycles 128 are arithmetic. Then the chunk boundary: each role drains the coprocessor (`corpus::push_body`) and meets the other
+two (`dataflow::Turns::meet`), so the pipeline empties once a chunk, about a quarter of the replayed product at 32 `K` tiles a chunk. Then the feed.
+
+**An address counter cannot step a BFP `B`** (H23's plan): the unpacker finds a datum's exponent at `base + datum / 16`, so a counter a tile on reads the wrong exponents
+(`UNPACR_Regular.md`). The base must be rewritten; tt-metal does it from its replay buffer, without a drain.
+
+## Large products: the kernel binds below the LoFi line, whatever feeds it (2027-01-01, card 1)
+
+**Its verdict is corrected [above](#large-products-t0s-loop-starves-the-matrix-unit-not-the-hardware-2027-01-01-card-1):** the numbers stand, but they are the limit of our T0 loop, and the line is within reach.
+
+The bound that [compiled-programs.md](../plans/compiled-programs.md) 1.3 (Practical Test A) and
+[prefill.md](../plans/prefill.md)'s dense `A` multicast ask for before a generator is built: receivers with their
+operands in L1, and senders alone.
+
+**Conditions.** Card 1, release, main `f87f5ed4` with the probes named below, the performance contract, a BF16 `A`. Each time is
+the slope of traced copies. The stream's arms ran there and back, within 2% except at 256 rows. Other lanes built on the host. Lines: 150 TFLOPS at BF16 HiFi2 (458 us) and 220 at BF16 x BFP8 LoFi (312 us), both on
+`[2048,8192] @ [8192,2048]`.
+
+**The weight-stream kernel** (`silicon_probe_weight_stream::what_bounds_a_stream`; TFLOPS; runs `1798777109`, `1798777120`,
+`1798777225`-`1798777240`, and `1798779434` for the cut in 7 parts). "Right" says whether the arm computes the product.
+
+| `[2048,8192] @ [8192,2048]`, 32 strips, `K` in 3 parts, 96 units | Right | BF16 HiFi2 | BF16 x BFP8 LoFi |
+|---|---|--:|--:|
+| as built | yes | 105 | 149 |
+| senders' reads left out | no | 139 | 157 |
+| every unit its own `B`, unread; `A`'s strip read | no | 152 | 162 |
+| everything in L1: the kernels alone | no | **160** | **176** |
+| the same without a base rewrite a `B` tile | no | 162 | 200 |
+| movers alone (one `K` tile a chunk) | no | 106 | 160 |
+
+- It beats the blocked product's 56 and 68 TFLOPS by 1.9x and 2.2x as it stands. `weight_stream::choose` takes
+  only HiFi2 with a packed `B`, so it does not offer it here.
+- `K` in 7 parts on 112 units (`[1024,8192] @ [8192,4096]`, as many pairs a unit as 16 strips of four rows would have here): 102 as built at LoFi, 156 in L1,
+  170 without rewrites. Handing a partial on costs ~1.0 us a subblock.
+- **Cost model**, from `[2048,2048] @ [2048,16384]` at chunks of 32, 22, 16 and 11 `K` tiles (within 1%): LoFi 0.213 us a `K` tile of a 2x4 subblock and
+  0.92 us a chunk; HiFi2 0.223 and 0.87. With the hand-on it gives the cut in 3 parts within 2%. Over every cut that fits L1
+  (either operand kept, strips of two to eight rows, any parts and groups), LoFi reaches 190 TFLOPS with a feed that costs nothing, on 120 units,
+  and 200 if the parts also took the subblocks in turn; 176 and 185 with the 28 us that a strip's load was measured to take.
+
+**The blocked kernel on a grid** (`silicon_probe_performance_contract::prefill_products`, every gather left out, LoFi). A
+multicast needs rectangles, so 12 x 10 units at best: blocks of at least 6 x 7 output tiles, `[6,12,7]` on 110 units.
+
+| | us | TFLOPS | Runs |
+|---|--:|--:|---|
+| partials reloaded, as today | 412-424 | 162-167 | `1798781430`, `1798785296`, `1798785304` |
+| partials accumulated by the packer (`matmul::probe_accumulate`) | 371-383 | 179-185 | `1798781329`, `1798785288`, `1798785313` |
+| no reload and nothing in its place (wrong) | 372-373 | 184 | `1798781430`, `1798785296`, `1798785304` |
+| accumulated, no base rewrites (wrong) | 299-316, median 313 | 219 | `1798781383`, `1798782357`, `1798782385` |
+| the same, one half of `K` on half the grid (`[6,4,13]`, `[11,4,7]`), before the halves are summed | 303-320 | 215-227 | `1798782283`, `1798782291` |
+
+`[7,12,6]` and, for shapes no 12 x 10 grid holds, `[5,14,8]` and `[4,14,10]`: `1798777408`-`1798777449`. At HiFi2 `[6,8,7]` accumulated
+gives 157 (`1798781371`), against a line of 150.
+
+- **Verdict: the LoFi line is out of reach of these kernels, so no generator was built.** With every move free, kernels that
+  compute the product stop at 176-185 TFLOPS. Taking the base rewrites out as well, which nothing here can do yet, only reaches
+  the line, with nothing left for a feed. The cheapest feed measured at LoFi, each unit reading its own strip once, costs 8%.
+- **What binds** is T0: unpacking a `K` step's `B` tiles and moving their base address. HiFi2 and LoFi differ by little, so the Matrix Unit does not bind.
+- **The hardware is not the limit.** tt-metal runs this shape in these formats at 270 TFLOPS on 11 x 10 units.
+- **Packer L1 accumulation works and is nearly free here.** It gives the exact product on ttsim and the card
+  (`step241::chunks_accumulated_by_the_packer_give_the_product`, `1798782280`; at `[2048,8192] @ [8192,2048]`, `1798785288`) and costs 0-3%
+  over leaving the reload out. As built, with its gathers, the product gains 1.5%: 1,195-1,202 us against 1,216-1,221 (A B B A, `1798785288`-`1798785313`). H19 took an accumulating pack
+  over 1.35x a plain one to lose; that holds where the packs bind, not here. It rounds each chunk's sum on its own, so it is for the performance contract only.
+  `step241` and `step445` pass on card 1 (16 of 16, `1798785321`). The gate's first run on the card (`1798781323`) failed in its control alone: it read a right product that an earlier case had left in L1.
+
+**`A` handed out free to products of 128 and 256 rows** (`[m,2048] @ [2048,12352]`, BFP8 `B`, HiFi4, the performance contract; us; runs
+`1798777257` for the measured choice, `1798781455`-`1798781564` for fixed blocks, `1798777252` and `1798781586` for the stream):
+
+| Rows, `A` | Measured choice today | Best without `A`'s gathers | |
+|---|--:|--:|--:|
+| 128, BF16 | 140 | 95 (`[4,16,4]`, 97 units) | 1.47x |
+| 256, BF16 | 217 | 167 (the same block) | 1.30x |
+| 128, FP32 | 179 | 88 (`[4,16,4]`) | 2.0x |
+| 256, FP32 | 318 | 165 (`[8,8,4]`, 97 units) | 1.9x |
+
+- All four clear the 25% that the plan asks for, before the senders' own cost. At 128 rows one strip of 270 KB (BF16) goes to every unit: 15-33 us at the
+  8-18 GB/s that a stream's sender was seen to deliver, derived, beside the product's 95. At 256 rows 1.1 MB takes one sender 60-135 us, so it wants two.
+- `[4,16,4]` and `[8,8,4]` leave 23 units free for senders.
+- The weight stream at 256 rows: 210-220 as built, 162-166 without its strips' reads, 99 in L1, 208 with the movers alone. Its `B` binds.
+- Left out of the table: the 256-row arm "without any gathers" of `1798777257`, 233 TFLOPS at HiFi4, above what 112 units can compute.
+
+## Qwen4-35B-A3B: a step's stream norms as one op, and padding from a tile of zeros (2027-01-01, card 0)
+
+Performance contract, every result bit for bit the one before. Three changes, each with a switch that is not kept, in one build on main
+`9aaa0c31`. Four layers, one card, cache 9,216, `TT_GEN_PREFILLS=3 TT_GEN_SAMPLES=6`, 186 steps a run, host clock, medians. The order was
+old, norm, both, all, all, both, norm, old, each run under its own lock with other agents' host work and card 1 jobs beside it. All eight gave the same tokens.
+
+| Four layers, a decode step | Runs | ms | Against the line above |
+|---|---|--:|--:|
+| Before | `1798844365`, `1798845757` | 7.486, 7.464 | |
+| The norm by its reciprocal as one op (kept) | `1798844873`, `1798845678` | 7.149, 7.113 | -4.6% |
+| and padding rows from a tile of zeros (kept) | `1798845044`, `1798845188` | 6.941, 6.922 | -2.8% |
+| and a mean with its scalar as one op, over live rows (deleted) | `1798845082`, `1798845122` | 7.039, 7.005 | +1.3% |
+
+A prefill of 8,192 tokens, two a run: 527.8 and 507.7 ms before, 507.7 and 509.6 with what is kept: no difference shown.
+The final code, without the switches, takes 6.946 ms (`1798848410`). The line before already had the new deal for the norms that divide, whose share is
+not measured. Forty layers were not run. By the count of uses the two would save ~5 ms of a step of ~50.5.
+
+**The norm** (`burn_tt::rms_norm_grouped_by_reciprocal`, `Statistic::InverseRms`). `x rsqrt(mean(x x) + eps) gamma` ran as a statistic chain
+on one unit and two products. Composed it takes 108.7 us for four groups of 2,048 in one row; as one op with the deal of the day, 24 jobs a group, 109.
+Every job reads its group whole, so 24 jobs read it 24 times. Jobs a group, us an op (16 in a row of a trace, `decode_row/norm by
+reciprocal`, `1798840338`-`1798840364`; 24 from `1798834561`):
+
+| Jobs a group | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 10 | 12 | 16 | 24 |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 2 groups of 128 tiles | 78.2 | 78.2 | 78.5 | 78.5 | 74.9 | 72.5 | **70.3** | 69.4 | 71.9 | 79.0 | |
+| 4 groups of 64 tiles | 63.3 | 53.9 | 49.6 | 47.5 | **47.9** | 49.2 | 50.4 | 54.4 | 59.1 | 68.6 | 92.5 |
+| 8 groups of 32 tiles | 38.8 | 35.8 | **36.6** | 38.2 | 40.7 | 42.8 | 47.7 | 53.1 | 63.9 | 88.4 | |
+
+Reads grow with the jobs and a unit's tiles shrink with them, so the best count is `sqrt(c / groups)` whatever the width; `NORM_TILE_READS` = 144 was
+fitted to four groups and then tried on two and eight. Bold is what the rule takes. The norm that divides has the same deal: 96.6 -> 47.7 us (`1798834540`, `1798834550`).
+
+**The padding** (`fill_pad_rows`). Rows past the live ones were zeroed by the mover's own stores, a tile read, changed and written. Now
+a job reads one tile of zeros and writes the rows from it, and no tile of the tensor is read: 86.0 -> 75.6 us for the ops around one fill of 64 tiles
+(`1798832139`-`1798832147`).
+
+**The mean.** Alone it gained, 51.0 -> 46.1 us (`1798832139`-`1798832147`). In the model the mean no longer joined the product and sigmoid
+after it: a group of ~50 us became two of 12.7 and 42.4 (`1798835144`, `1798835619`, one profiled run each, 265 of 265 and 239 of 239 ops timed).
+That is about half of the loss; the rest was not looked into.
 
 ## Qwen4-35B-A3B: a prompt chunk's sparse mask in three ops (2027-01-01, cards 0 and 1)
 
@@ -17703,3 +18130,66 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
 - **Pooling by a select a tap** (2027-01-01, card 0, `32487346` against `25d9cc6c`, reference contract, `cargo xtask bench --filter bench_training::mnist_cnn`, medians of
   three runs, turn about on a quiet host): the CNN's step 24.53 and 24.51 ms -> 16.63 and 16.37 (33%; `1798789043`, `1798789268` and `1798789138`, `1798789203`), burn-flex
   1.27-1.34. No gain was predicted beforehand.
+- **`select_add` along rows, a select record a block** (2027-01-01, card 0, `e1be5496` against `aa33a21a`, reference contract, `cargo xtask bench`, before, after, after, before on a
+  quiet host; `1798820108`, `1798820158` and `1798820126`, `1798820143`). The transformer's training step: 2.27 (one run of its three 2.71) and 2.20 ms -> 1.75 and 1.74 (21% from 2.20).
+  Predicted: 20-25%. `select_add_by_length`, rows added to a `[4096, 256]` table: 128 rows 2,819 -> 1,334 us, 2,048 rows 38.80 -> 15.03 ms, 8,192 rows 154.0 -> 58.9.
+  Under `--fusion` the step is the host's: 2.27-2.70 ms, by either build. Of it the replay takes 1.65 ms and the host's note of the next step 2.0-2.7; without fusion 1.69 and
+  0.8 (`1798821829`, `1798821842`, a build that printed them, beside other builds).
+- **Training with everything in** (2027-01-01, the same build, reference contract, medians of three runs): the CNN 16.5 ms a step, 784-512-256-10 0.77 (card 0, `1798820175`). On cards 0 and 1,
+  `--filter bench_data_parallel`, two runs, a host build beside the end of each (`1798823679`, `1798823778`): MNIST 1.41-1.43 ms per 128 images, the transformer 2.97-2.99 ms per 8 sequences, 3.82-3.89
+  before `select_add` took 32 rows a kernel.
+- **One pick a row of a wide table, through its target's tile** (2027-01-01, card 0, reference contract, `cargo xtask bench --release --filter silicon_bench_lora`, two layers of SmolLM2-1.7B, 4 x 256 tokens, before, after, after,
+  before). The step in a loop 76.52 and 76.42 ms -> 67.74 and 67.77 (11%; `1798840039`, `1798840284` and `1798840076`, `1798840250`). Predicted: 9.5 ms less. It is cross-entropy's pick of 1,024 targets
+  from `[1024, 49152]` and the check of its gradient's scatter, 5.0 ms each before. The same at any depth: 1.6% of the step of 24 layers (550 ms, `1798839155`). At 8,192 columns and more; the two ways cost the same
+  at about 6,000, worked out from these numbers and not measured.
+
+- **Qwen4-35B-A3B: an expert's weights read once for up to eight of its pages, kept** (2027-01-01, card 0, performance contract, four layers, `TT_BLOCK_CHOICES`
+  pinned, one binary with a switch that is not kept, old, new, new, old; medians of 7 prefills of 8,192 tokens, host clock). 1,024-row chunks, cache 9,216: 559.4 and
+  560.0 -> 550.1 and 548.6 ms (-1.8%; `1798835260`, `1798835385` and `1798835303`, `1798835346`). 2,048-row chunks, cache 10,240: 498.7 and 499.3 -> 491.1 and 491.3
+  (-1.6%; `1798835423`, `1798835575` and `1798835475`, `1798835530`). The same tokens in all eight. One profiled run each, 18 prefills, an op's mean of four layers with its table of who
+  copies (34-37 us): 4,419 us without, 4,339 in groups of two, 4,171 of four, 4,118 of eight (`1798833845`, `1798834120`, `1798833973`, `1798834247`). Of 512 pages a layer
+  uses 344-373 on real text, of 156-214 experts; groups of eight find 135-170 of the 156-192 repeats (`1798832553`). The op without copies reads 1,286-1,356 MB,
+  not the 1,848 a profile's `read_bytes` says, which counts unused pages. Predicted: 0-3%. The bytes fell by more than the time: a unit now waits for its neighbours (466 us an op,
+  mean) where it waited for room (855 -> 421).
+
+- **LoRA on SmolLM2-1.7B** (2027-01-01, card 0, `cargo xtask bench --release --filter silicon_bench_lora`, reference contract, 4 x 256 tokens, rank 16 on `q` and `v`, AdamW,
+  medians of nine replayed steps, one run an arm, builds of another session beside some; the step is the host's note and the replay). Two layers, each change on top of the last:
+  Burn's compositions 3,586 ms = 3,498 + 87 (`1798825349`); the products' own gradients 3,486 = 3,404 + 82 (`1798825890`); RoPE's 2,312 = 2,231 + 81 (`1798826781`); attention's 813 =
+  736 + 76 (`1798827206`); large zeros and ones repeated from one row by the card 243 = 165 + 78 (`1798828600`; predicted 250 + 79); `Strided::layout_moves` once a row and a column,
+  and intermediates' GDDR reused, 99.5 = 22 + 78 (`1798830359`; predicted a note of 50). burn-flex 7,304-7,729 ms. 24 layers: 842 = 279 + 562 (`1798830396`); the norm's and the gated activation's
+  own gradients 808 = 257 + 549 (`1798831090`; predicted 5% of the replay, got 2.3%). Without reuse 24 layers do not fit the card (`1798829677`). Performance contract 1,041 = 274 + 767
+  (`1798831261`): BFP8 weights are widened to be read transposed. In a loop, each step started while the card is at the one before (`TracedTrainingStep::start`), eight steps a run: two layers
+  79.5 (`1798835768`, alone 100.4), 24 layers 583 (`1798835951`, alone 817). That is the replay and an eighth of the note, since the first step's note overlaps with nothing; predicted 555. First losses at two layers 31.896 against burn-flex's 31.924.
+- **Frozen weights read transposed where they lie, in Burn's linear layer and in every packed format** (2027-01-01, card 0, the LoRA step of the entry above, `cargo xtask bench --release --filter silicon_bench_lora`, one run an
+  arm, medians of steps in a loop). 24 layers: reference 549.9 -> 477.4 ms (13%), performance 765.7 -> 443.5 (42%), `1798839155` -> `1798840606`. Two layers: reference 76.5 -> 72.1 (`1798840039` -> `1798840419`), performance
+  92.8 -> 68.5. Ops a step at 24 layers 2,253 -> 2,048 and 2,185 -> 2,007. Predicted for the reference contract: 505. Two changes, neither of use to the performance contract alone: the unpacker transposes a BFP8, BFP4 or BFP2 `B`
+  as it does a BF16 one (by itself 765.5, no gain), and a transposed packed weight keeps its slots when it is given leading ones. Burn's linear layer does that in its backward pass, and the backend
+  widened the whole weight for it, each step.
+- **Corrects the entry above:** it lays the performance contract's 767 ms to BFP8 weights being widened "to be read transposed", as if BF16 ones were not. Both contracts widened every projection's weight in the backward pass.
+- **Cross-entropy as one op with its own gradient** (2027-01-01, card 0, the LoRA step of SmolLM2-1.7B with 4 x 256 tokens, `cargo xtask bench --release --filter silicon_bench_lora`, `burn_tt::cross_entropy` against Burn's `CrossEntropyLoss`, medians of steps
+  in a loop). Two layers, before, after, after, before: reference 61.76, 52.77, 52.79, 61.76 ms; performance 59.13, 50.18, 50.14, 59.14 (`1798846389`, `1798846683`, `1798846981`, `1798847038`). 24 layers, one run an arm: reference 462.5 -> 453.0 (2.1%),
+  performance 428.4 -> 419.4 (2.1%; `1798847099`, `1798847589`). Predicted: 13 ms less; got 9. Burn's composition made 18 passes of the `[1024, 49152]` logits, 18.8 ms of the step (`1798845222`).
+  The op makes the exponentials and their row sums once and keeps them for the gradient.
+- **tt-train's LoRA step beside ours** (2027-01-02, card 0, one run each of `crates/tt-tests/bench/ttnn_parity/lora_step.py`, tt-metal `a11d86c19d3`, both cards reset before and after, host clock, medians). SmolLM2-1.7B's checkpoint, `silicon_bench_lora`'s tokens, 4 x 256,
+  rank 16, AdamW, no dropout, nothing recomputed. tt-train: 24 layers 222.1 ms alone (216-224) and 221.8 in a loop; two layers 32.5 and 32.0. Ours in a loop (`1798847589`, `1798846981`): 453.0 and 52.8 under the reference contract, 419.4 and 50.1 under the performance one.
+  So a layer costs 8.6 ms there and 18.2 or 16.8 here, and what is outside the layers 15 and 16. The losses agree: 1.758, 1.742, 1.234, 1.305, 0.992 for our 1.757, 1.740, 1.283, 1.324, 1.016, from adapters drawn apart. What differs: tt-train holds weights, activations, gradients and
+  adapters in BF16, computes at HiFi4 on 110 tiles and uses no trace; its keys and values are one projection, so it trains 3.93 million numbers for our 3.15. Its steps grow slowly, 212.5 to 224.3 ms over 15; not looked into. Output: `target/silicon/tt-train-2027-01-02/` of the tree that ran it.
+- **How busy the Matrix Unit is in a LoRA step** (2027-01-02, card 0, two layers, reference contract, `TT_PROFILE_COUNTERS=compute`, `1798848959`, 150 ops, 48.3 of 53.7 ms). Its mean share is 30% inside the 36 ops with a product (14.1 ms), 1% in attention and none in the other 100, which
+  run on the SFPU: 9% of the time measured. At 24 layers the frozen products' 7.0 TFLOP in 453 ms are 15 TFLOPS, 9% of HiFi4's 166.
+- **BF16 in a LoRA step** (2027-01-02, card 0, two layers, 4 x 256, `silicon_bench_lora`, one run each, a step's replay). All BF16, the adapters F32: 87.5 ms under either contract's run (`1798850653`) for F32's 54.5 reference and 50.3 performance (`1798850298`); with BFP8 matrices 54.8, its capture first refused for room in the program cache (`1798851197`).
+  At 24 layers it met the 15-minute limit in its fourth step, the eager ones taking 180-198 s (`1798851581`). The profile (`1798852616`, 167 of 213 ops, 64.6 of 90.7 ms) has no such copy in F32's (`1798848959`): each backward product by a plain BF16 matrix first copies it transposed with the mover ("BF16 bit repack"), 4.88-4.91 ms for a
+  feed-forward matrix and 1.25-1.34 for an attention one, about 39 ms of two layers if the unprofiled one is as the other. The products after them take 731 and 775 us for 897 and 1,034. Narrowing only what the products read, the stream F32: forward 53.06 ms a step in a loop, both ways 53.84 (its capture first refused for room too), between F32 runs of 53.06 and 52.77
+  (`1798853194`, `1798853431`; `1798853018`, `1798853669`). Dropped; the patches are in `target/worktree-archive/bf16-lora-probe/` of the main checkout.
+- **A LoRA layer, forward and backward** (the same F32 profile, `1798848959`, its second layer): forward 5.7 ms (attention with its projections 3.2, the feed-forward part 2.5), backward 12.7 (8.4 and 4.2).
+- **A product's transposed `A` turned in L1 by its kernel** (2027-01-02, card 0, `matmul::turned` against main `2109ed4f`, `cargo xtask bench --release`, bit for bit: `step499`, ttsim and card 0 `1798857080`). The mover transposed such a tile a value at a time, about 7.7 us; now it reads the
+  tile as it lies and the kernel turns it. The LoRA step of SmolLM2-1.7B, 4 x 256 tokens, in a loop: 24 layers 454.0 -> 394.5 ms under the reference contract (13%), 419.8 -> 359.1 under the performance one (14%; `1798855395`, `1798855898`, one run each; the reference one again on a quiet host 393.7, the host's note 258 ms as before, `1798858653`); two layers 53.2 -> 48.6 (`1798854981`,
+  `1798855178`). Predicted: 14%. `bench_training`, before, after, after, before, beside other sessions' builds: the transformer 1.73, 1.51, 1.51 and 1.72 ms (13%), 784-512-256-10 0.773, 0.730, 0.732 and 0.780 (6%; `1798857228`, `1798857417`, `1798857565`, `1798857749`). The CNN and the `--fusion`
+  steps are lost in the builds' noise.
+- **Attention's backward pass as one op** (2027-01-02, card 0, `Session::attention_gradient` on `f92276dd`, `cargo xtask bench --release --filter silicon_bench_lora`, 4 x 256 tokens, medians of steps in a loop, one run an arm; bit for bit the composition: `step497`, ttsim and card 0 `1798872094`).
+  24 layers: reference 393.7 -> 343.7 ms (12.7%), performance 359.1 -> 310.5 (13.5%; `1798858653`, `1798855898` -> `1798872209`); two layers 48.9 -> 44.4 (`1798863603` -> `1798872116`). Predicted: 336, then 345 for the last form. A middle layer's backward pass by the profile:
+  9.96 -> 7.92 ms (`1798870132`, `1798868937`, `TT_PROFILE_FROM`): the seventeen ops of attention's part, 3.30 ms, became four, 1.30 (the new one 0.68).
+  Two forms on the way, both right and slower. A unit with runs of several shapes held up to four sets of kernels, and the two-layer trace read programs again in every replay (`1798861765`). With a shape a unit, but 27 to 42 KB of kernels each, 24 layers took 355.3 and 322.5 ms (`1798862630`): the planned capture did
+  not fit the program cache, by a few KB on some units, and the trace was captured without its plan, which costs about 10 ms. The reductions in loops (21 to 27 KB) let it fit. A trace without its plan shows as `plain` in `burn_tt::startup::report()`, and its refused captures in the run's output.
+  The same training: with seeded adapters (the bench now seeds them) the thirteen losses printed are equal in every digit under each contract, new, old, new (`1798877188`, `1798877802`, `1798878511`). Those runs shared the host with other builds, and two of their times are not the card's: 435.4 ms (reference, `1798877188`) and
+  464.5 (performance, `1798878511`), where noting a step took the host 486 ms instead of 250 and a replay its usual 346.5 and 312.9. The new op's other two are 344.1 and 310.4. A loop step is the longer of the two, so the host's 250 ms is now the next limit after the card's 310.
+  The composition's reference run there took 406.2 ms, on the card: its planned capture was refused by the program cache too (2,416 bytes wanted with 242,848 of 245,760 held), with other measured blocks than in `1798858653`. A trace this deep can win or lose its plan by the blocks a run picks.

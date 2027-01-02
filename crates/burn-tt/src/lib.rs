@@ -83,6 +83,7 @@ pub use ops::chosen::{
     block_rows, select_blocks, top_k_candidates, top_k_of_pairs, top_k_pairs, wide_top_k_ids,
     TOP_PAIRS,
 };
+pub use ops::cross_entropy::cross_entropy;
 pub use ops::delta_rule::{
     delta_rule, delta_wy, delta_wy_raw, delta_wy_raw_from, delta_wy_round, DeltaWy, HeldTokens,
 };
@@ -90,8 +91,8 @@ pub use ops::grouped_filter::{grouped_filter, grouped_filter_on, FILTER_GROUP};
 pub use ops::index::write_rows;
 #[doc(hidden)]
 pub use ops::norm::{
-    rms_norm, rms_norm_count, rms_norm_grouped, rms_norm_grouped_count, rms_norm_grouped_refusals,
-    rms_norm_heads, rms_norm_heads_count,
+    rms_norm, rms_norm_count, rms_norm_grouped, rms_norm_grouped_by_reciprocal,
+    rms_norm_grouped_count, rms_norm_grouped_refusals, rms_norm_heads, rms_norm_heads_count,
 };
 #[doc(hidden)]
 pub use ops::rope::{rope, rope_as, rope_count};
@@ -101,6 +102,7 @@ pub use ops::rounded::{
 pub use ops::sandwich::{sum_norm_add, sum_norm_add_on, NormScale, StreamSum};
 pub use ops::short_conv::{causal_conv, conv_state_shift, window_rows, ConvEpilogue, WindowRows};
 pub use ops::sigmoid::{log_sigmoid, sigmoid};
+pub use ops::trained_attention::attention;
 pub use ops::{
     attention_bounded, attention_bounded_folded, attention_bounded_on, attention_online,
     attention_online_folded, attention_partials, attention_partials_folded, attention_sinks,
@@ -129,16 +131,17 @@ pub use server::{
 };
 #[doc(hidden)]
 pub use server::{
-    one_card_unused, AttentionOperands, BoundedAttention, DeltaJobs, DeltaRound, Float,
-    GroupedFilter, GroupedMoe, GroupedProduct, HalfCast, IndexShape, NormBlocks, OnlineAttention,
-    PartialsAttention, PartialsOperands, Rounding, RoutedProduct, RowsAttention, Update, Zeros,
+    one_card_unused, AttentionGradient, AttentionOperands, BoundedAttention, DeltaJobs, DeltaRound,
+    Float, GroupedFilter, GroupedMoe, GroupedProduct, HalfCast, IndexShape, NormBlocks,
+    OnlineAttention, PartialsAttention, PartialsOperands, Rounding, RoutedProduct, RowsAttention,
+    Update, Zeros,
 };
 #[doc(hidden)]
 pub use switches::{
     causal_conv_on, conv_one_op, delta_rule_one_op, kv_write_fused, pick_normalize, route_joined,
-    set_argmax_row, set_attention_rows, set_causal_conv, set_conv_one_op, set_delta_rule_one_op,
-    set_kv_write_fused, set_pick_normalize, set_route_joined, set_softmax_rows,
-    set_softmax_rows_auto, set_softmax_short, set_split_row, set_state_in_place,
+    set_argmax_row, set_attention_gradient, set_attention_rows, set_causal_conv, set_conv_one_op,
+    set_delta_rule_one_op, set_kv_write_fused, set_pick_normalize, set_route_joined,
+    set_softmax_rows, set_softmax_rows_auto, set_softmax_short, set_split_row, set_state_in_place,
 };
 pub use tensor::kept_made;
 #[cfg(feature = "fusion")]

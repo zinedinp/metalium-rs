@@ -219,6 +219,13 @@ impl<B: Backend> Qwen35<B> {
         Ok(self)
     }
 
+    /// The embedding table on the host read into its memory in the background ([`HostEmbedding::preload`]).
+    pub fn preload_host_embedding(&self) {
+        if let Some(table) = &self.host {
+            drop(table.preload());
+        }
+    }
+
     /// The embedding table, `[vocab, hidden]` (also the output head when it is tied).
     /// Panics for a model whose table is on the host ([`Self::with_host_embedding`]).
     pub fn embed_table(&self) -> Tensor<B, 2> {

@@ -1,7 +1,7 @@
 # tt-firmware-images
 
 The baby RISC-V firmware, built from `crates/tt-firmware`, checked, and embedded as byte arrays. Shippable, `no_std`,
-depends only on `tt-isa`. A backend takes its images from here, never from the test harness.
+depends only on `tensix-isa`. A backend takes its images from here, never from the test harness.
 
 ## Exports
 
@@ -38,4 +38,4 @@ Cargo settings removed, then extracts and disassembles each image with `llvm-obj
   in code, and whatever the disassembler cannot decode. No image contains `ebreak`, `ecall` or `unimp` to show they are
   caught, so each build first runs the check on their encodings (`check_the_gate`).
 - The check cannot see code written at run time. `tensix_isa::ttinsn::validate` is the gate for that.
-- Rebuilds follow each source file of `tt-firmware` and `tt-isa`. A firmware edit that does not rebuild is a bug here.
+- Rebuilds follow each source file of `tt-firmware` and `tensix-isa`. A firmware edit that does not rebuild is a bug here.

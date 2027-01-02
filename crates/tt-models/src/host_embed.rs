@@ -91,6 +91,22 @@ impl HostEmbedding {
         self.hidden
     }
 
+    /// The whole table read into the host's page cache, on a thread of its own: a row not there yet waits for
+    /// the disk, and for whatever else the disk is writing. `None` where no thread starts: the rows are then read
+    /// as they are asked for.
+    pub fn preload(self: &std::sync::Arc<Self>) -> Option<std::thread::JoinHandle<()>> {
+        const PAGE: usize = 4096;
+        let table = std::sync::Arc::clone(self);
+        let read = move || {
+            let bytes = table.vocab * table.hidden * table.dtype.size();
+            for page in table.map[table.offset..][..bytes].chunks(PAGE) {
+                std::hint::black_box(page[0]);
+            }
+        };
+        let thread = std::thread::Builder::new().name("embedding table".into());
+        thread.spawn(read).ok()
+    }
+
     /// The rows of `tokens`, `tokens.len() * hidden` values, each row widened to F32 exactly.
     /// A token past the vocabulary is refused by name.
     pub fn rows(&self, tokens: &[u32]) -> Vec<f32> {
@@ -170,6 +186,8 @@ mod tests {
         let table =
             HostEmbedding::from_shards(std::slice::from_ref(&path), &|n| n == "embed.weight")
                 .unwrap();
+        let table = std::sync::Arc::new(table);
+        table.preload().unwrap().join().unwrap();
         assert_eq!((table.vocab(), table.hidden()), (vocab, hidden));
         let got = table.rows(&[4, 0, 4, 2]);
         let want: Vec<f32> = [4, 0, 4, 2]

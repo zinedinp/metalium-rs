@@ -182,7 +182,7 @@ fn it_computes_rather_than_returning_a_constant() {
 /// The firmware sets `RISC_DEST_ACCESS_CTRL_SEC1_fmt` from the generated field
 /// table before reading `Dst`. If that write did nothing, changing the requested
 /// format would change nothing either — so asking for BF16 and getting the same
-/// FP32 answer back would mean the whole `tt-isa` configuration path is inert.
+/// FP32 answer back would mean the whole `tensix-isa` configuration path is inert.
 ///
 /// The BF16 value is deliberately not asserted. `SFPSTORE` wrote a 32-bit datum
 /// and this reads it back through a 16-bit shape, and the overlay between

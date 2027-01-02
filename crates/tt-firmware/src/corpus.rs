@@ -18,6 +18,7 @@ use tensix_isa::mailbox::guard::{self, Guard};
 use tensix_isa::mailbox::role::Mailbox;
 use tensix_isa::mailbox::{self, panic_code, status};
 use tensix_isa::sfpu::dst32_address;
+use tensix_isa::sync::Semaphore;
 use tensix_isa::tensix::{PushesTo, TensixThread};
 
 mod guarded;
@@ -356,16 +357,7 @@ where
         #[cfg(not(feature = "ttinsn-experiment"))]
         let baked = false;
         if !baked {
-            let mut push = Pusher::<Riscv, Thread> {
-                program,
-                push_window,
-                until_drain: push_window,
-                pushed: 0,
-                patches: &[],
-                _p: core::marker::PhantomData,
-            };
-            push.span(push.start(program_len), program_len, &[]);
-            totals.counted(push.pushed);
+            push_plain::<Riscv, Thread>(program as u32, program_len, push_window, &mut totals);
         }
     } else {
         trace(tracing, Thread::INDEX, mailbox::trace::START);
@@ -373,9 +365,9 @@ where
             mb,
             program as u32,
             program_len,
-            paramed,
-            looped,
+            Form { paramed, looped },
             push_window,
+            None,
             &mut totals,
         )
         .is_err()
@@ -419,15 +411,43 @@ where
     program_len
 }
 
+/// Push the `words` at `program`, with no loop and no parameter among them.
+#[inline(never)]
+fn push_plain<Riscv, Thread>(program: u32, words: u32, push_window: u32, totals: &mut Totals)
+where
+    Thread: TensixThread,
+    Riscv: PushesTo<Thread>,
+{
+    let mut push = Pusher::<Riscv, Thread> {
+        program: u64::from(program),
+        push_window,
+        until_drain: push_window,
+        pushed: 0,
+        patches: &[],
+        behind: None,
+        _p: core::marker::PhantomData,
+    };
+    push.span(push.start(words), words, &[]);
+    totals.counted(push.pushed);
+}
+
+/// What a program's words hold besides instructions: runtime parameters (`mailbox::params`), block repeats
+/// (`mailbox::loops`).
+#[derive(Clone, Copy)]
+struct Form {
+    paramed: bool,
+    looped: bool,
+}
+
 #[cold]
 #[inline(never)]
 fn push_parsed<Riscv, Thread>(
     mb: Mailbox,
     program: u32,
     program_len: u32,
-    paramed: bool,
-    looped: bool,
+    Form { paramed, looped }: Form,
     push_window: u32,
+    behind: Option<Semaphore>,
     totals: &mut Totals,
 ) -> Result<(), ()>
 where
@@ -456,6 +476,7 @@ where
         until_drain: push_window,
         pushed: 0,
         patches: &patches[..np],
+        behind,
         _p: core::marker::PhantomData,
     };
     push.span(push.start(code_len), code_len, &loops[..n]);
@@ -463,12 +484,45 @@ where
     Ok(())
 }
 
+/// What a role does once it has pushed a batch's kernel.
+#[derive(Clone, Copy)]
+struct After {
+    /// Its thread posts this, behind the kernel's last waits (`tensix_isa::dataflow::overlap`).
+    post: Option<Semaphore>,
+    /// The core waits until its thread is done.
+    drain: bool,
+}
+
+impl After {
+    #[inline(always)]
+    fn run<Riscv, Thread>(self, push_window: u32)
+    where
+        Thread: TensixThread,
+        Riscv: PushesTo<Thread>,
+    {
+        // The simulator's FIFO (`mailbox::PUSH_WINDOW`) takes a window of words from empty.
+        let windowed = push_window != 0;
+        if let Some(done) = self.post {
+            if windowed {
+                wait_for_coprocessor();
+            }
+            // SAFETY: a `SEMPOST` of a semaphore the host planned, into this role's own thread.
+            unsafe { crate::tensix::push_word::<Riscv, Thread>(tensix_isa::sync::post(done).word()) };
+        }
+        if self.drain || windowed {
+            wait_for_coprocessor();
+        }
+    }
+}
+
+#[inline(always)]
 fn push_body<Riscv, Thread>(
     mb: Mailbox,
     address: u32,
     length: u32,
     push_window: u32,
     last_traced: bool,
+    after: After,
     totals: &mut Totals,
 ) -> Result<(), MoverError>
 where
@@ -499,7 +553,7 @@ where
         unsafe { crate::fused::call(u64::from(address), args) };
         let since = totals.pushed(since);
         trace(last_traced, Thread::INDEX, mailbox::trace::PUSHED);
-        wait_for_coprocessor();
+        after.run::<Riscv, Thread>(push_window);
         totals.drained(since);
         return Ok(());
     }
@@ -507,24 +561,23 @@ where
     let looped = length & mailbox::loops::LOOPED != 0;
     let since = totals.now();
     if !paramed && !looped {
-        let mut push = Pusher::<Riscv, Thread> {
-            program: u64::from(address),
-            push_window,
-            until_drain: push_window,
-            pushed: 0,
-            patches: &[],
-            _p: core::marker::PhantomData,
-        };
-        push.span(push.start(words), words, &[]);
-        totals.counted(push.pushed);
-    } else if push_parsed::<Riscv, Thread>(mb, address, words, paramed, looped, push_window, totals)
-        .is_err()
+        push_plain::<Riscv, Thread>(address, words, push_window, totals);
+    } else if push_parsed::<Riscv, Thread>(
+        mb,
+        address,
+        words,
+        Form { paramed, looped },
+        push_window,
+        after.post,
+        totals,
+    )
+    .is_err()
     {
         return Err(MoverError::PROGRAM);
     }
     let since = totals.pushed(since);
     trace(last_traced, Thread::INDEX, mailbox::trace::PUSHED);
-    wait_for_coprocessor();
+    after.run::<Riscv, Thread>(push_window);
     totals.drained(since);
     Ok(())
 }
@@ -569,7 +622,7 @@ where
         let (address, length) = (read(offset), read(offset + 1));
         if !(address == 0 && length == 0 || dataflow::program(address, length))
             || read(offset + 2) != 0
-            || read(offset + 3) != 0
+            || read(offset + 3) != 0 && dataflow::overlapped(read(offset + 3)).is_none()
         {
             return Err(MoverError::PROGRAM);
         }
@@ -595,22 +648,46 @@ where
     for index in 0..count {
         batches.record(index, 0);
         let since = totals.now();
-        turns.begin()?;
+        let offset = 4 + u64::from(index) * u64::from(dataflow::STEP_WORDS);
+        let overlap = dataflow::overlapped(read(offset + 3));
+        let started = match overlap {
+            Some(done) if Thread::INDEX == 0 => turns.commit(index, done),
+            Some(_) => turns.committed(index),
+            None => turns.begin(),
+        };
+        if let Err(error) = started {
+            // An overlapped batch before this one may still run.
+            wait_for_coprocessor();
+            return Err(error);
+        }
         if Thread::INDEX != 1 {
             totals.waited(since);
         }
         batches.record(index, 1);
-        let offset = 4 + u64::from(index) * u64::from(dataflow::STEP_WORDS);
+        let next = offset + u64::from(dataflow::STEP_WORDS);
+        let joined = overlap.is_some() && index + 1 < count && read(next + 3) == read(offset + 3);
         push_body::<Riscv, Thread>(
             mb,
             read(offset),
             read(offset + 1),
             push_window,
             tracing && index + 1 == count,
+            After {
+                post: overlap.filter(|_| Thread::INDEX == 0),
+                // The pack role's slot is the writer's as soon as it is handed on.
+                drain: !joined || Thread::INDEX == 2,
+            },
             totals,
         )?;
-        turns.end();
+        match overlap {
+            Some(_) if Thread::INDEX == 0 && joined => {} // the next batch's `commit` does
+            Some(done) if Thread::INDEX == 0 => turns.settle(index, done),
+            _ => turns.end(),
+        }
         batches.record(index, 2);
+        if joined {
+            continue;
+        }
         if index + 1 < count {
             let since = totals.now();
             turns.meet(index + 1)?;

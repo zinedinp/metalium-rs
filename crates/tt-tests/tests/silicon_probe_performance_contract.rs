@@ -32,6 +32,9 @@
 //! - **`prefill_products_without_the_reload`** (its own process: the hook is read when programs
 //!   are built): each continuing K chunk without reloading its priors into `Dst`
 //!   (`matmul::probe_skip_reload`): the most packer L1 accumulation could save.
+//!   `TT_PROBE_ACCUMULATE=0|1` on `prefill_products` is that accumulation itself
+//!   (`matmul::probe_accumulate`), into the output half that the last chunk writes: 1 for an even
+//!   number of chunks.
 //!
 //! **Validated outside the timing.** The operands are small integers (every product and sum exact
 //! at every fidelity: at most two significant bits), and every timed product but the hooks' equals
@@ -328,6 +331,10 @@ enum Skip {
     /// Every gather reads no `A`: under multicast no `A` strip is sent either (a reader that reads
     /// no `A` waits for none), so it is `A`'s traffic that goes, not only its reads.
     A,
+    /// Every gather reads no `B`, and no `B` strip is sent.
+    B,
+    /// [`Skip::B`] and [`Skip::ASenders`]: `A`'s multicasts alone.
+    AMulticasts,
     /// Under multicast only: `A`'s senders read none of their strips from GDDR and still multicast
     /// them, credits and all (`multicast::probe_skip_sender_reads`).
     ASenders,
@@ -343,7 +350,9 @@ impl Skip {
         use tt_kernels::tile_op::multicast::probe_skip_sender_reads;
         use tt_kernels::tile_op::reuse::Operand;
         let senders = self == Skip::Senders;
-        probe_skip_sender_reads(Operand::A, self == Skip::ASenders || senders);
+        let multicasts = self == Skip::AMulticasts;
+        tt_kernels::tensor::probe_skip_b_reads(self == Skip::B || multicasts);
+        probe_skip_sender_reads(Operand::A, self == Skip::ASenders || senders || multicasts);
         probe_skip_sender_reads(Operand::B, senders);
         tt_kernels::tensor::probe_skip_block_gathers(self == Skip::All);
     }
@@ -661,10 +670,10 @@ fn prefill(skip_reload: bool) {
     fork_scope(|| {
         // In the child, before its session builds any program.
         tt_kernels::matmul::probe_skip_reload(skip_reload);
-        // `TT_PROBE_ONE_B_COLUMN=1`: H23's bound, no base rewrite between a subblock's `B` tiles.
-        tt_kernels::matmul::probe_one_b_column(
-            std::env::var("TT_PROBE_ONE_B_COLUMN").as_deref() == Ok("1"),
-        );
+        // `TT_PROBE_ACCUMULATE=0|1`: packer accumulation for the reload, into that half.
+        // The operands are whole numbers, so the product is checked exactly as the reload's is.
+        let accumulate = std::env::var("TT_PROBE_ACCUMULATE");
+        tt_kernels::matmul::probe_accumulate(accumulate.ok().map(|v| v.parse().unwrap()));
         let mut s = open();
         conditions(
             if skip_reload {
@@ -702,6 +711,8 @@ fn prefill(skip_reload: bool) {
                     &[
                         (Skip::None, Elem::F32, ""),
                         (Skip::A, Elem::F32, ", without A's traffic"),
+                        (Skip::B, Elem::F32, ", without B's traffic"),
+                        (Skip::AMulticasts, Elem::F32, ", A's multicasts alone"),
                         (Skip::ASenders, Elem::F32, ", without A senders' reads"),
                         (Skip::Senders, Elem::F32, ", without any sender's reads"),
                         (Skip::All, Elem::F32, ", without any gathers"),
@@ -724,9 +735,7 @@ fn prefill(skip_reload: bool) {
                     let (units, [read, read_a, read_b]) =
                         traced_reads(&mut s, |s| product_as(s, &a, &b, fidelity, out));
                     Skip::None.set();
-                    let wrong_by_design =
-                        skip_reload || std::env::var("TT_PROBE_ONE_B_COLUMN").as_deref() == Ok("1");
-                    if skip == Skip::None && !wrong_by_design && out == Elem::F32 {
+                    if skip == Skip::None && !skip_reload && out == Elem::F32 {
                         let got = s.download(outs.last().unwrap()).unwrap();
                         check_exact(&what, &got, &a_dec, &b_dec, [m, k, n]);
                     }

@@ -136,6 +136,22 @@ pub(crate) fn read_run(t: &TensorRef, run: Range<usize>, ct: usize, to: u32) -> 
     [head, t0, t1]
 }
 
+/// The tiles of rows `rows` of `t`'s transpose, `terms` a row, read as they lie in `t` to consecutive
+/// slots from `to`: tile `(i, k)` of the transpose is `t`'s `(k, i)`.
+pub(crate) fn read_turned(t: &TensorRef, rows: Range<usize>, terms: usize, to: u32) -> [Entry; 3] {
+    let [t0, t1] = t.encode();
+    let head = record::ReadRun {
+        first: (rows.start * terms) as u32,
+        count: (rows.len() * terms) as u32,
+        at: to,
+        flags: record::ReadRunFlags::COLUMN_MAJOR,
+        ct: t.ct,
+        rt: terms as u32,
+    }
+    .encode();
+    [head, t0, t1]
+}
+
 /// Consecutive slots from `from` written to the tiles `run` of `t`.
 pub(crate) fn write_run(from: u32, t: &TensorRef, run: Range<usize>) -> [Entry; 3] {
     let (first, count) = (run.start as u32, run.len() as u32);
@@ -162,6 +178,27 @@ pub(crate) fn read_tiles(
     let [rows, cols] = extent.map(|x| x.div_ceil(32));
     let block = block_ref(t, at, extent, what)?;
     Ok(read_run(&block, 0..rows * cols, cols, to))
+}
+
+/// Every datum of a slot zero. A fill leaves a datum at least: the one beside it is copied there.
+pub(crate) fn slot_of_zeros(dst: u32) -> [Entry; 2] {
+    let fill = words::Fill {
+        op: words::FillOp::Words,
+        value: 0,
+        valid: tensix_isa::dm::fill::param(1, 1),
+        dst,
+    };
+    let first = words::L1Copy {
+        op: words::CopyOp::Words,
+        src: dst + SLOT_DATA + 4,
+        dst: dst + SLOT_DATA,
+        count: 1,
+        src_stride: 4,
+        dst_stride: 4,
+        reps: 0,
+        steps: words::RepSteps::NONE,
+    };
+    [fill.encode(), first.encode()]
 }
 
 /// Consecutive slots from `from` written to the tiles of the block of `extent` at `at` of `t`: one tile

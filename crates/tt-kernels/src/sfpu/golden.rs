@@ -495,6 +495,10 @@ fn others(line: &mut impl FnMut(String, Vec<u32>)) {
     }
     line("norm".into(), words);
 
+    let inverse = norm::Statistic::InverseRms { eps: 1e-5 };
+    let words = [1, 32].map(|rows| plain_words(&norm::statistic_of(100, inverse, rows)));
+    line("norm by reciprocal".into(), words.concat());
+
     for op in [
         scan::ScanOp::Sum,
         scan::ScanOp::Prod,
@@ -630,7 +634,8 @@ fn others(line: &mut impl FnMut(String, Vec<u32>)) {
     words.extend(plain_words(&super::candidates::finish()));
     line("candidates".into(), words);
 
-    line("solve".into(), plain_words(&solve::program()));
+    line("solve, held".into(), plain_words(&solve::hold(solve::N)));
+    line("solve, a tile".into(), plain_words(&solve::tile(solve::N)));
 
     line(
         "add by index".into(),

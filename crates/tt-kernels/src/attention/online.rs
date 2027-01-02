@@ -230,7 +230,7 @@ pub fn online_merges() -> usize {
 
 /// Whether [`attention_online`] takes `g` heads of `d`, blocks of `lb` keys and values of `dv` and
 /// `kv`: whole tiles, the scores' runs as long as a head's result (they hold the combine's terms),
-/// and the job inside the data arena.
+/// and the job and the plans of its two products inside the data arena.
 pub fn online_fits([d, lb, dv]: [usize; 3], g: usize, kv: Elem) -> bool {
     let Some(route) = kv_route(kv) else {
         return false;
@@ -239,6 +239,8 @@ pub fn online_fits([d, lb, dv]: [usize; 3], g: usize, kv: Elem) -> bool {
     [d, lb, dv].iter().all(|&x| x > 0 && x % 32 == 0)
         && lb >= dv
         && plan_slots(tiles, g, route.b_slot(), Softmax::Online { row_mask: true }).is_some()
+        && crate::laid::product_fits([1, tiles[0], g * tiles[1]])
+        && crate::laid::product_fits([1, tiles[1], g * tiles[2]])
 }
 
 /// The heads of an online attention: `d` wide, over blocks of `lb` keys, with values of `dv`; their
@@ -724,6 +726,38 @@ mod tests {
                 assert_eq!(us, 190);
             }
         }
+    }
+
+    /// What [`online_fits`] takes, a job's kernels are made of, whatever the heads and the keys' format. Its slots
+    /// are not the only bound: the products plan their operands in FP32 slots, and packed keys fit beyond that.
+    #[test]
+    fn what_fits_has_kernels() {
+        use tensix_isa::format::TileFormat;
+        let mut planned_out = 0;
+        for format in [TileFormat::BFP4, TileFormat::BFP8, TileFormat::BF16] {
+            let kv = match format {
+                TileFormat::BF16 => Elem::BF16,
+                packed => Elem::Packed(packed),
+            };
+            let route = kv_route(kv).unwrap();
+            for (g, nt) in (1..=4).flat_map(|g| (8..48).map(move |nt| (g, nt))) {
+                let heads = OnlineHeads {
+                    dims: [256, 32 * nt, 256],
+                    scale: 1.0,
+                    fidelity: Fidelity::HiFi2,
+                };
+                let made = heads.job(g, route, true).is_ok();
+                assert_eq!(
+                    online_fits(heads.dims, g, kv),
+                    made,
+                    "{kv:?}, {g} heads, {nt} tiles"
+                );
+                let softmax = Softmax::Online { row_mask: true };
+                let slots = plan_slots(heads.tiles(), g, route.b_slot(), softmax);
+                planned_out += usize::from(slots.is_some() && !made);
+            }
+        }
+        assert!(planned_out > 0, "the products' plans bound nothing");
     }
 
     /// A chain's keys cut into runs as even as tiles make them, each its own block; not where its blocks

@@ -51,6 +51,9 @@ pub struct GatedDeltaNet<B: Backend> {
     /// (`burn_tt::rms_norm_grouped`), where a norm over `k_dim` lays the heads out as rows.
     q_scale_heads: Option<Param<Tensor<B, 1>>>,
     k_scale_heads: Option<Param<Tensor<B, 1>>>,
+    /// Both side by side, `[2 key_dim]`: a round's queries and keys normed as one op, as they lie in the
+    /// projection's rows.
+    qk_scale_heads: Option<Param<Tensor<B, 1>>>,
     norm: GatedNorm<B>,
     out_proj: Linear<B>,
     /// The dtype its products read their activations in, rounded once where they are made;
@@ -86,6 +89,7 @@ impl<B: Backend> GatedDeltaNet<B> {
             k_scale: None,
             q_scale_heads: None,
             k_scale_heads: None,
+            qk_scale_heads: None,
             // As PyTorch initialises them: `Conv1d`'s uniform bound for `conv_kernel` inputs a
             // channel, and `A` uniform in `[0.01, 16]` (here its logarithm).
             conv1d: Param::from_tensor(Tensor::random(
@@ -198,6 +202,7 @@ impl<B: Backend> GatedDeltaNet<B> {
     pub fn heads_as_rows(mut self) -> Self {
         self.q_scale_heads = None;
         self.k_scale_heads = None;
+        self.qk_scale_heads = None;
         self.norm.weight_heads = None;
         self
     }
@@ -268,6 +273,10 @@ impl<B: Backend> GatedDeltaNet<B> {
             let key_dim = cfg.key_dim();
             self.q_scale_heads = Some(row(key_dim, q));
             self.k_scale_heads = Some(row(key_dim, k));
+        }
+        if self.qk_scale_heads.is_none() {
+            let sides = [q, k].map(|v| row(cfg.key_dim(), v).val());
+            self.qk_scale_heads = Some(Param::from_tensor(Tensor::cat(sides.into(), 0)));
         }
         if self.norm.weight_heads.is_none() {
             let (vh, vd) = (cfg.linear_v_heads, cfg.linear_v_dim);
@@ -529,8 +538,21 @@ impl<B: Backend> GatedDeltaNet<B> {
         // Before the gates' few small steps, which need nothing of them: those, one after another on one unit,
         // would hold up every op queued after them.
         let q_scale = (kd as f64).powf(-0.5);
-        let q = normed(0, &self.q_scale, &self.q_scale_heads, q_scale);
-        let k = normed(key_dim, &self.k_scale, &self.k_scale_heads, 1.0);
+        // A round's rule reads them among the columns of one tensor, any other a tensor each.
+        let both = match (rows, &self.qk_scale_heads) {
+            (Rows::Round(..), Some(w)) => {
+                let x = mixed.clone().slice([0..n, 0..t, 0..2 * key_dim]);
+                burn_tt::rms_norm_grouped(&x.cast(DType::F32), &w.val(), kd, 1e-6 / kd as f64)
+            }
+            _ => None,
+        };
+        let [q, k] = match both {
+            Some(y) => split_columns(y, [key_dim, key_dim]),
+            None => [
+                normed(0, &self.q_scale, &self.q_scale_heads, q_scale),
+                normed(key_dim, &self.k_scale, &self.k_scale_heads, 1.0),
+            ],
+        };
         let beta = sigmoid(b).cast(DType::F32);
         let a = a.cast(DType::F32);
         let neg_rate = match &self.neg_rate {

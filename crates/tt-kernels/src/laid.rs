@@ -35,6 +35,11 @@ pub(crate) fn product(
     Ok(Step::kernel(keep.plain(roles), layout.init, None))
 }
 
+/// Whether [`product`] plans `tiles`, both operands in FP32 slots whatever they are stored in.
+pub(crate) fn product_fits(tiles: [usize; 3]) -> bool {
+    crate::l1::unnoted(|| matmul::plan_layout_in(tiles, L1Format::Fp32, Staging::Slots)).is_ok()
+}
+
 /// Which slot of an element-wise step's `B` each of its tiles takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TakesB {

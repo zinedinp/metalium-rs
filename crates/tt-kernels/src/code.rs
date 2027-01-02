@@ -69,6 +69,9 @@ struct Numbered {
     made_for: [u64; 3],
     roles: [Vec<Instruction>; 3],
     loops: [Vec<Loop>; 3],
+    /// Whether it may start while the kernel before it still runs
+    /// ([`tensix_isa::dataflow::overlap`]'s word), or 0.
+    overlap: u32,
 }
 
 impl Programs {
@@ -90,7 +93,25 @@ impl Programs {
             made_for: [id; 3],
             roles,
             loops,
+            overlap: 0,
         }))
+    }
+
+    /// These, which may start while another of the same `done` and `family` still runs:
+    /// [`tensix_isa::dataflow::overlap`] says what such a kernel must be.
+    pub(crate) fn overlapped(
+        self,
+        _: &Keep,
+        done: tensix_isa::sync::Semaphore,
+        family: u16,
+    ) -> Self {
+        let mut made = Arc::into_inner(self.0).expect("made just now, and not shared");
+        made.overlap = tensix_isa::dataflow::overlap(done, family);
+        Programs(Arc::new(made))
+    }
+
+    pub(crate) fn overlap(&self) -> u32 {
+        self.0.overlap
     }
 
     /// These with another math role: the unpack and pack roles stay the ones they are.
@@ -104,6 +125,7 @@ impl Programs {
         let [unpack, _, pack] = self.0.made_for;
         let mut made = Arc::into_inner(made.0).expect("made here");
         made.made_for = [unpack, made.id, pack];
+        made.overlap = self.0.overlap;
         Programs(Arc::new(made))
     }
 
@@ -145,6 +167,7 @@ impl Programs {
             role.iter().for_each(|i| i.word().hash(&mut h));
         }
         self.loops().hash(&mut h);
+        self.overlap().hash(&mut h);
         h.finish()
     }
 }
@@ -176,6 +199,9 @@ pub enum LoopError {
     /// program.
     #[error("block repeat {0:?} does not fit the runner's table")]
     Field(Loop),
+    /// A loop over the whole program, which the runner would push once.
+    #[error("block repeat {0:?} leaves no word of its program outside")]
+    Whole(Loop),
     /// Two loops overlap without one holding the other, or one is three deep.
     #[error("block repeats {0:?} and {1:?} neither disjoint nor nested once")]
     Nesting(Loop, Loop),
@@ -337,7 +363,7 @@ pub enum FuseError {
     Differs,
 }
 
-/// The runner's rules: at most `MAX` loops, inside the program, any two
+/// The runner's rules: at most `MAX` loops, inside the program and none of them all of it, any two
 /// disjoint or one inside the other, at most two deep.
 pub fn check(ls: &[Loop], len: u32) -> Result<(), LoopError> {
     if ls.len() > loops::MAX {
@@ -346,6 +372,9 @@ pub fn check(ls: &[Loop], len: u32) -> Result<(), LoopError> {
     for &l in ls {
         if l.end() > len || loops::entry(l.start, l.len, l.count).is_none() {
             return Err(LoopError::Field(l));
+        }
+        if (l.start, l.end()) == (0, len) && l.count > 1 {
+            return Err(LoopError::Whole(l));
         }
     }
     for &a in ls {
@@ -393,8 +422,8 @@ fn span(ins: &[Instruction], ls: &[Loop], lo: u32, hi: u32, out: &mut Vec<Instru
 
 /// What a role's stream does to the unpackers and packer, run on the host: the
 /// `Config` words every `UNPACR` and `PACR` reads, and the stream with the
-/// address plumbing (`SETDMAREG`, `ADDDMAREG`, `WRCFG`, `NOP`) left out. The
-/// oracle of a looped role against its unrolled form.
+/// address plumbing (`SETDMAREG`, `ADDDMAREG`, `WRCFG`, `NOP`, and the
+/// [`PackWalk`]'s) left out. The oracle of a looped role against its unrolled form.
 #[cfg(test)]
 pub(crate) fn transfers(
     stream: &[Instruction],
@@ -402,7 +431,10 @@ pub(crate) fn transfers(
     let mut gpr = [0u32; 64];
     let mut config = std::collections::BTreeMap::new();
     let (mut seen, mut rest) = (Vec::new(), Vec::new());
-    for &i in stream {
+    let mut walk = PackWalk::default();
+    let stream =
+        crate::loops::frontend_stream(stream, None).expect("recorded before it is replayed");
+    for i in stream {
         let op = |name: &str| i.operand(name).expect(name);
         match i.def().key() {
             "SETDMAREG_Immediate" => {
@@ -420,8 +452,15 @@ pub(crate) fn transfers(
             }
             "NOP" | "SFPNOP" => {}
             _ if i == crate::datapath::gpr_settled() => {}
+            _ if walk.sets(i) => {}
+            "PACR_BH" => {
+                let mut config = config.clone();
+                walk.pack(i, &mut config);
+                seen.push(config);
+                rest.push(i.word() & !(0b11 << 15)); // Its `AddrMod` is the walk's.
+            }
             _ => {
-                if matches!(i.def().mnemonic(), "UNPACR" | "PACR") {
+                if i.def().mnemonic() == "UNPACR" {
                     seen.push(config.clone());
                 }
                 rest.push(i.word());
@@ -429,6 +468,81 @@ pub(crate) fn transfers(
         }
     }
     (seen, rest)
+}
+
+/// Where the packer's address counters are (`Packers/InputAddressGenerator.md`,
+/// `OutputAddressGenerator.md`): the `Dst` row and the output step that the next `PACR` adds to its
+/// configuration, and the address modifiers that move them.
+#[cfg(test)]
+#[derive(Default)]
+struct PackWalk {
+    row: u32,
+    output: u32,
+    mods: [u16; 2],
+}
+
+#[cfg(test)]
+impl PackWalk {
+    /// Where [`Self::pack`] puts the row of a tile, which no `Config` word has.
+    const ROW: u32 = u32::MAX;
+
+    /// Takes `i` if all it does is place the packer, or wait for its configuration.
+    fn sets(&mut self, i: Instruction) -> bool {
+        use tensix_isa::backend::{wait_for_config, wait_for_packer, Before};
+        use tensix_isa::cfg::generated::thread;
+        let op = |name: &str| i.operand(name).expect(name);
+        match i.def().key() {
+            "SETC16" => {
+                let first = u32::from(thread::ADDR_MOD_PACK_SEC0_YsrcIncr.addr32());
+                let entry = op("CfgIndex").checked_sub(first).filter(|&e| e < 2);
+                if let Some(entry) = entry {
+                    self.mods[entry as usize] = op("NewValue") as u16;
+                }
+                entry.is_some() || i == crate::datapath::state_id()
+            }
+            "SETADCXX" | "SETADCZW" => op("PK") == 1,
+            "SETADCXY" if op("PK") == 1 => {
+                assert_eq!([op("Y0Val"), op("Y1Val")], [0, 0], "{i:?}");
+                if op("Y0") == 1 {
+                    self.row = 0;
+                }
+                if op("Y1") == 1 {
+                    self.output = 0;
+                }
+                true
+            }
+            _ => i == wait_for_packer(Before::CONFIG) || i == wait_for_config(Before::PACKER),
+        }
+    }
+
+    /// Folds the counters into the words `config` of the `PACR` `i`, and moves them on.
+    fn pack(&mut self, i: Instruction, config: &mut std::collections::BTreeMap<u32, u32>) {
+        use tensix_isa::cfg::generated::{global, pack0, thcon, thread};
+        let stride = pack0::PCK0_ADDR_CTRL_XY_REG_1_Ystride;
+        let bytes = config.get_mut(&stride.addr32().into()).map_or(0, |word| {
+            let bytes = stride.extract(*word);
+            *word = stride.insert(*word, 0);
+            bytes
+        });
+        // Whole tiles of `Dst` are the offset's, as a pack configured for each tile has them.
+        let (tile, row) = (self.row & !63, self.row & 63);
+        for (word, by) in [
+            (
+                thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32().into(),
+                self.output * bytes % crate::datapath::PACK_OUT_REACH_BYTES / 16,
+            ),
+            (
+                global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset.addr32().into(),
+                tile,
+            ),
+            (Self::ROW, row),
+        ] {
+            *config.entry(word).or_default() += by;
+        }
+        let moved = self.mods[i.operand("AddrMod").expect("AddrMod") as usize];
+        self.row += u32::from(thread::ADDR_MOD_PACK_SEC0_YsrcIncr.extract(moved));
+        self.output += u32::from(thread::ADDR_MOD_PACK_SEC0_YdstIncr.extract(moved));
+    }
 }
 
 #[cfg(test)]
@@ -443,6 +557,23 @@ mod tests {
 
     fn imm(v: &[Instruction]) -> Vec<u32> {
         v.iter().map(|i| i.operand("Imm16").unwrap()).collect()
+    }
+
+    /// The runner takes a loop as long as the span it walks for that span itself.
+    #[test]
+    fn a_loop_over_the_whole_program_is_refused() {
+        let all = Loop {
+            start: 0,
+            len: 4,
+            count: 2,
+        };
+        let code = |words, l| Code {
+            ins: ins(words),
+            loops: vec![l],
+        };
+        assert_eq!(code(4, all).stored(), Err(LoopError::Whole(all)));
+        assert!(code(5, all).stored().is_ok());
+        assert!(code(4, Loop { count: 1, ..all }).stored().is_ok());
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::fmt::Write;
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::BatchedLayout;
 use tt_kernels::sfpu::approx::MathMode;
+use tt_kernels::sfpu::norm::Statistic;
 use tt_kernels::tensor::{Block, BlockMove, Elem, Eltwise};
 
 use super::reads_number;
@@ -14,10 +15,10 @@ use crate::server::engine::{
     ReduceOps, RoundedOps, RowOps, RowWriteOps, StagedOps, TopKOps,
 };
 use crate::server::{
-    unsupported, AttentionOperands, BlockArg, BoundedAttention, BoundedSegment, BufferId,
-    DeltaJobs, DeltaRound, Engine, Float, GroupedFilter, GroupedMoe, GroupedProduct, HalfCast,
-    IndexShape, MatmulArg, NormBlocks, OnlineAttention, PartialsAttention, PartialsOperands,
-    PowArg, Rounding, RoutedProduct, RowsAttention, SortedBuffers, Update, Zeros,
+    unsupported, AttentionGradient, AttentionOperands, BlockArg, BoundedAttention, BoundedSegment,
+    BufferId, DeltaJobs, DeltaRound, Engine, Float, GroupedFilter, GroupedMoe, GroupedProduct,
+    HalfCast, IndexShape, MatmulArg, NormBlocks, OnlineAttention, PartialsAttention,
+    PartialsOperands, PowArg, Rounding, RoutedProduct, RowsAttention, SortedBuffers, Update, Zeros,
 };
 
 /// A buffer an op made, with its `[rows, cols]`.
@@ -348,6 +349,9 @@ noted!(AttentionOps {
     attention_rows(
         of: AttentionOperands, sinks: Option<[BufferId; 2]>, asked: &RowsAttention,
     ) -> Made;
+    attention_gradient(
+        of: AttentionOperands, grad: BufferId, asked: &AttentionGradient,
+    ) -> Vec<Made>;
     attention_online(of: AttentionOperands, asked: &OnlineAttention) -> Made;
     attention_bounded(q: BufferId, segments: &[BoundedSegment], asked: &BoundedAttention) -> Made;
     attention_partials(of: PartialsOperands, asked: &PartialsAttention) -> Made;
@@ -374,6 +378,7 @@ noted!(RowOps {
     gather_indexed(input: BufferId, indices: BufferId) -> Made;
     select_rows(table: BufferId, indices: BufferId, block: usize) -> Made;
     select_taps(table: BufferId, indices: BufferId, zero_row: bool) -> Made;
+    select_tile_rows(table: BufferId, indices: BufferId) -> Made;
     repack_many(
         inputs: &[BufferId], sources: &[(usize, [usize; 2])], dims: [usize; 2],
     ) -> Made;
@@ -410,7 +415,7 @@ noted!(ReduceOps {
     sum_products(w: BufferId, x: BufferId) -> Made;
     rms_norm(a: BufferId, gamma: Option<BufferId>, eps: f32) -> Made;
     rms_norm_grouped(
-        a: BufferId, gamma: Option<BufferId>, group: usize, eps: f32,
+        a: BufferId, gamma: Option<BufferId>, group: usize, stat: Statistic,
     ) -> Made;
     rms_norm_blocks(
         src: BufferId, of: &NormBlocks, gamma: Option<BufferId>,

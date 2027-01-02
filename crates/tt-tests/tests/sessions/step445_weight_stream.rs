@@ -205,10 +205,15 @@ fn check<T: tt_device::Transport>(
     zeroed(s);
 }
 
-/// The formats a model holds a streamed weight in.
-const STORED: [TileFormat; 3] = [TileFormat::BFP8, TileFormat::BFP4, TileFormat::BFP2];
+/// The formats a model holds a streamed weight in, and the fidelities each is streamed at.
+const STORED: [(TileFormat, &[Fidelity]); 4] = [
+    (TileFormat::BF16, &[Fidelity::HiFi2]),
+    (TileFormat::BFP8, &[Fidelity::HiFi2, Fidelity::Lo]),
+    (TileFormat::BFP4, &[Fidelity::HiFi2]),
+    (TileFormat::BFP2, &[Fidelity::HiFi2]),
+];
 
-/// A BF16 `A` and a `B` stored as `format`, of `[m, k, n]` tiles.
+/// A BF16 `A` and a `B` stored as `format` (BF16 or a block-float one), of `[m, k, n]` tiles.
 fn operands<T: tt_device::Transport>(
     s: &mut Session<T>,
     [m, k, n]: [usize; 3],
@@ -221,12 +226,17 @@ fn operands<T: tt_device::Transport>(
     let a = s.upload_bf16(&a, m * 32, k * 32).unwrap();
     let a = DramTensor::from_bf16(a, tt_kernels::tensor::Pad::Zero);
     let b = values(k * n * 1024, 5, false);
-    let format = BfpFormat::of(format).unwrap();
-    let b = s.upload_bfp(&b, k * 32, n * 32, format).unwrap();
+    let b = match BfpFormat::of(format) {
+        Some(format) => s.upload_bfp(&b, k * 32, n * 32, format).unwrap(),
+        None => {
+            let bits: Vec<u16> = b.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+            s.upload_bf16_weight(&bits, k * 32, n * 32).unwrap()
+        }
+    };
     (a, b)
 }
 
-/// `case` over a BF16 `A` and a stored block-float `B`, as a model holds them.
+/// `case` over a BF16 `A` and a stored `B`, as a model holds them.
 #[test]
 fn packed_operands_give_the_blocked_products_bits() {
     with_session(TileChoice::Rect { rows: 2, cols: 4 }, |s| {
@@ -234,13 +244,15 @@ fn packed_operands_give_the_blocked_products_bits() {
         for case @ ([m, k, n], ..) in CASES {
             // ttsim refuses a BFP2 operand (`docs/learnings/ttsim-divergence.md`, row 121).
             let on_card = cfg!(feature = "silicon");
-            for format in STORED
+            for (format, fidelities) in STORED
                 .into_iter()
-                .filter(|&f| on_card || f != TileFormat::BFP2)
+                .filter(|&(f, _)| on_card || f != TileFormat::BFP2)
             {
                 let (a, b) = operands(s, [m, k, n], format);
                 let what = format!("BF16 x {format:?}");
-                check(s, &a, &b, case, Fidelity::HiFi2, Elem::F32, &what);
+                for &fidelity in fidelities {
+                    check(s, &a, &b, case, fidelity, Elem::F32, &what);
+                }
                 s.free(a).unwrap();
                 s.free(b).unwrap();
             }
@@ -269,11 +281,34 @@ fn the_partials_kept_in_dst_give_the_blocked_products_bits() {
     });
 }
 
+/// Each rectangle's `B` sent by a unit that computes nothing, over products whose units leave a row of tiles
+/// free beside their rectangles.
+#[test]
+fn spare_senders_give_the_blocked_products_bits() {
+    with_session(TileChoice::Rect { rows: 3, cols: 4 }, |s| {
+        for ([m, k, n], shape, _) in [CASES[5], CASES[7]] {
+            let a = values(m * k * 1024, 3, true);
+            let b = values(k * n * 1024, 5, true);
+            let a = s.upload(&a, m * 32, k * 32).unwrap();
+            let b = s.upload(&b, k * 32, n * 32).unwrap();
+            let spare = ([m, k, n], shape, Feed::Spare);
+            check(s, &a, &b, spare, Fidelity::HiFi2, Elem::F32, "F32");
+            s.free(a).unwrap();
+            s.free(b).unwrap();
+        }
+    });
+}
+
 #[test]
 fn a_misrouted_chunk_changes_the_product() {
-    with_session(TileChoice::Rect { rows: 2, cols: 4 }, |s| {
-        let ([m, k, n], shape, feed) = CASES[4];
-        assert_eq!(feed, Feed::Stream);
+    misrouted(TileChoice::Rect { rows: 2, cols: 4 }, CASES[4]);
+    let (tiles, shape, _) = CASES[5];
+    let spare = (tiles, shape, Feed::Spare);
+    misrouted(TileChoice::Rect { rows: 3, cols: 4 }, spare);
+}
+
+fn misrouted(units: TileChoice, ([m, k, n], shape, feed): Case) {
+    with_session(units, |s| {
         let a = values(m * k * 1024, 3, false);
         let b = values(k * n * 1024, 5, false);
         let a = s.upload(&a, m * 32, k * 32).unwrap();
@@ -305,6 +340,109 @@ fn a_misrouted_chunk_changes_the_product() {
             "{differ} of {} values",
             right.len()
         );
+    });
+}
+
+/// A product cancelled at any moment leaves no role inside a kernel, where nothing would free it: a chunk
+/// that starts while the one before runs ([`tensix_isa::dataflow::overlap`]) is started by T0 for all three
+/// roles or by none. Each round cancels a little later, until the product is done first; what follows
+/// a round has the product's bits.
+#[test]
+fn a_product_cancelled_at_any_moment_leaves_no_role_in_a_kernel() {
+    use tensix_isa::dm::MoverError;
+    use tensix_isa::mailbox::{role::Mailbox, status};
+    const POLLS: u32 = 200_000;
+    // A chunk's kernel takes a few hundred.
+    const CYCLES: u32 = 64;
+    const STEP: std::time::Duration = std::time::Duration::from_micros(1);
+    with_session(TileChoice::Count(1), |s| {
+        // On silicon the product also has to outlast the host's way to its first cancel.
+        let simulated = s.is_simulated();
+        let [m, k, n] = [2, if simulated { 12 } else { 72 }, 8];
+        let a = s.upload(&values(m * k * 1024, 3, false), m * 32, k * 32);
+        let b = s.upload(&values(k * n * 1024, 5, false), k * 32, n * 32);
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let product = Streamed {
+            a: &a,
+            b: &b,
+            shape: Shape {
+                rows: 2,
+                kq: 3,
+                parts: 1,
+                groups: 1,
+                ring: 2,
+            },
+            feed: Feed::Own,
+            fidelity: Fidelity::HiFi2,
+            out: Elem::F32,
+        };
+        let want = s.matmul_weight_stream(product, BUDGET * 40).unwrap();
+        let want = s.download(&want).unwrap();
+        let (mut cancelled, mut polls) = (0, 0);
+        loop {
+            s.begin_trace().unwrap();
+            let c = s.matmul_weight_stream(product, BUDGET * 40).unwrap();
+            let trace = s.end_trace().unwrap();
+            let tile = s.tile();
+            let w = (s.device())
+                .alloc_window(tt_device::tlb::WindowKind::TwoMib)
+                .unwrap();
+            s.replay(trace).unwrap();
+            let started = std::time::Instant::now();
+            let d = s.device();
+            for _ in 0..polls {
+                d.tick(CYCLES);
+            }
+            // Silicon's clock runs by itself.
+            while !simulated && started.elapsed() < STEP * polls {
+                std::hint::spin_loop();
+            }
+            d.write32(&w, tile, tensix_isa::dataflow::ABORT, MoverError::OP.word())
+                .unwrap();
+            let out = (0..POLLS).any(|_| {
+                d.tick(CYCLES);
+                (0..3).all(|role| {
+                    let of = Mailbox::of(role);
+                    let [at, ack, generation] = [of.status(), of.ack(), of.generation()]
+                        .map(|at| d.read32(&w, tile, at).unwrap());
+                    at == status::PANICKED || ack == generation
+                })
+            });
+            d.free_window(w);
+            assert!(
+                out,
+                "a role is still in a kernel, cancelled after {polls} polls"
+            );
+            let done = s.sync().is_ok();
+            if done {
+                let got = s.download(&c).unwrap();
+                assert!(got
+                    .iter()
+                    .zip(&want)
+                    .all(|(x, y)| x.to_bits() == y.to_bits()));
+            }
+            s.release_trace(trace).unwrap();
+            s.free(c).unwrap();
+            let again = s.matmul_weight_stream(product, BUDGET * 40).unwrap();
+            let got = s.download(&again).unwrap();
+            s.free(again).unwrap();
+            assert!(
+                got.iter()
+                    .zip(&want)
+                    .all(|(x, y)| x.to_bits() == y.to_bits()),
+                "the product after a round of {polls} polls"
+            );
+            // Before its region begins a cancel is forgotten, and after its end it comes too late.
+            if done && cancelled > 0 {
+                break;
+            }
+            assert!(polls < 1_000, "no round was cancelled");
+            cancelled += u32::from(!done);
+            polls += 1;
+        }
+        // Some while its chunks ran: a product has eight or more.
+        println!("{cancelled} of {polls} rounds were cancelled");
+        assert!(cancelled >= 8, "{cancelled} rounds were cancelled");
     });
 }
 
@@ -597,7 +735,22 @@ fn a_stream_with_work_left_out_still_ends() {
         no_setup: true,
         ..cut
     };
+    let no_strip = Probe {
+        no_strip: true,
+        ..none
+    };
+    let one_tile = Probe {
+        one_tile: true,
+        ..none
+    };
+    let kernel = Probe {
+        no_strip: true,
+        ..read
+    };
     let wrong = [
+        (Feed::Stream, no_strip),
+        (Feed::Own, kernel),
+        (Feed::Stream, one_tile),
         (Feed::Stream, read),
         (Feed::Stream, data),
         (Feed::Stream, half),
@@ -634,6 +787,8 @@ fn a_stream_with_work_left_out_still_ends() {
             };
             let want = run(Feed::Stream, none);
             for &(feed, p, same) in &arms {
+                // A chunk of one tile has no other to leave out.
+                let same = same || (p.one_tile && shape.kq == 1);
                 let got = run(feed, p) == want;
                 assert_eq!(got, same, "{tiles:?} {shape:?} {feed:?} {p:?}");
             }
