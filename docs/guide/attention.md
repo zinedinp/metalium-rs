@@ -50,8 +50,9 @@ maximum, with the clamps Burn uses. Over a row too long for one reduction it is 
 its own maximum, sum and output, and a running state rescales by `exp(old max - new max)`. L1 holds one block, so
 there is no longest context. Up to four query heads share a block's keys. The sums run in another order than the
 composition's, hence the performance contract. Where the units are at least twice the chains, every chain is cut over
-the units it would leave idle and its pieces are merged by a second op, or by two where they are many (`merges_in_turn`:
-runs of them on a unit each, then the runs). That is a decode step's case, and a round of guesses': Qwen3.5 lays a
+the units it would leave idle: by keys, as evenly as whole tiles allow, each piece in as few blocks as L1 holds, since a
+block costs its own combine (`even_blocks`). The pieces are merged by further ops (`merges_in_turn`: runs of them on a
+unit each, then the runs, as many turns as cost least). That is a decode step's case, and a round of guesses': Qwen3.5 lays a
 key/value head's query heads, one row each, as the first rows of one tile row (`ONLINE_STEP_KEYS` positions or more,
 under `WeightOptions::online_attention`), so the keys are read once for all of them.
 

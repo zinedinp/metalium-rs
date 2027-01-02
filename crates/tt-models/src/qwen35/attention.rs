@@ -258,11 +258,6 @@ impl<B: Backend> GatedAttention<B> {
         let in_one =
             |q: &Tensor<B, 4>, [k, v]: [&Tensor<B, 4>; 2], mask: &Tensor<B, 4, Bool>, rows| {
                 let block = crate::attention_sinks::flash_block(mask.dims()[3]);
-                // VERSUCH T12
-                let block = match std::env::var("T12_LB") {
-                    Ok(lb) if rows > 32 => lb.parse().unwrap(),
-                    _ => block,
-                };
                 burn_tt::attention_online(q, k, v, mask, scale, block, rows)
             };
         let whole_rows = t >= online && t % 32 == 0;

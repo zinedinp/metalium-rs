@@ -490,16 +490,14 @@ fn round_dims(
 }
 
 /// Two calls of [`delta_wy_raw`] as one op that reads the state once: `s` past the held tokens that are not
-/// refused (the second result), and what the next tokens `q`, `k`, `v`, `g`, `beta` say from there (the
+/// refused (the second result), and what the `next` tokens' `[q, k, v, g, beta]` say from there (the
 /// first), the state not taking them, since they may be refused in their turn. Bit for bit the two
 /// calls. `None` where it does not run, as they.
-#[allow(clippy::many_single_char_names)]
 pub fn delta_wy_round<B: burn_backend::Backend>(
     s: &burn_tensor::Tensor<B, 4>,
     held: &HeldTokens<'_, B>,
-    [q, k, v, g, beta]: [&burn_tensor::Tensor<B, 3>; 5],
+    next: [&burn_tensor::Tensor<B, 3>; 5],
 ) -> Option<(burn_tensor::Tensor<B, 3>, burn_tensor::Tensor<B, 4>)> {
-    let next = [q, k, v, g, beta];
     if s.dtype() != DType::F32
         || next.iter().any(|x| x.dtype() != DType::F32)
         || held.rows.dtype() != DType::F32
@@ -517,11 +515,11 @@ pub fn delta_wy_round<B: burn_backend::Backend>(
             float(s.clone())?,
             float(held.rows.clone())?,
             boolean(held.refused.clone()),
-            float(q.clone())?,
-            float(k.clone())?,
-            float(v.clone())?,
-            float(g.clone())?,
-            float(beta.clone())?,
+            float(next[0].clone())?,
+            float(next[1].clone())?,
+            float(next[2].clone())?,
+            float(next[3].clone())?,
+            float(next[4].clone())?,
         ],
         [(&[1, t, vh * vd], DType::F32), (&s.dims(), DType::F32)],
         move |x| round_on_device(x, dims, columns),

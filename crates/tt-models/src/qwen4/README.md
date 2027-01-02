@@ -103,7 +103,8 @@ each step milliseconds.
   own choice.
 - A refused token must leave nothing behind. Keys lie past the sequence's end and are overwritten. The DeltaNet's
   state and the convolutions' inputs cannot be rewound, so a round returns their updates and the next pass applies the
-  kept ones (`Qwen4::settle_held`). A round's trace therefore never writes a state in place.
+  kept ones: a round in the op that reads the state for its own tokens (`burn_tt::delta_wy_round`), any other pass after
+  `Qwen4::settle_held`.
 - A pass of three rows rounds unlike a pass of one, so a choice between two near-equal tokens can differ from a
   step's.
 - With guessing, sampled tokens are drawn on the host from the logits, up to three a round. A `seed` therefore gives

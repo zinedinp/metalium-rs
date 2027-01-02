@@ -140,7 +140,8 @@ in [configuration.md](configuration.md).
 
 `TT_CAPTURE_REUSE` is about GDDR, not L1, but the two meet: a reused GDDR address means one address names several
 tensors, which `Graph::from_capture` tells apart by their writes. Reuse is safe because every captured op ends in a
-barrier. Tensors made before the capture, or uploaded during it, keep their slots.
+barrier. The last few tensors freed rest before their slots are another's (`tensor::alloc::RESTING`): an op that writes
+where its neighbour reads must wait for it, while two that share nothing run at once. Tensors made before the capture, or uploaded during it, keep their slots.
 
 ## Debugging
 

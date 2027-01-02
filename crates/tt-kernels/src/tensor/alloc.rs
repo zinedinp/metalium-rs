@@ -145,7 +145,7 @@ struct Pool {
 /// How many of a capture's last freed tensors rest before their slots are another's. An op that writes where
 /// one just before it read has to wait for it at a barrier, two that share nothing run at once: a round of
 /// guesses lost 26 us a layer where a head's two norms took turns in one place.
-const RESTING: usize = 8;
+const RESTING: usize = 24;
 
 impl Pool {
     /// The capture's placement `serial` is given back, `at` its ranges: to the pool it came from, once it

@@ -203,14 +203,20 @@ pub struct Behind<B: Backend> {
     queries: Vec<usize>,
     /// `[queries, max_len]`.
     far: Tensor<B, 2, Int>,
+    /// Zeros, `[queries, 1]`.
+    none: Tensor<B, 2, Int>,
 }
 
 impl<B: Backend> Behind<B> {
     pub fn new(queries: Vec<usize>, max_len: usize, device: &B::Device) -> Self {
         let far = |&query: &usize| (0..max_len as i64).map(move |p| p - query as i64);
         let far: Vec<i64> = queries.iter().flat_map(far).collect();
-        let far = Tensor::from_data(TensorData::new(far, [queries.len(), max_len]), device);
-        Self { queries, far }
+        let rows = queries.len();
+        Self {
+            queries,
+            far: Tensor::from_data(TensorData::new(far, [rows, max_len]), device),
+            none: Tensor::from_data(TensorData::new(vec![0i64; rows], [rows, 1]), device),
+        }
     }
 }
 
@@ -244,7 +250,9 @@ impl<B: Backend> Later<B> {
         let behind = self.behind.as_ref();
         let mask = match behind.filter(|(_, behind)| behind.queries == queries) {
             Some((start, behind)) => {
-                let start = start.clone().reshape([1, 1]).expand([rows, 1]);
+                // A column of its own, which the comparison takes as it is: a view of the one position would be
+                // copied over the whole mask first.
+                let start = behind.none.clone() + start.clone().reshape([1, 1]).expand([rows, 1]);
                 let far = behind.far.clone().narrow(1, 0, len);
                 far.greater(start).reshape([1, 1, rows, len])
             }

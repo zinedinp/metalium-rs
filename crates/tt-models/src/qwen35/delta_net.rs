@@ -59,11 +59,10 @@ pub struct GatedDeltaNet<B: Backend> {
     pub(super) operand: Option<DType>,
 }
 
-/// `softplus(x) = log(1 + exp(x))`, and `x` itself above 20, as `torch.nn.functional.softplus`
-/// computes it (its default threshold).
+/// `softplus(x) = log(1 + exp(x))`, as `-log(sigmoid(-x))`: one op on the card, and above 20, where
+/// `torch.nn.functional.softplus` takes `x` itself, `x` to F32's rounding.
 fn softplus<B: Backend, const D: usize>(x: Tensor<B, D>) -> Tensor<B, D> {
-    let above = x.clone().greater_elem(20.0);
-    x.clone().exp().log1p().mask_where(above, x)
+    burn_tt::log_sigmoid(x.neg()).neg()
 }
 
 /// `x rsqrt(sum(x^2) + 1e-6)` over the last dimension (F32 in, F32 out).

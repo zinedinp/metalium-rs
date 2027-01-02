@@ -42,7 +42,7 @@ Served on one card: `cargo run -p tt-serve --release -- --model qwen3.5-4b` ([tt
   without that mask, for the negative control.
 - **Chunks:** `Shapes::for_cache`'s are meant for models whose chunk is all products. The gates and benches use 16 and
   less; the server uses the default ones, attending to the whole cache.
-- **Guessed tokens** (`Qwen35::guess_with`, then a `TracedPipeline` of the one model): a round guesses two tokens
+- **Guessed tokens** (`Qwen35::guess_with`, then a `TracedPipeline` of the one model): a round guesses four tokens
   with the checkpoint's `mtp.*`, runs them and the token before them in one pass and keeps them up to the first wrong
   one, as [Qwen4's](../qwen4/README.md) does. The layer makes one guess a pass, so that the next one's embedding can
   come from a table in host memory; its packed weights lie beside the model's cache (`*.mtp`).
