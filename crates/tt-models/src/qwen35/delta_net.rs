@@ -506,17 +506,6 @@ impl<B: Backend> GatedDeltaNet<B> {
         b: Tensor<B, 3>,
         rows: &Rows<'_, B>,
     ) -> Updates<B> {
-        let beta = sigmoid(b).cast(DType::F32);
-        let a = a.cast(DType::F32);
-        let neg_rate = match &self.neg_rate {
-            Some(r) => r.val(),
-            None => self.a_log.val().cast(DType::F32).exp().neg(),
-        }
-        .unsqueeze::<3>();
-        let bias = self.dt_bias.val().cast(DType::F32).unsqueeze::<3>();
-        // The decay, in log space: `-(exp(A_log) softplus)`, the negation on the rate (the same bits).
-        let g = neg_rate * softplus(a + bias);
-        let beta = padded(beta, rows, 0.0);
         let [n, t, _] = mixed.dims();
         let (kh, kd) = (cfg.linear_k_heads, cfg.linear_k_dim);
         let (key_dim, value_dim) = (cfg.key_dim(), cfg.value_dim());
@@ -537,10 +526,25 @@ impl<B: Backend> GatedDeltaNet<B> {
             }
             Self::unit(x.reshape([n, t, kh, kd]), gamma.as_ref(), scale).reshape([n, t, key_dim])
         };
+        // Before the gates' few small steps, which need nothing of them: those, one after another on one unit,
+        // would hold up every op queued after them.
         let q_scale = (kd as f64).powf(-0.5);
+        let q = normed(0, &self.q_scale, &self.q_scale_heads, q_scale);
+        let k = normed(key_dim, &self.k_scale, &self.k_scale_heads, 1.0);
+        let beta = sigmoid(b).cast(DType::F32);
+        let a = a.cast(DType::F32);
+        let neg_rate = match &self.neg_rate {
+            Some(r) => r.val(),
+            None => self.a_log.val().cast(DType::F32).exp().neg(),
+        }
+        .unsqueeze::<3>();
+        let bias = self.dt_bias.val().cast(DType::F32).unsqueeze::<3>();
+        // The decay, in log space: `-(exp(A_log) softplus)`, the negation on the rate (the same bits).
+        let g = neg_rate * softplus(a + bias);
+        let beta = padded(beta, rows, 0.0);
         Updates {
-            q: normed(0, &self.q_scale, &self.q_scale_heads, q_scale),
-            k: normed(key_dim, &self.k_scale, &self.k_scale_heads, 1.0),
+            q,
+            k,
             v: mixed
                 .clone()
                 .slice([0..n, 0..t, 2 * key_dim..2 * key_dim + value_dim])
