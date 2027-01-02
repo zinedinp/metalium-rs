@@ -114,6 +114,23 @@ impl<B: Backend> CenteredNorm<B> {
         (rms(x, self.eps) * scale.unsqueeze::<D>()).cast(dtype)
     }
 
+    /// The stream `x` with `term` added, and that normed as [`Self::forward_as`] norms it: on the card one op under
+    /// the performance contract (`burn_tt::sum_norm`).
+    pub(crate) fn after_sum(
+        &self,
+        x: Tensor<B, 3>,
+        term: Tensor<B, 3>,
+        operand: Option<DType>,
+    ) -> [Tensor<B, 3>; 2] {
+        let out = operand.unwrap_or_else(|| x.dtype());
+        if let Some(made) = burn_tt::sum_norm([&x, &term], (&self.scale(), self.eps), out) {
+            return made;
+        }
+        let x = x + term;
+        let normed = self.forward_as(x.clone(), operand);
+        [x, normed]
+    }
+
     /// [`Self::forward`], rounded once to `operand` where it is given (the dtype the products after it
     /// read their activations in): bit for bit the norm cast, on the card one op (`burn_tt::rms_norm_as`).
     pub(crate) fn forward_as<const D: usize>(

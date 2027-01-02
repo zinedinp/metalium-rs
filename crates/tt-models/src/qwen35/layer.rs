@@ -124,7 +124,20 @@ impl<B: Backend> Layer<B> {
             }
             _ => unreachable!("a layer's state is of its mixer's kind"),
         };
-        self.mixed(x, mixed)
+        let (x, ff) = self.mixed(x, mixed);
+        x + ff
+    }
+
+    /// What [`Self::forward_fixed`] and [`Self::forward_held`] end a layer with for the one after it: its norm,
+    /// and the dtype its products read.
+    pub(super) fn entry(&self) -> Next<'_, B> {
+        (&self.input_layernorm, self.operand)
+    }
+
+    /// The stream `x` and it normed for this layer.
+    pub(super) fn entered(&self, x: Tensor<B, 3>) -> Entered<B> {
+        let h = self.input_layernorm.forward_as(x.clone(), self.operand);
+        [x, h]
     }
 
     /// [`Self::forward`] over a [`HybridCache`](super::HybridCache): the layer's state tensors in (`state`, its two:
@@ -133,12 +146,12 @@ impl<B: Backend> Layer<B> {
     pub(super) fn forward_fixed(
         &self,
         cfg: &Qwen35Config,
-        x: Tensor<B, 3>,
+        [x, h]: Entered<B>,
         state: [Tensor<B, 4>; 2],
         at: &FixedAt<B>,
         fast: Fast,
-    ) -> (Tensor<B, 3>, [Tensor<B, 4>; 2]) {
-        let h = self.input_layernorm.forward_as(x.clone(), self.operand);
+        next: Next<'_, B>,
+    ) -> (Entered<B>, [Tensor<B, 4>; 2]) {
         let [a, b] = state;
         let (mixed, state) = match (&self.linear_attn, &self.self_attn) {
             (Some(net), None) => {
@@ -153,7 +166,8 @@ impl<B: Backend> Layer<B> {
             }
             _ => unreachable!("a layer has one mixer"),
         };
-        (self.mixed(x, mixed), state)
+        let (x, ff) = self.mixed(x, mixed);
+        (next.0.after_sum(x, ff, next.1), state)
     }
 
     /// [`Self::forward_fixed`] of tokens that may yet be refused, for a DeltaNet's layer: the output, and
@@ -162,13 +176,13 @@ impl<B: Backend> Layer<B> {
     pub(super) fn forward_held(
         &self,
         cfg: &Qwen35Config,
-        x: Tensor<B, 3>,
+        [x, h]: Entered<B>,
         [conv, mut s]: [Tensor<B, 4>; 2],
         settling: Option<Settling<'_, B>>,
         fast: Fast,
-    ) -> (Tensor<B, 3>, Tensor<B, 4>, [Tensor<B, 4>; 2]) {
+        next: Next<'_, B>,
+    ) -> (Entered<B>, Tensor<B, 4>, [Tensor<B, 4>; 2]) {
         let net = self.linear_attn.as_ref().expect("a DeltaNet");
-        let h = self.input_layernorm.forward_as(x.clone(), self.operand);
         let [_, _, past, c] = conv.dims();
         let mut conv = conv.reshape([1, past, c]);
         let (mixed, held) = match settling {
@@ -180,19 +194,26 @@ impl<B: Backend> Layer<B> {
             None => net.forward_held(cfg, h, &conv, &s, fast.blocks),
         };
         let state = [conv.reshape([1, 1, past, c]), s];
-        (self.mixed(x, mixed), held.unsqueeze_dim::<4>(1), state)
+        let (x, ff) = self.mixed(x, mixed);
+        let after = next.0.after_sum(x, ff, next.1);
+        (after, held.unsqueeze_dim::<4>(1), state)
     }
 
-    /// The stream after the layer: `x` and its mixer's output `mixed`, then the feed-forward of them.
-    fn mixed(&self, x: Tensor<B, 3>, mixed: Tensor<B, 3>) -> Tensor<B, 3> {
-        let x = x + mixed;
-        let h = self
-            .post_attention_layernorm
-            .forward_as(x.clone(), self.operand);
+    /// The layer's two last terms, the stream after it their sum: `x` and its mixer's output `mixed`, and the
+    /// feed-forward of them.
+    fn mixed(&self, x: Tensor<B, 3>, mixed: Tensor<B, 3>) -> (Tensor<B, 3>, Tensor<B, 3>) {
         let stream = x.dtype();
-        x + self.feed_forward(h, stream)
+        let norm = &self.post_attention_layernorm;
+        let [x, h] = norm.after_sum(x, mixed, self.operand);
+        (x, self.feed_forward(h, stream))
     }
 }
+
+/// The stream before a layer, and it normed for the layer.
+pub(super) type Entered<B> = [Tensor<B, 3>; 2];
+
+/// The norm the stream after a layer goes through next, and the dtype it is rounded to ([`CenteredNorm::after_sum`]).
+pub(super) type Next<'a, B> = (&'a CenteredNorm<B>, Option<DType>);
 
 /// Which of a chunk's forms that round in another order than the token-by-token pass may run (the
 /// performance contract's).

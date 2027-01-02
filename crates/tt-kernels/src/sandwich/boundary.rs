@@ -69,18 +69,19 @@ pub(crate) struct Linked {
     pub units: usize,
 }
 
-/// What [`linked`] reads: the parts, the first norm's scale and epsilon, the stream, and the second
-/// norm's scale, epsilon and result.
+/// What [`linked`] reads: the parts, what their norm is added to, and the last norm's scale, epsilon and
+/// result.
 pub(crate) struct Stream<'a> {
     pub parts: [&'a DramTensor; 2],
-    pub scale: (&'a DramTensor, f32),
-    pub x: &'a DramTensor,
+    /// The first norm's scale and epsilon, and the stream; `None`: the parts' sum is the new stream.
+    pub add: Option<(&'a DramTensor, f32, &'a DramTensor)>,
+    /// Its scale `[32, cols]`, every row the same, or `[1, cols]`.
     pub then: Option<(&'a DramTensor, f32, Elem)>,
     /// Where a BF16 second result of a few rows is written again stacked (`tensor::stack_rows`).
     pub stack: Option<&'a DramTensor>,
 }
 
-/// `y = x + norm(a + b) g`, and `n = norm(y) h`, as one op whose units hand each other the sums of
+/// `y = x + norm(a + b) g`, or `y = a + b`, and `n = norm(y) h`, as one op whose units hand each other the sums of
 /// squares and the inverses: the five passes' programs over the same parts, so their bits, with what
 /// stays on a unit left in its L1. `None` where a row's parts outnumber the units of `tiles`, a unit
 /// would take more rows than [`ROWS_A_UNIT`], or L1 or a unit's list has no room: the passes, an op
@@ -113,9 +114,9 @@ pub(crate) fn linked(
     tiles: &[At],
 ) -> Result<Option<Linked>> {
     let input = stream.check()?;
-    let (rows, cols) = (stream.x.rows, stream.x.cols);
-    let norms = 1 + usize::from(stream.then.is_some());
-    let Some(cut) = Cut::of([rows, cols], norms, tiles) else {
+    let [rows, cols] = stream.shape();
+    let norms = stream.norms();
+    let Some(cut) = Cut::of([rows, cols], (norms, stream.add.is_some()), tiles) else {
         return Ok(None);
     };
     let Some(strips) = Strips::plan(&cut) else {
@@ -150,8 +151,8 @@ pub(crate) fn linked(
     if !jobs.iter().all(one_list) {
         return Ok(None);
     }
-    let Stream { parts, x, .. } = *stream;
-    let reads = parts.into_iter().chain([x]).chain(stream.scales());
+    let x = stream.add.map(|(.., x)| x);
+    let reads = stream.parts.into_iter().chain(x).chain(stream.scales());
     let writes = std::iter::once(&y).chain(&normed).chain(stream.stack);
     let desc = crate::graph::OpDesc::new("stream sum norms", reads, writes);
     let units = jobs.len();
@@ -165,18 +166,39 @@ pub(crate) fn linked(
 
 impl<'a> Stream<'a> {
     fn scales(&self) -> impl Iterator<Item = &'a DramTensor> {
-        std::iter::once(self.scale.0).chain(self.then.map(|t| t.0))
+        let first = self.add.map(|(scale, ..)| scale);
+        first.into_iter().chain(self.then.map(|t| t.0))
+    }
+
+    fn shape(&self) -> [usize; 2] {
+        [self.parts[0].rows, self.parts[0].cols]
+    }
+
+    fn norms(&self) -> usize {
+        usize::from(self.add.is_some()) + usize::from(self.then.is_some())
+    }
+
+    /// Whether the last norm's scale is one row.
+    fn scale_is_a_row(&self) -> bool {
+        self.then.is_some_and(|(scale, ..)| scale.rows == 1)
     }
 
     /// How the parts are read. Refused where a tensor is not of the stream's shape and format.
     fn check(&self) -> Result<Input> {
-        let ([a, b], x) = (self.parts, self.x);
-        let (rows, cols) = (x.rows, x.cols);
+        let ([a, b], x) = (self.parts, self.add.map(|(.., x)| x));
+        let [rows, cols] = self.shape();
         let shape = |t: &DramTensor| [t.rows, t.cols];
         let sound = takes(cols)
             && rows > 0
-            && [a, b].iter().all(|t| shape(t) == [rows, cols])
-            && self.scales().all(|g| shape(g) == [32, cols]);
+            && self.norms() > 0
+            && [Some(b), x]
+                .iter()
+                .flatten()
+                .all(|t| shape(t) == [rows, cols])
+            && self.add.is_none_or(|(g, ..)| shape(g) == [32, cols])
+            && self
+                .then
+                .is_none_or(|(g, ..)| g.cols == cols && [1, 32].contains(&g.rows));
         if !sound {
             return Err(error(format!(
                 "[{rows}, {cols}] with parts {:?} and scales {:?}",
@@ -186,7 +208,7 @@ impl<'a> Stream<'a> {
         }
         let input = parts_input(a.elem)?;
         b.expect("a stream's part", a.elem)?;
-        for t in self.scales().chain([x]) {
+        for t in self.scales().chain(x) {
             t.expect("a stream", Elem::F32)?;
         }
         Ok(input)
@@ -205,6 +227,8 @@ struct Cut<'a> {
     groups: Vec<Range<usize>>,
     most: usize,
     norms: usize,
+    /// Whether the parts' sum is normed and added to a stream of its own first.
+    adds: bool,
     /// Whether the parts send their sums of squares to a norm's two hubs, a half each: every group then
     /// has one row.
     sent: bool,
@@ -212,7 +236,7 @@ struct Cut<'a> {
 }
 
 impl<'a> Cut<'a> {
-    fn of([rows, cols]: [usize; 2], norms: usize, tiles: &'a [At]) -> Option<Self> {
+    fn of([rows, cols]: [usize; 2], (norms, adds): (usize, bool), tiles: &'a [At]) -> Option<Self> {
         let (rt, ct, widest) = (rows.div_ceil(32), cols / 32, part_tiles(rows, cols));
         let parts = ct.div_ceil(widest);
         let groups = deal(rt, parts, tiles.len())?;
@@ -226,6 +250,7 @@ impl<'a> Cut<'a> {
             groups,
             most,
             norms,
+            adds,
             sent: most == 1 && parts >= HALVES * norms,
             tiles,
         })
@@ -271,7 +296,8 @@ impl<'a> Cut<'a> {
 
 /// Where a unit's tiles lie in its L1: a run of `n` tiles of row `i` has two strips of `n + 2` slots.
 /// The first ([`Self::sums`]) is the inverse, `a` and then `s` in its place, and the sum of squares; then
-/// `n`. The second ([`Self::results`]) the inverse, `x` and then `y`, and its sum of squares.
+/// `n`. The second ([`Self::results`]) the inverse, `x` and then `y`, and its sum of squares. Where the sum is
+/// the stream, `s` is `y`, and `n` goes to the second strip.
 struct Strips {
     l1: Placed,
     /// The slots of a strip.
@@ -293,14 +319,16 @@ impl Strips {
         };
         scratch("stream sums", cut.most * strip);
         scratch("stream results", cut.most * strip);
-        scratch("stream scale", strip);
-        if cut.norms > 1 {
+        if cut.adds {
+            scratch("stream scale", strip);
+        }
+        if cut.norms > usize::from(cut.adds) {
             scratch("stream next scale", strip);
         }
         // The second part waits where the row's stream comes later. A unit reads its first row's stream
         // once its last but one sum is done (two chunks deep): a unit of one row reads it under that
         // row's sum, so where any unit has one row, the first's second part is apart.
-        let apart = cut.groups.iter().any(|g| g.len() == 1);
+        let apart = cut.adds && cut.groups.iter().any(|g| g.len() == 1);
         if apart {
             scratch("stream second part", strip);
         }
@@ -392,6 +420,8 @@ struct Kernels<'a> {
     input: Input,
     /// Each norm's epsilon.
     eps: [f32; 2],
+    /// [`Stream::scale_is_a_row`].
+    row: bool,
     /// The second norm's result, where there is one.
     out: Option<Elem>,
     init: Vec<SemaphoreInit>,
@@ -401,12 +431,15 @@ struct Kernels<'a> {
 
 impl<'a> Kernels<'a> {
     fn new(cut: &'a Cut<'a>, strips: &'a Strips, stream: &Stream<'_>, input: Input) -> Self {
-        let eps = stream.scale.1;
+        let last = stream.then.map(|t| t.1);
+        let first = stream.add.map(|(_, eps, _)| eps).or(last);
+        let eps = first.unwrap_or_default();
         Kernels {
             cut,
             strips,
             input,
-            eps: [eps, stream.then.map_or(eps, |t| t.1)],
+            eps: [eps, last.unwrap_or(eps)],
+            row: stream.scale_is_a_row(),
             out: stream.then.map(|t| t.2),
             init: strips.l1.semaphore_init(),
             passes: BTreeMap::new(),
@@ -422,6 +455,7 @@ impl<'a> Kernels<'a> {
             },
             Which::Scale => Pass::Scale {
                 bf16: self.out == Some(Elem::BF16),
+                row: self.row,
             },
         }
     }
@@ -454,7 +488,8 @@ impl<'a> Kernels<'a> {
         let (a_at, b_at, c_at, out_at) = match which {
             Which::Sum => (slot(sums, 1), slot(at.second(i), 1), None, slot(sums, 1)),
             Which::Add => (sums, at.scale(), Some(results), results),
-            Which::Scale => (results, at.next_scale(), None, sums),
+            Which::Scale if self.cut.adds => (results, at.next_scale(), None, sums),
+            Which::Scale => (sums, at.next_scale(), None, results),
         };
         let pass = self.pass_of(which);
         let [head, tail] = pass.ends().map(usize::from);
@@ -537,20 +572,17 @@ impl Unit<'_> {
     fn job(mut self, kernels: &mut Kernels<'_>) -> Result<Job> {
         let (at, n, first) = (self.strips, self.tiles(), self.first());
         self.sums(kernels)?;
-        // The first row's stream and the scale, read before this unit waits for anything.
-        let mut ahead = Entries::new();
-        ahead.extend(read_run(
-            self.stream.x,
-            self.at(0),
-            n,
-            slot(at.results(0), 1),
-        ));
-        ahead.extend(read_run(self.stream.scale.0, first, n, slot(at.scale(), 1)));
-        let ahead = self.inverses(0, ahead, kernels);
-        self.scaled_sums(ahead, kernels)?;
+        if let Some((scale, _, x)) = self.stream.add {
+            // The first row's stream and the scale, read before this unit waits for anything.
+            let mut ahead = Entries::new();
+            ahead.extend(read_run(x, self.at(0), n, slot(at.results(0), 1)));
+            ahead.extend(read_run(scale, first, n, slot(at.scale(), 1)));
+            let ahead = self.inverses(0, ahead, kernels);
+            self.scaled_sums(x, ahead, kernels)?;
+        }
         if let (Some((scale, ..)), Some(normed)) = (self.stream.then, self.normed) {
             let ahead = read_run(scale, first, n, slot(at.next_scale(), 1)).to_vec();
-            let ahead = self.inverses(1, ahead, kernels);
+            let ahead = self.inverses(self.cut.norms - 1, ahead, kernels);
             self.normed(normed, ahead, kernels)?;
         }
         let words = self.words_back_to_zero();
@@ -646,6 +678,9 @@ impl Unit<'_> {
             let mut reads = part_reads(a, self.at(i), n, slot(at.sums(i), 1));
             reads.extend(part_reads(b, self.at(i), n, slot(at.second(i), 1)));
             let mut writes = self.send_squares(0, i);
+            if !self.cut.adds {
+                writes.extend(write_run(self.y, self.at(i), n, slot(at.sums(i), 1)));
+            }
             if let Some(half) = opens {
                 // The group told that this unit's slots are the op's, ahead of the
                 // chunk's results (`multicast::writer_list`).
@@ -662,14 +697,18 @@ impl Unit<'_> {
         Ok(())
     }
 
-    /// Every row's `y`, from the scale and the stream: `ahead` is the first's reads.
-    fn scaled_sums(&mut self, mut ahead: Entries, kernels: &mut Kernels<'_>) -> Result<()> {
+    /// Every row's `y`, from the scale and the stream `x`: `ahead` is the first's reads.
+    fn scaled_sums(
+        &mut self,
+        x: &DramTensor,
+        mut ahead: Entries,
+        kernels: &mut Kernels<'_>,
+    ) -> Result<()> {
         let (at, n) = (self.strips, self.tiles());
         for i in 0..self.rows().len() {
             let mut reads = std::mem::take(&mut ahead);
             if i > 0 {
-                let x = read_run(self.stream.x, self.at(i), n, slot(at.results(i), 1));
-                reads.extend(x);
+                reads.extend(read_run(x, self.at(i), n, slot(at.results(i), 1)));
             }
             reads.extend(self.inverses_ready(i, 1));
             let mut writes = Entries::new();
@@ -693,8 +732,12 @@ impl Unit<'_> {
         let (n, first) = (self.tiles(), self.first());
         for i in 0..self.rows().len() {
             let mut reads = std::mem::take(&mut ahead);
-            reads.extend(self.inverses_ready(i, 2));
-            let from = slot(self.strips.sums(i), 1);
+            reads.extend(self.inverses_ready(i, self.cut.norms as u32));
+            let from = match self.cut.adds {
+                true => self.strips.sums(i),
+                false => self.strips.results(i),
+            };
+            let from = slot(from, 1);
             let mut writes = write_run(normed, self.at(i), n, from).to_vec();
             if let (Some(stack), Some(height)) =
                 (self.stream.stack, tensor::stack_height(self.cut.rows))
@@ -844,7 +887,7 @@ impl Unit<'_> {
 
 /// Whether `job` is one list whatever a planned capture makes of it, as jobs of different chunk
 /// counts must be (`session::linked_groups`): a run whose tensor is resident an entry a tile.
-fn one_list(job: &Job) -> bool {
+pub(crate) fn one_list(job: &Job) -> bool {
     let mut most = crate::session::LINKED_LIST + job.len() / 3 * crate::session::LINKED_CHUNK;
     for step in job {
         let Step::List { entries, .. } = step else {

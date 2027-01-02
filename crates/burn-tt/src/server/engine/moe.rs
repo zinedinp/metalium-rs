@@ -3,7 +3,7 @@
 use crate::error::TtError;
 use crate::server::{
     one_card_unused, unsupported, BufferId, GroupedFilter, GroupedMoe, GroupedProduct,
-    RoutedProduct, SessionBacked, Zeros,
+    HyperBoundary, RoutedProduct, SessionBacked, Zeros,
 };
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::tensor::Elem;
@@ -107,7 +107,7 @@ pub trait MoeOps {
     }
     /// What lies between two products of a stream with sandwich norms (`Session::sum_norm_add`):
     /// `ids` its two parts, the stream, the scale and, with `then`, the next norm's scale; `[y]` or
-    /// `[y, normed]`.
+    /// `[y, normed]`. Or `ids` two parts and a scale (`Session::sum_norm`): `[y, normed]`.
     fn sum_norm_add(
         &mut self,
         _ids: &[BufferId],
@@ -135,6 +135,15 @@ pub trait MoeOps {
         _streams: usize,
         _fidelity: Option<Fidelity>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// A hyper-connection's boundary of a few rows (`Session::hyper_boundary`):
+    /// `[x_next, mixed, w_next]`.
+    fn hyper_boundary(
+        &mut self,
+        _of: HyperBoundary,
+        _fidelity: Option<Fidelity>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         Err(unsupported())
     }
     /// A chunk's route table (`tt_kernels::session::Session::route_pages`): `ids`
@@ -267,6 +276,15 @@ impl<E: SessionBacked> MoeOps for E {
         let f = fidelity.unwrap_or_else(|| self.fidelity());
         let (bufs, session) = self.resident();
         bufs.hyper_read_mix(session, m_low, w_up, xn, streams, f)
+    }
+    fn hyper_boundary(
+        &mut self,
+        of: HyperBoundary,
+        fidelity: Option<Fidelity>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let f = fidelity.unwrap_or_else(|| self.fidelity());
+        let (bufs, session) = self.resident();
+        bufs.hyper_boundary(session, of, f)
     }
     fn route_pages(
         &mut self,

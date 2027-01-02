@@ -46,6 +46,8 @@ Served on one card: `cargo run -p tt-serve --release -- --model qwen3.5-4b` ([tt
   with the checkpoint's `mtp.*`, runs them and the token before them in one pass and keeps them up to the first wrong
   one, as [Qwen4's](../qwen4/README.md) does. The layer makes one guess a pass, so that the next one's embedding can
   come from a table in host memory; its packed weights lie beside the model's cache (`*.mtp`).
+- **A residual add and the norm after it are one op** (`burn_tt::sum_norm`, the performance contract): a layer hands
+  the next one the stream and that stream normed. A round norms a DeltaNet's queries and keys as one op too.
 - `MOSS_TEXT_ENCODER` with `Qwen35::text_encoder` is the 4,096-wide encoder of [MOSS-Image](../moss_image/README.md):
   no head, the last hidden states out.
 

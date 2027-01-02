@@ -12,6 +12,8 @@
 //! - Negative controls: the inverses sent 16 bytes past their slots change every row; a datum of the last part of a row moved changes that row and no other; two
 //!   parts swapped with a scale differing between them changes the result.
 //! - Shapes and dtypes it does not take are refused.
+//!
+//! And without the first norm (`Session::sum_norm`): `y = a + b` and `n = norm(y) h`, `h` one row, held to the same.
 
 use tt_kernels::sandwich::{linked_ops, reference};
 use tt_kernels::session::{Session, TileChoice};
@@ -268,6 +270,67 @@ fn check<T: tt_device::Transport>(s: &mut Session<T>, cases: &[([usize; 2], bool
     assert!(refused(s, [4, 90], [32, 90], [4, 90], Elem::F32), "columns");
 }
 
+/// [`Session::sum_norm`] over `cases`, as [`check`] takes them: its programs' bits, which are `a + b` and its
+/// norm within rounding; and the controls of a wrong scale and, as one op, of misrouted inverses.
+fn check_sum_norm<T: tt_device::Transport>(s: &mut Session<T>, cases: &[([usize; 2], bool)]) {
+    if cfg!(not(feature = "silicon")) {
+        tensor::probe_bf16_result(Out::Bf16AsFp32);
+    }
+    for &([rows, cols], one_op) in cases {
+        let case = Case::new(rows, cols);
+        let [a, b] = [0, 1].map(|i| upload(s, &case.parts[i], [rows, cols], Elem::F32));
+        let mut run = |s: &mut Session<T>, scale: &[f32], elem: Elem| {
+            let h = s.upload(scale, 1, cols).unwrap();
+            let (y, n) = s.sum_norm([&a, &b], (&h, EPS[1]), elem).unwrap();
+            let out = [download_as_f32(s, &y), download_as_f32(s, &n)];
+            for t in [h, y, n] {
+                s.free(t).unwrap();
+            }
+            out
+        };
+        let scale = &case.scales[1];
+        let what = format!("[{rows}, {cols}]");
+        for (elem, rounded) in [(Elem::F32, false), (Elem::BF16, true)] {
+            let before = linked_ops();
+            let got = run(s, scale, elem);
+            assert_eq!(linked_ops() - before, u64::from(one_op), "{what}: one op");
+            let parts = [&case.parts[0][..], &case.parts[1]];
+            let want = reference::sum_norm(parts, (scale, EPS[1]), rounded);
+            for (got, want) in got.iter().zip(&want) {
+                assert_eq!(bits(got), bits(want), "{what}, {elem:?}");
+            }
+            let [y, n] = got;
+            for r in 0..rows {
+                let at = r * cols..(r + 1) * cols;
+                let sum = at.clone().map(|i| case.parts[0][i] + case.parts[1][i]);
+                assert_eq!(bits(&y[at.clone()]), bits(&sum.collect::<Vec<_>>()));
+                let squares: f64 = y[at.clone()].iter().map(|&v| f64::from(v).powi(2)).sum();
+                let rms = (squares / cols as f64 + f64::from(EPS[1])).sqrt();
+                let room = bound(cols) + if rounded { f64::powi(2.0, -8) } else { 0.0 };
+                for (c, i) in at.enumerate() {
+                    let want = f64::from(y[i]) / rms * f64::from(scale[c]);
+                    let e = (f64::from(n[i]) - want).abs();
+                    assert!(e <= room * want.abs(), "{what}, n[{r}, {c}]: off by {e:e}");
+                }
+            }
+        }
+        let [_, n] = run(s, scale, Elem::F32);
+        let mut turned = scale.clone();
+        turned.rotate_left(1);
+        let [_, other] = run(s, &turned, Elem::F32);
+        assert_ne!(bits(&n), bits(&other), "{what}: a scale turned a column");
+        if one_op {
+            tt_kernels::sandwich::probe_misroute(true);
+            let [_, sent] = run(s, scale, Elem::F32);
+            tt_kernels::sandwich::probe_misroute(false);
+            assert_ne!(bits(&n), bits(&sent), "{what}: inverses sent 16 bytes on");
+        }
+        for t in [a, b] {
+            s.free(t).unwrap();
+        }
+    }
+}
+
 /// On `n` simulated tiles.
 #[cfg(not(feature = "silicon"))]
 fn simulated(n: usize, cases: &[([usize; 2], bool)]) {
@@ -298,6 +361,32 @@ fn on_a_few_units_it_is_its_programs_bit_for_bit() {
 fn a_stream_s_sum_and_norms_are_its_programs_bit_for_bit() {
     let one = [[4, 6656], [75, 6656], [96, 2048], [1, 64]];
     simulated(40, &one.map(|shape| (shape, true)));
+}
+
+/// A round's rows, two tile rows, a chunk's (two rows a unit) and a narrow stream's as one op, and a wide stream on
+/// too few units as its passes.
+#[cfg(not(feature = "silicon"))]
+#[test]
+fn a_stream_s_sum_and_its_norm_are_its_programs_bit_for_bit() {
+    let one = [[5, 5120], [37, 5120], [128, 2048], [1, 64]];
+    tt_tests::backend::with_tiles(40, |s| check_sum_norm(s, &one.map(|shape| (shape, true))));
+    tt_tests::backend::with_tiles(8, |s| check_sum_norm(s, &[([5, 5120], false)]));
+}
+
+#[cfg(feature = "silicon")]
+#[test]
+fn a_stream_s_sum_and_its_norm_are_its_programs_bit_for_bit() {
+    tt_tests::backend::with_session(TileChoice::All, |s| {
+        let one = [
+            [1, 5120],
+            [5, 5120],
+            [37, 5120],
+            [256, 5120],
+            [512, 5120],
+            [1, 64],
+        ];
+        check_sum_norm(s, &one.map(|shape| (shape, true)));
+    });
 }
 
 #[cfg(feature = "silicon")]

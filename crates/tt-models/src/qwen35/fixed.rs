@@ -122,7 +122,13 @@ impl<B: Backend> Qwen35<B> {
         let (mut kv_new, mut rec_new) = (Vec::with_capacity(kv.len()), Vec::new());
         let mut held = Vec::new();
         let (mut kv_at, mut rec_at) = (0, 0);
-        for layer in &self.layers {
+        let mut stream = match self.layers.first() {
+            Some(first) => first.entered(x),
+            None => [x.clone(), self.norm.forward(x)],
+        };
+        for (i, layer) in self.layers.iter().enumerate() {
+            let next = self.layers.get(i + 1);
+            let next = next.map_or((&self.norm, None), super::layer::Layer::entry);
             let (a, b) = if layer.self_attn.is_some() {
                 kv_at += 2;
                 (kv[kv_at - 2].clone(), kv[kv_at - 1].clone())
@@ -132,21 +138,22 @@ impl<B: Backend> Qwen35<B> {
             };
             if holds && layer.linear_attn.is_some() {
                 let settling = rounds.map(|r| &r.held[held.len()]).zip(refused.as_ref());
-                let (y, updates, state) = layer.forward_held(cfg, x, [a, b], settling, fast);
-                x = y;
+                let (after, updates, state) =
+                    layer.forward_held(cfg, stream, [a, b], settling, fast, next);
+                stream = after;
                 held.push(updates);
                 rec_new.extend(state);
                 continue;
             }
-            let (y, [a, b]) = layer.forward_fixed(cfg, x, [a, b], &at_all, fast);
-            x = y;
+            let (after, [a, b]) = layer.forward_fixed(cfg, stream, [a, b], &at_all, fast, next);
+            stream = after;
             if layer.self_attn.is_some() {
                 kv_new.extend([a, b]);
             } else {
                 rec_new.extend([a, b]);
             }
         }
-        let normed = self.norm.forward(x);
+        let [_, normed] = stream;
         let rows = normed.clone().reshape([t, hidden]);
         let row = match &at {
             At::Held { .. } | At::Step(_) => rows,

@@ -43,9 +43,11 @@ use boundary::deal;
 pub use boundary::linked_ops;
 #[cfg(any(test, feature = "test-probes"))]
 pub use boundary::probe_misroute;
-pub(crate) use boundary::{linked, Linked, Stream};
+pub(crate) use boundary::{linked, one_list, Linked, Stream};
 use programs::{add_code, hold_code, scale_code, squares_code, sum_code};
-pub(crate) use programs::{inverse_code, inverse_code_halves, HALF_ROWS};
+pub(crate) use programs::{
+    inverse_code, inverse_code_halves, sums_of_halves, HALF_BYTES, HALF_ROWS,
+};
 
 /// `Dst` rows of a run's sum of squares and of the tile it keeps: no operand is unpacked there.
 const SQUARES: u32 = 320;
@@ -109,8 +111,14 @@ pub(crate) fn part_reads(t: &DramTensor, at: usize, n: usize, to: u32) -> Entrie
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Pass {
     Sum,
-    Add { squares: bool },
-    Scale { bf16: bool },
+    Add {
+        squares: bool,
+    },
+    /// `row`: the scale is one row, not a tile of them.
+    Scale {
+        bf16: bool,
+        row: bool,
+    },
 }
 
 impl Pass {
@@ -147,8 +155,8 @@ impl Pass {
             Pass::Add { squares: false } => {
                 vec![(hold_code(rows), 1), (add_code(rows, None), tiles)]
             }
-            Pass::Scale { bf16 } => {
-                vec![(hold_code(rows), 1), (scale_code(rows, bf16), tiles)]
+            Pass::Scale { bf16, row } => {
+                vec![(hold_code(rows), 1), (scale_code(rows, bf16, row), tiles)]
             }
         }
     }
@@ -219,9 +227,10 @@ fn over(alloc: &mut DramAlloc, x: &Over<'_>) -> Result<Work> {
     let stream = |t: &DramTensor| shape(t) == [rows, cols];
     let sound = takes(cols)
         && rows > 0
-        && match scaled {
-            true => shape(x.b) == [32, cols],
-            false => stream(x.b),
+        && match x.pass {
+            Pass::Sum => stream(x.b),
+            Pass::Scale { row: true, .. } => shape(x.b) == [1, cols],
+            _ => shape(x.b) == [32, cols],
         }
         && x.c.is_none_or(stream)
         && x.held.is_none_or(|h| shape(h) == [rows, 32])
@@ -370,7 +379,8 @@ pub fn scaled_add(
     )
 }
 
-/// `(y inverse) scale` in `out`, and in `stack` where given.
+/// `(y inverse) scale` in `out`, and in `stack` where given. The scale `[32, cols]`, every row the same, or
+/// `[1, cols]`.
 pub fn scaled(
     alloc: &mut DramAlloc,
     y: &DramTensor,
@@ -384,6 +394,7 @@ pub fn scaled(
         &Over {
             pass: Pass::Scale {
                 bf16: out == Elem::BF16,
+                row: scale.rows == 1,
             },
             what: "stream norm",
             a: y,

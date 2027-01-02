@@ -93,6 +93,18 @@ fn inverses(squares: &[Vec<u32>], rows: usize, cols: usize, eps: f32) -> Vec<Vec
     .collect()
 }
 
+/// `a + b` over rows of `cols`, and the norm of that by the row `scale`, rounded to BF16 where `bf16`.
+pub fn sum_norm([a, b]: [&[f32]; 2], (scale, eps): (&[f32], f32), bf16: bool) -> [Vec<f32>; 2] {
+    let cols = scale.len();
+    let (rows, none) = (a.len() / cols, Rows(&[], cols));
+    let of = |v| Rows(v, cols);
+    let (y, squares) = pass(Pass::Sum, [&of(a), &of(b), &none], &[], rows, cols);
+    let inverse = inverses(&squares, rows, cols, eps);
+    let scaled = Pass::Scale { bf16, row: true };
+    let (n, _) = pass(scaled, [&of(&y), &of(scale), &none], &inverse, rows, cols);
+    [y, n]
+}
+
 /// `x + norm(a + b) scale` over rows of `cols`, and with `then` (its scale, its epsilon and
 /// whether it is rounded to BF16) the norm of that. The scales are `[32, cols]`.
 pub fn sum_norm_add(
@@ -113,7 +125,7 @@ pub fn sum_norm_add(
     let (y, squares) = pass(add, [&of(&s), &of(scale), &of(x)], &inverse, rows, cols);
     let normed = then.map(|(scale, eps, bf16)| {
         let inverse = inverses(&squares, rows, cols, eps);
-        let scaled = Pass::Scale { bf16 };
+        let scaled = Pass::Scale { bf16, row: false };
         pass(scaled, [&of(&y), &of(scale), &none], &inverse, rows, cols).0
     });
     (y, normed)

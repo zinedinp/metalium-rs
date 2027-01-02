@@ -142,9 +142,10 @@ impl<B: Backend> Mtp<B> {
         at: &FixedAt<B>,
         fast: Fast,
     ) -> (Tensor<B, 3>, [Tensor<B, 4>; 2]) {
-        let x = self.entered(hidden, next);
-        let (x, kv) = self.layer.forward_fixed(cfg, x, cached, at, fast);
-        (self.norm.forward(x), kv)
+        let x = self.layer.entered(self.entered(hidden, next));
+        let next = (&self.norm, None);
+        let ([_, normed], kv) = (self.layer).forward_fixed(cfg, x, cached, at, fast, next);
+        (normed, kv)
     }
 }
 

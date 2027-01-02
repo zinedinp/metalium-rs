@@ -70,9 +70,27 @@ pub(super) fn add_code(rows: u32, squares: Option<bool>) -> Code {
     })
 }
 
+/// `B`'s first row in its place in each of the tile's first `rows` rows.
+fn spread_code(rows: u32) -> Code {
+    let mut p = Program::over(Scope::rows(rows));
+    let mut groups = row_offsets(rows);
+    groups.retain(|o| o & 18 == 0);
+    for columns in [0, 2, 16, 18] {
+        // Lane row `j` of `L0` takes lane row 0 of `L[j]`.
+        for to in [LReg::L0, LReg::L1, LReg::L2, LReg::L3] {
+            p.load(to, Format::Int32, B_ROW + columns);
+        }
+        p.transpose4();
+        for group in &groups {
+            p.store(LReg::L0, Format::Int32, B_ROW + group + columns);
+        }
+    }
+    p.finish_code()
+}
+
 /// `OUT = A held B`, rounded to BF16 where `bf16`: half a unit of its last place added to the
-/// magnitude, the rest cut.
-pub(super) fn scale_code(rows: u32, bf16: bool) -> Code {
+/// magnitude, the rest cut. `B` a tile whose rows are all the same, or with `row` its first alone.
+pub(super) fn scale_code(rows: u32, bf16: bool, row: bool) -> Code {
     let mut constants = Program::new();
     constants.loadi_bits(LReg::L6, 0x8000);
     constants.loadi_bits(LReg::L7, 0xffff_0000);
@@ -88,6 +106,10 @@ pub(super) fn scale_code(rows: u32, bf16: bool) -> Code {
         }
         p.store(LReg::L4, Format::Int32, OUT_ROW + o);
     });
+    let body = match row {
+        true => spread_code(rows).then(body),
+        false => body,
+    };
     match bf16 {
         true => constants.finish_code().then(body),
         false => body,
@@ -123,16 +145,11 @@ fn with_reciprocal(mut fin: Vec<Instruction>, rows: u32) -> Vec<Instruction> {
 
 /// Tensor rows of half a tile, its two faces side by side, and their bytes.
 pub(crate) const HALF_ROWS: u32 = 16;
-pub(super) const HALF_BYTES: u32 = 2048;
+pub(crate) const HALF_BYTES: u32 = 2048;
 
-/// [`inverse_code`] of `rows` rows, [`HALF_ROWS`] at most, whose parts' sums lie two a tile, the
-/// second part's in the tile's lower half: the same additions in the same order, so its bits.
-pub(crate) fn inverse_code_halves(
-    parts: usize,
-    cols: usize,
-    eps: f32,
-    rows: u32,
-) -> (Vec<Vec<Instruction>>, Vec<Instruction>) {
+/// The sums of `parts` parts of `rows` rows, [`HALF_ROWS`] at most, that lie two a tile, the second in
+/// the tile's lower half: a program a tile, each part added to those before it, the sum in `OUT`.
+pub(crate) fn sums_of_halves(parts: usize, rows: u32) -> Vec<Vec<Instruction>> {
     assert!(rows <= HALF_ROWS, "{rows} rows of half a tile");
     let add = |tile: usize| {
         let both = 2 * tile + 1 < parts;
@@ -150,7 +167,16 @@ pub(crate) fn inverse_code_halves(
         });
         code.expand()
     };
-    let sums = (0..parts.div_ceil(2)).map(add).collect();
+    (0..parts.div_ceil(2)).map(add).collect()
+}
+
+/// [`inverse_code`] of [`sums_of_halves`]: the same additions in the same order, so its bits.
+pub(crate) fn inverse_code_halves(
+    parts: usize,
+    cols: usize,
+    eps: f32,
+    rows: u32,
+) -> (Vec<Vec<Instruction>>, Vec<Instruction>) {
     let (_, fin) = norm::math_of_parts(0, cols, Statistic::Rms { eps }, rows);
-    (sums, with_reciprocal(fin, rows))
+    (sums_of_halves(parts, rows), with_reciprocal(fin, rows))
 }

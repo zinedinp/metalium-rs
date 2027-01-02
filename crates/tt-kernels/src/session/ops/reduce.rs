@@ -214,9 +214,40 @@ impl<T: Transport> Session<T> {
         x: &DramTensor,
         then: Option<(&DramTensor, f32, tensor::Elem)>,
     ) -> Result<(DramTensor, Option<DramTensor>), TensorError> {
-        use crate::sandwich;
-        let (rows, cols) = (x.rows, x.cols);
-        if rows == 0 || !sandwich::takes(cols) {
+        self.stream_norms(crate::sandwich::Stream {
+            parts: [a, b],
+            add: Some((scale, eps, x)),
+            then,
+            stack: None,
+        })
+    }
+
+    /// `y = a + b` over rows, and `norm(y) scale` for the next product: [`Session::sum_norm_add`] without its
+    /// first norm, a stream's new term added and the stream normed. `a` and `b` as there, `scale` `[1, cols]` F32,
+    /// the second result F32 or BF16.
+    pub fn sum_norm(
+        &mut self,
+        parts: [&DramTensor; 2],
+        (scale, eps): (&DramTensor, f32),
+        elem: tensor::Elem,
+    ) -> Result<(DramTensor, DramTensor), TensorError> {
+        let (y, normed) = self.stream_norms(crate::sandwich::Stream {
+            parts,
+            add: None,
+            then: Some((scale, eps, elem)),
+            stack: None,
+        })?;
+        let missing = || TensorError::Shape("a stream's norm was not made".into());
+        Ok((y, normed.ok_or_else(missing)?))
+    }
+
+    /// [`Session::sum_norm_add`] and [`Session::sum_norm`]: `stream`, its stack chosen here.
+    fn stream_norms(
+        &mut self,
+        stream: crate::sandwich::Stream<'_>,
+    ) -> Result<(DramTensor, Option<DramTensor>), TensorError> {
+        let (rows, cols) = (stream.parts[0].rows, stream.parts[0].cols);
+        if rows == 0 || !crate::sandwich::takes(cols) {
             return Err(TensorError::Shape(format!(
                 "a stream of [{rows}, {cols}]: whole tiles of columns, in few enough parts"
             )));
@@ -227,16 +258,13 @@ impl<T: Transport> Session<T> {
                 && elem == tensor::Elem::BF16
                 && tensor::bf16_result() != crate::sfpu::kernel::Out::Bf16AsFp32
         };
-        let stack = match then {
+        let stack = match stream.then {
             Some((.., elem)) if stacks(elem) => self.new_twin(rows, cols, elem)?,
             _ => None,
         };
-        let stream = sandwich::Stream {
-            parts: [a, b],
-            scale: (scale, eps),
-            x,
-            then,
+        let stream = crate::sandwich::Stream {
             stack: stack.as_ref(),
+            ..stream
         };
         let (y, normed) = self.sum_norm_add_on(&stream)?;
         for t in std::iter::once(&y).chain(&normed) {
@@ -248,7 +276,7 @@ impl<T: Transport> Session<T> {
         Ok((y, normed))
     }
 
-    /// [`Session::sum_norm_add`]'s ops: its two results, their padding not yet said.
+    /// [`Session::stream_norms`]'s ops: its two results, their padding not yet said.
     fn sum_norm_add_on(
         &mut self,
         stream: &crate::sandwich::Stream<'_>,
@@ -256,13 +284,12 @@ impl<T: Transport> Session<T> {
         use crate::sandwich;
         let &sandwich::Stream {
             parts,
-            scale: (scale, eps),
-            x,
+            add,
             then,
             stack,
         } = stream;
-        let (rows, cols) = (x.rows, x.cols);
-        let wide = self.spread_for(tiles_of(x));
+        let (rows, cols) = (parts[0].rows, parts[0].cols);
+        let wide = self.spread_for(tiles_of(parts[0]));
         // One op, its units handing each other the rows' sums, where they may read and write each
         // other's L1 and enough of them run it.
         let tiles = self.reuse_tiles(wide);
@@ -293,28 +320,31 @@ impl<T: Transport> Session<T> {
             Ok::<_, TensorError>(t)
         };
         let first = squares(self)?;
-        let second = match then {
-            Some(_) => Some(squares(self)?),
-            None => None,
+        let second = match (add, then) {
+            (Some(_), Some(_)) => Some(squares(self)?),
+            _ => None,
         };
         let work = sandwich::sum(&mut self.dram_state()?.alloc, parts, &first)?;
         let sum = self.execute_on(work, wide, RESET_BUDGET)?;
         sum.set_pad(tensor::Pad::Undefined);
-        let by = inverse(self, &first, eps)?;
-        let work = sandwich::scaled_add(
-            &mut self.dram_state()?.alloc,
-            &sum,
-            &by,
-            scale,
-            x,
-            second.as_ref(),
-        )?;
-        let y = self.execute_on(work, wide, RESET_BUDGET)?;
-        let (Some((scale, eps, elem)), Some(second)) = (then, second) else {
+        let (y, last) = match add {
+            None => (sum, first),
+            Some((scale, eps, x)) => {
+                let by = inverse(self, &first, eps)?;
+                let alloc = &mut self.dram_state()?.alloc;
+                let work = sandwich::scaled_add(alloc, &sum, &by, scale, x, second.as_ref())?;
+                let y = self.execute_on(work, wide, RESET_BUDGET)?;
+                match second {
+                    Some(second) => (y, second),
+                    None => return Ok((y, None)),
+                }
+            }
+        };
+        let Some((scale, eps, elem)) = then else {
             return Ok((y, None));
         };
         y.set_pad(tensor::Pad::Undefined);
-        let by = inverse(self, &second, eps)?;
+        let by = inverse(self, &last, eps)?;
         let work = sandwich::scaled(&mut self.dram_state()?.alloc, &y, &by, scale, elem, stack)?;
         let normed = self.execute_on(work, wide, RESET_BUDGET)?;
         Ok((y, Some(normed)))

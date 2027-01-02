@@ -94,13 +94,43 @@ pub fn sum_norm_add<B: Backend>(
     })
 }
 
+/// `y = a + b` over streams `[n, t, cols]`, and `rms_norm(y) scale` (`scale` `[cols]`) in `out`, F32 or BF16, for the
+/// product after them: a decoder layer's residual add and its next norm, [`sum_norm_add`] without the first norm.
+/// Both F32; `None` as there.
+pub fn sum_norm<B: Backend>(
+    [a, b]: [&Tensor<B, 3>; 2],
+    (scale, eps): (&Tensor<B, 1>, f64),
+    out: DType,
+) -> Option<[Tensor<B, 3>; 2]> {
+    let dims = a.dims();
+    let [n, t, cols] = dims;
+    let device = a.device();
+    let reorders = tt_device::<B>(&device).is_some_and(crate::numerics::reorders);
+    let takes = reorders
+        && n * t > 0
+        && b.dims() == dims
+        && scale.dims() == [cols]
+        && [a.dtype(), b.dtype(), scale.dtype()] == [DType::F32; 3]
+        && matches!(out, DType::F32 | DType::BF16)
+        && sum_norm_add_on::<B>(&device, cols);
+    if !takes {
+        return None;
+    }
+    let inputs = vec![float(a.clone())?, float(b.clone())?, float(scale.clone())?];
+    let outputs = [(&dims[..], DType::F32), (&dims[..], out)];
+    let made = card_op_always("burn-tt:sum_norm", inputs, outputs, move |x| {
+        exactly(native(x, [eps as f32, 0.0], dims, Some(out)))
+    });
+    made.map(|made| made.map(super::card_op::Operand::float))
+}
+
 const ID: &str = "burn-tt:sum_norm_add";
 
 fn exactly<const M: usize>(made: Vec<TtTensor>) -> [TtTensor; M] {
     made.try_into().expect("the sum, and its norm if asked for")
 }
 
-/// The op on the device: `inputs` the parts, the stream, the scale and the next norm's.
+/// The op on the device: `inputs` the parts, the stream, the scale and the next norm's, or the parts and a norm's.
 fn native(
     inputs: Vec<TtTensor>,
     eps: [f32; 2],
@@ -113,6 +143,10 @@ fn native(
     let format = inputs[0].storage_format();
     let parts = matches!(format, StorageFormat::F32 | StorageFormat::Bfp8)
         && inputs[1].storage_format() == format;
+    let (streams, scale_rows) = match inputs.len() {
+        3 => (2, 1),
+        _ => (3, 32),
+    };
     let held: Vec<_> = inputs
         .into_iter()
         .enumerate()
@@ -122,7 +156,7 @@ fn native(
             } else {
                 bfp_compute_input(x)
             };
-            let rows = if i < 3 { n * t } else { 32 };
+            let rows = if i < streams { n * t } else { scale_rows };
             let flat = <TtBackend as burn_backend::ops::FloatTensorOps<TtBackend>>::float_reshape(
                 x,
                 Shape::new([rows, cols]),

@@ -17,7 +17,7 @@ use crate::server::engine::{
 use crate::server::{
     unsupported, AttentionGradient, AttentionOperands, BlockArg, BoundedAttention, BoundedSegment,
     BufferId, DeltaJobs, DeltaRound, Engine, Float, GroupedFilter, GroupedMoe, GroupedProduct,
-    HalfCast, IndexShape, MatmulArg, NormBlocks, OnlineAttention, PartialsAttention,
+    HalfCast, HyperBoundary, IndexShape, MatmulArg, NormBlocks, OnlineAttention, PartialsAttention,
     PartialsOperands, PowArg, Rounding, RoutedProduct, RowsAttention, SortedBuffers, Update, Zeros,
 };
 
@@ -41,6 +41,7 @@ pub(super) struct NoteEngine {
 pub(crate) struct Answers {
     pub(super) math: MathMode,
     pub(super) batched_layout: bool,
+    pub(super) linked_units: usize,
     /// Whether it has the ops that read their number from GDDR, and runs a number built in by the same
     /// arithmetic.
     pub(crate) reads_numbers: bool,
@@ -51,6 +52,7 @@ impl Answers {
         Answers {
             math: engine.math_mode(),
             batched_layout: engine.supports_batched_layout(),
+            linked_units: engine.linked_units(),
             reads_numbers: engine.reads_numbers(),
         }
     }
@@ -468,6 +470,7 @@ noted!(MoeOps {
     hyper_read_mix(
         m_low: BufferId, w_up: BufferId, xn: BufferId, streams: usize, fidelity: Option<Fidelity>,
     ) -> Made;
+    hyper_boundary(of: HyperBoundary, fidelity: Option<Fidelity>) -> Vec<Made>;
     route_pages(ids: BufferId, experts: usize, zeros: Zeros) -> Vec<Made>;
 });
 
@@ -477,6 +480,9 @@ impl EngineInfo for NoteEngine {
     }
     fn supports_batched_layout(&self) -> bool {
         self.answers.batched_layout
+    }
+    fn linked_units(&self) -> usize {
+        self.answers.linked_units
     }
     fn math_mode(&self) -> MathMode {
         self.answers.math

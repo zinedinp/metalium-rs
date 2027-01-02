@@ -56,8 +56,7 @@ fn a_step_s_stream_stays_below_the_next_product_s_weights() {
     let (x, g, h) = (of(4, Elem::F32), of(32, Elem::F32), of(32, Elem::F32));
     let stream = Stream {
         parts: [&a, &b],
-        scale: (&g, 1e-6),
-        x: &x,
+        add: Some((&g, 1e-6, &x)),
         then: Some((&h, 1e-6, Elem::BF16)),
         stack: None,
     };
