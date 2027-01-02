@@ -146,6 +146,11 @@ struct Drive {
     keep: u64,
 }
 
+/// The free bytes of the drive `dir` is on, if it says.
+pub fn free_bytes(dir: &Path) -> Option<u64> {
+    Some(drive(dir)?.free)
+}
+
 /// The drive `dir` is on, if it says.
 fn drive(dir: &Path) -> Option<Drive> {
     use std::os::unix::ffi::OsStrExt;

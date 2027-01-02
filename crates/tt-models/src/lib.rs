@@ -14,6 +14,7 @@ pub mod gemma4;
 pub mod generate;
 pub mod glimmer;
 pub mod host_embed;
+pub mod host_tables;
 pub mod image_input;
 pub mod inkling;
 pub mod inkling_dspark;

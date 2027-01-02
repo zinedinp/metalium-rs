@@ -23,7 +23,7 @@ use std::thread::JoinHandle;
 use burn_backend::{BoolStore, DType, Shape, TensorMetadata};
 use tt_kernels::codec::{Reader, Writer};
 use tt_kernels::trace_snapshot::{self, SnapshotFile, Stored};
-pub use tt_kernels::trace_snapshot::{on_by_default, prune};
+pub use tt_kernels::trace_snapshot::{free_bytes, on_by_default, prune};
 
 use crate::mesh_group::{on_some, GroupPart, GroupTrace};
 use crate::server::{self, BufferId, BufferName, EngineTrace, OutputKind};

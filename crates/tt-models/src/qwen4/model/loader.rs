@@ -121,6 +121,16 @@ impl<B: Backend> Qwen4<B> {
         Ok((model, loaded))
     }
 
+    /// The n-gram table read from `files` from now on, a copy of the checkpoint's
+    /// ([`host_tables`](crate::host_tables)); nothing where the n-gram layer is not here.
+    pub fn read_table_from(&mut self, files: &[PathBuf]) -> Result<(), LoadError> {
+        if self.table.is_some() {
+            let table = NgramTable::open(files, &self.config, &self.hash)?;
+            self.table = Some(Arc::new(table));
+        }
+        Ok(())
+    }
+
     /// Layers `span` of the checkpoint in `paths` but the experts, prepared, with the n-gram table: every
     /// matrix in the file's BF16 unless `matrices_f32`, everything else F32.
     fn load(

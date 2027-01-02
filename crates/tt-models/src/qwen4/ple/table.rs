@@ -1,6 +1,6 @@
 //! The n-gram table on the host ([`NgramTable`]), mapped from the SSD or read into memory, and a synthetic one.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use burn_tt::available_memory;
 
@@ -100,7 +100,9 @@ impl TablePlacement {
                 _ => Ok(true),
             },
             TablePlacement::Auto => {
-                let rotational = files.iter().any(|f| on_rotational_disk(f) == Some(true));
+                let rotational = files
+                    .iter()
+                    .any(|f| crate::host_tables::on_rotational_disk(f) == Some(true));
                 let free = available_memory();
                 let fits = free.is_some_and(|free| free >= bytes + RAM_HEADROOM);
                 if rotational {
@@ -488,19 +490,6 @@ impl NgramRows for NgramTable {
 /// Memory [`TablePlacement::Ram`] leaves the host beyond the table: the model's other host
 /// buffers, the build, and the rest of the machine.
 const RAM_HEADROOM: u64 = 8 << 30;
-
-/// Whether `path` lies on a rotational disk (`/sys/dev/block/<dev>/queue/rotational`, or its
-/// parent's for a partition); nothing where sysfs doesn't say (a network or virtual filesystem).
-fn on_rotational_disk(path: &Path) -> Option<bool> {
-    use std::os::unix::fs::MetadataExt;
-    let dev = std::fs::metadata(path).ok()?.dev();
-    let (major, minor) = (libc::major(dev), libc::minor(dev));
-    let block = PathBuf::from(format!("/sys/dev/block/{major}:{minor}"));
-    let flag = std::fs::read_to_string(block.join("queue/rotational"))
-        .or_else(|_| std::fs::read_to_string(block.join("../queue/rotational")))
-        .ok()?;
-    Some(flag.trim() == "1")
-}
 
 /// Each part's `len` bytes from its file, in host memory: in eight threads, each a share of the
 /// parts, every part's pages then dropped from the page cache so the table isn't held twice.
