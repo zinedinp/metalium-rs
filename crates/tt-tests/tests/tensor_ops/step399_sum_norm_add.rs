@@ -279,7 +279,7 @@ fn check_sum_norm<T: tt_device::Transport>(s: &mut Session<T>, cases: &[([usize;
     for &([rows, cols], one_op) in cases {
         let case = Case::new(rows, cols);
         let [a, b] = [0, 1].map(|i| upload(s, &case.parts[i], [rows, cols], Elem::F32));
-        let mut run = |s: &mut Session<T>, scale: &[f32], elem: Elem| {
+        let run = |s: &mut Session<T>, scale: &[f32], elem: Elem| {
             let h = s.upload(scale, 1, cols).unwrap();
             let (y, n) = s.sum_norm([&a, &b], (&h, EPS[1]), elem).unwrap();
             let out = [download_as_f32(s, &y), download_as_f32(s, &n)];
